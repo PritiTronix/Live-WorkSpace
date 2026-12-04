@@ -33,8 +33,12 @@ export const RegisterPage = () => {
   const [fullName, setFullName] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
   const [agreeTerms, setAgreeTerms] = useState(false);
   const [showPassword, setShowPassword] = useState(false);
+  const [showConfirmPassword, setShowConfirmPassword] = useState(false);
+  const [confirmTouched, setConfirmTouched] = useState(false);
+  const [hasSubmitted, setHasSubmitted] = useState(false);
 
   // Status & error states
   const [isLoading, setIsLoading] = useState(false);
@@ -45,11 +49,13 @@ export const RegisterPage = () => {
     fullName: '',
     email: '',
     password: '',
+    confirmPassword: '',
     terms: '',
   });
 
   // Calculate password strength live
   const passwordStrength = calculatePasswordStrength(password);
+  const passwordsMatch = Boolean(password && confirmPassword && password === confirmPassword);
 
   const getFeatureIcon = (icon) => {
     switch (icon) {
@@ -67,6 +73,16 @@ export const RegisterPage = () => {
     }
   };
 
+  const getConfirmPasswordError = (pw, confirmPw, { touched = false, submitted = false } = {}) => {
+    if (!confirmPw) {
+      return touched || submitted ? 'Please confirm your password.' : '';
+    }
+    if (pw !== confirmPw) {
+      return 'Passwords do not match';
+    }
+    return '';
+  };
+
   const handleInputChange = (field, setter) => (e) => {
     setter(e.target.value);
     if (fieldErrors[field]) {
@@ -76,6 +92,50 @@ export const RegisterPage = () => {
       setGenericError('');
       setIsNetworkError(false);
     }
+  };
+
+  const handlePasswordChange = (e) => {
+    const nextPassword = e.target.value;
+    setPassword(nextPassword);
+    setFieldErrors((prev) => ({
+      ...prev,
+      password: prev.password ? '' : prev.password,
+      confirmPassword: getConfirmPasswordError(nextPassword, confirmPassword, {
+        touched: confirmTouched,
+        submitted: hasSubmitted,
+      }),
+    }));
+    if (genericError) {
+      setGenericError('');
+      setIsNetworkError(false);
+    }
+  };
+
+  const handleConfirmPasswordChange = (e) => {
+    const nextConfirm = e.target.value;
+    setConfirmPassword(nextConfirm);
+    setFieldErrors((prev) => ({
+      ...prev,
+      confirmPassword: getConfirmPasswordError(password, nextConfirm, {
+        touched: confirmTouched,
+        submitted: hasSubmitted,
+      }),
+    }));
+    if (genericError) {
+      setGenericError('');
+      setIsNetworkError(false);
+    }
+  };
+
+  const handleConfirmPasswordBlur = () => {
+    setConfirmTouched(true);
+    setFieldErrors((prev) => ({
+      ...prev,
+      confirmPassword: getConfirmPasswordError(password, confirmPassword, {
+        touched: true,
+        submitted: hasSubmitted,
+      }),
+    }));
   };
 
   const handleCheckboxChange = (e) => {
@@ -90,10 +150,12 @@ export const RegisterPage = () => {
   };
 
   const validateForm = () => {
+    setHasSubmitted(true);
     const errors = {
       fullName: '',
       email: '',
       password: '',
+      confirmPassword: '',
       terms: '',
     };
     let isValid = true;
@@ -117,10 +179,23 @@ export const RegisterPage = () => {
       isValid = false;
     }
 
-    // Password validation (using rules identical to backend security.py)
+    // Password validation (matching helper text: >= 8 chars, letters, numbers, and symbols)
     const pwValidation = validatePasswordRules(password);
     if (!pwValidation.valid) {
       errors.password = pwValidation.error;
+      isValid = false;
+    } else if (!/[^A-Za-z0-9\s]/.test(password)) {
+      errors.password = 'Password must contain at least one symbol (e.g., !@#$%^&*).';
+      isValid = false;
+    }
+
+    // Confirm password validation (client-only; not sent to backend)
+    const confirmError = getConfirmPasswordError(password, confirmPassword, {
+      touched: true,
+      submitted: true,
+    });
+    if (confirmError) {
+      errors.confirmPassword = confirmError;
       isValid = false;
     }
 
@@ -435,10 +510,10 @@ export const RegisterPage = () => {
                     required
                     autoComplete="new-password"
                     value={password}
-                    onChange={handleInputChange('password', setPassword)}
+                    onChange={handlePasswordChange}
                     placeholder={AUTH_TEXT.createPasswordPlaceholder}
                     aria-invalid={Boolean(fieldErrors.password)}
-                    aria-describedby={`${formId}-password-hint ${fieldErrors.password ? `${formId}-password-error` : ''}`}
+                    aria-describedby={`${formId}-password-hint ${fieldErrors.password ? `${formId}-password-error` : ''}`.trim()}
                     className={`w-full h-11 sm:h-12 pl-10 sm:pl-11 pr-10 sm:pr-11 py-2.5 sm:py-3 bg-white text-sm sm:text-base text-text-primary rounded-xl border ${
                       fieldErrors.password
                         ? 'border-error focus:border-error focus:ring-error/20'
@@ -508,6 +583,84 @@ export const RegisterPage = () => {
                     className="text-xs text-error font-medium pt-1"
                   >
                     {fieldErrors.password}
+                  </p>
+                )}
+              </div>
+
+              {/* Field 4: Confirm Password */}
+              <div className="w-full">
+                <label
+                  htmlFor={`${formId}-confirmPassword`}
+                  className="block font-label-md text-xs sm:text-sm text-text-primary font-semibold mb-2"
+                >
+                  Confirm Password <span className="text-error" aria-hidden="true">*</span>
+                </label>
+                <div className="relative rounded-xl shadow-xs w-full">
+                  <div className="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none text-text-muted">
+                    <Lock className="w-4 h-4 sm:w-5 sm:h-5" aria-hidden="true" />
+                  </div>
+                  <input
+                    id={`${formId}-confirmPassword`}
+                    name="confirmPassword"
+                    type={showConfirmPassword ? 'text' : 'password'}
+                    required
+                    autoComplete="new-password"
+                    value={confirmPassword}
+                    onChange={handleConfirmPasswordChange}
+                    onBlur={handleConfirmPasswordBlur}
+                    placeholder="Re-enter your password"
+                    aria-invalid={Boolean(fieldErrors.confirmPassword)}
+                    aria-describedby={
+                      fieldErrors.confirmPassword
+                        ? `${formId}-confirmPassword-error`
+                        : passwordsMatch
+                          ? `${formId}-confirmPassword-success`
+                          : undefined
+                    }
+                    className={`w-full h-11 sm:h-12 pl-10 sm:pl-11 pr-10 sm:pr-11 py-2.5 sm:py-3 bg-white text-sm sm:text-base text-text-primary rounded-xl border ${
+                      fieldErrors.confirmPassword
+                        ? 'border-error focus:border-error focus:ring-error/20'
+                        : passwordsMatch
+                          ? 'border-emerald-500 focus:border-emerald-500 focus:ring-emerald-500/20'
+                          : 'border-slate-300 focus:border-btn-primary focus:ring-btn-primary/20'
+                    } focus:ring-2 outline-none transition placeholder:text-text-muted box-border`}
+                  />
+                  {/* Confirm Password Show/Hide Toggle */}
+                  <button
+                    type="button"
+                    onClick={() => setShowConfirmPassword(!showConfirmPassword)}
+                    aria-label={showConfirmPassword ? 'Hide confirm password' : 'Show confirm password'}
+                    aria-pressed={showConfirmPassword}
+                    className="absolute inset-y-0 right-0 pr-3.5 flex items-center text-text-muted hover:text-text-primary focus:outline-none focus-visible:ring-2 focus-visible:ring-btn-primary/40 rounded-r-xl transition-colors cursor-pointer"
+                  >
+                    {showConfirmPassword ? (
+                      <EyeOff className="w-4 h-4 sm:w-5 sm:h-5" aria-hidden="true" />
+                    ) : (
+                      <Eye className="w-4 h-4 sm:w-5 sm:h-5" aria-hidden="true" />
+                    )}
+                  </button>
+                </div>
+
+                {fieldErrors.confirmPassword && (
+                  <p
+                    id={`${formId}-confirmPassword-error`}
+                    role="alert"
+                    aria-live="polite"
+                    className="text-xs text-error font-medium pt-1"
+                  >
+                    {fieldErrors.confirmPassword}
+                  </p>
+                )}
+
+                {!fieldErrors.confirmPassword && passwordsMatch && (
+                  <p
+                    id={`${formId}-confirmPassword-success`}
+                    role="status"
+                    aria-live="polite"
+                    className="text-xs text-emerald-600 font-medium pt-1 flex items-center gap-1.5"
+                  >
+                    <CheckCircle2 className="w-3.5 h-3.5 flex-shrink-0" aria-hidden="true" />
+                    <span>Passwords match</span>
                   </p>
                 )}
               </div>
