@@ -1,64 +1,136 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import { useParams, Link, useNavigate } from 'react-router-dom';
 import { discussionsService } from '../../../services/discussionsService';
-import { DEFAULT_USER, resolveApiUrl } from '../../../services/api';
+import { useAuth } from '../../../context/AuthContext';
 import Avatar from '../../../components/common/Avatar';
 import DiscussionAttachmentPicker from '../components/DiscussionAttachmentPicker';
 import DiscussionAttachmentList from '../components/DiscussionAttachmentList';
+import CreateDiscussionModal from '../components/CreateDiscussionModal';
+import RelativeDate from '../components/RelativeDate';
+import {
+  DISCUSSION_REACTIONS,
+  formatCategoryLabel,
+  getUserOrganizationName,
+  isOrgAdminOrOwner,
+  canModifyDiscussion,
+  canModifyComment,
+  getDiscussionReactionCounts,
+  getUserReactions,
+} from '../constants';
 
 export const DiscussionThreadPage = () => {
   const { id } = useParams();
   const navigate = useNavigate();
+  const { user } = useAuth();
+  const orgName = getUserOrganizationName(user);
+  const canPin = isOrgAdminOrOwner(user);
+
   const [discussion, setDiscussion] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
+
+  const [comments, setComments] = useState([]);
+  const [commentsLoading, setCommentsLoading] = useState(true);
+  const [commentsError, setCommentsError] = useState(null);
+
   const [replyText, setReplyText] = useState('');
   const [replyAttachmentIds, setReplyAttachmentIds] = useState([]);
   const [isUploadingReplyAttachments, setIsUploadingReplyAttachments] = useState(false);
   const [attachmentPickerKey, setAttachmentPickerKey] = useState(0);
   const [isPostingReply, setIsPostingReply] = useState(false);
   const [replyError, setReplyError] = useState(null);
-  const [reactions, setReactions] = useState({});
 
-  useEffect(() => {
-    loadThread();
+  const [reactionCounts, setReactionCounts] = useState({});
+  const [userReactions, setUserReactions] = useState([]);
+  const [reactionError, setReactionError] = useState(null);
+
+  const [isEditModalOpen, setIsEditModalOpen] = useState(false);
+  const [isTogglingPin, setIsTogglingPin] = useState(false);
+  const [isDeletingThread, setIsDeletingThread] = useState(false);
+  const [actionError, setActionError] = useState(null);
+
+  const [editingCommentId, setEditingCommentId] = useState(null);
+  const [editingCommentText, setEditingCommentText] = useState('');
+  const [isSavingComment, setIsSavingComment] = useState(false);
+
+  const loadComments = useCallback(async () => {
+    try {
+      setCommentsLoading(true);
+      setCommentsError(null);
+      const data = await discussionsService.listComments(id);
+      setComments(Array.isArray(data) ? data : []);
+    } catch (err) {
+      const detail = err?.response?.data?.detail;
+      setCommentsError(detail?.message || (typeof detail === 'string' ? detail : null) || 'Failed to load replies.');
+    } finally {
+      setCommentsLoading(false);
+    }
   }, [id]);
 
-  const loadThread = async () => {
+  const loadThread = useCallback(async () => {
     try {
       setLoading(true);
       setError(null);
       const data = await discussionsService.getDiscussion(id);
       setDiscussion(data);
-      try {
-        setReactions(JSON.parse(data.reactions || '{}'));
-      } catch {
-        setReactions({});
-      }
+      setReactionCounts(getDiscussionReactionCounts(data));
+      setUserReactions(getUserReactions(data));
     } catch (err) {
-      setError(err?.response?.data?.detail || 'Failed to load discussion thread');
+      const detail = err?.response?.data?.detail;
+      setError(detail?.message || (typeof detail === 'string' ? detail : null) || 'Failed to load discussion thread');
     } finally {
       setLoading(false);
     }
+  }, [id]);
+
+  useEffect(() => {
+    loadThread();
+    loadComments();
+  }, [loadThread, loadComments]);
+
+  const handleToggleReaction = async (emoji) => {
+    try {
+      setReactionError(null);
+      const res = await discussionsService.toggleReaction(id, emoji);
+      if (res?.reaction_counts) {
+        setReactionCounts(res.reaction_counts);
+      }
+      if (Array.isArray(res?.user_reactions)) {
+        setUserReactions(res.user_reactions);
+      }
+    } catch (err) {
+      const detail = err?.response?.data?.detail;
+      setReactionError(detail?.message || (typeof detail === 'string' ? detail : null) || 'Failed to update reaction');
+    }
   };
 
-  const handleAddReaction = async (emoji) => {
+  const handleTogglePin = async () => {
+    if (!discussion || !canPin) return;
     try {
-      const res = await discussionsService.toggleReaction(id, emoji);
-      if (res?.reactions) {
-        setReactions(res.reactions);
-      } else {
-        setReactions((prev) => ({
-          ...prev,
-          [emoji]: (prev[emoji] || 0) + 1,
-        }));
-      }
-    } catch {
-      // optimistic update
-      setReactions((prev) => ({
-        ...prev,
-        [emoji]: (prev[emoji] || 0) + 1,
-      }));
+      setIsTogglingPin(true);
+      setActionError(null);
+      const updated = await discussionsService.togglePin(discussion.id, !discussion.is_pinned);
+      setDiscussion(updated);
+    } catch (err) {
+      const detail = err?.response?.data?.detail;
+      setActionError(detail?.message || (typeof detail === 'string' ? detail : null) || 'Failed to update pin status');
+    } finally {
+      setIsTogglingPin(false);
+    }
+  };
+
+  const handleDeleteThread = async () => {
+    if (!discussion) return;
+    if (!window.confirm(`Delete "${discussion.title}"? This action cannot be undone.`)) return;
+    try {
+      setIsDeletingThread(true);
+      setActionError(null);
+      await discussionsService.deleteDiscussion(discussion.id);
+      navigate('/workspace/discussions');
+    } catch (err) {
+      const detail = err?.response?.data?.detail;
+      setActionError(detail?.message || (typeof detail === 'string' ? detail : null) || 'Failed to delete discussion');
+      setIsDeletingThread(false);
     }
   };
 
@@ -75,17 +147,46 @@ export const DiscussionThreadPage = () => {
         content: replyText.trim() || undefined,
         attachment_ids: hasAttachments ? replyAttachmentIds : undefined,
       });
-      setDiscussion((prev) => ({
-        ...prev,
-        comments: [...(prev.comments || []), newComment],
-      }));
+      setComments((prev) => [...prev, newComment]);
       setReplyText('');
       setReplyAttachmentIds([]);
       setAttachmentPickerKey((k) => k + 1);
     } catch (err) {
-      setReplyError(err?.response?.data?.detail?.message || err?.response?.data?.detail || 'Failed to post reply');
+      const detail = err?.response?.data?.detail;
+      setReplyError(detail?.message || (typeof detail === 'string' ? detail : null) || 'Failed to post reply');
     } finally {
       setIsPostingReply(false);
+    }
+  };
+
+  const handleSaveCommentEdit = async (commentId) => {
+    if (!editingCommentText.trim()) return;
+    try {
+      setIsSavingComment(true);
+      setReplyError(null);
+      const updated = await discussionsService.updateComment(id, commentId, {
+        content: editingCommentText.trim(),
+      });
+      setComments((prev) => prev.map((c) => (c.id === commentId ? updated : c)));
+      setEditingCommentId(null);
+      setEditingCommentText('');
+    } catch (err) {
+      const detail = err?.response?.data?.detail;
+      setReplyError(detail?.message || (typeof detail === 'string' ? detail : null) || 'Failed to update reply');
+    } finally {
+      setIsSavingComment(false);
+    }
+  };
+
+  const handleDeleteComment = async (commentId) => {
+    if (!window.confirm('Delete this reply?')) return;
+    try {
+      setReplyError(null);
+      await discussionsService.deleteComment(id, commentId);
+      setComments((prev) => prev.filter((c) => c.id !== commentId));
+    } catch (err) {
+      const detail = err?.response?.data?.detail;
+      setReplyError(detail?.message || (typeof detail === 'string' ? detail : null) || 'Failed to delete reply');
     }
   };
 
@@ -116,41 +217,47 @@ export const DiscussionThreadPage = () => {
     );
   }
 
-  const author = discussion.author || {
-    full_name: 'Team Member',
-    title: 'Author',
-    avatar_url: '',
-  };
-
-  const comments = discussion.comments || [];
+  const author = discussion.author;
+  const authorName = author?.full_name || author?.display_name || 'Unknown User';
+  const canEditOrDelete = canModifyDiscussion(discussion, user);
 
   return (
     <div className="w-full flex flex-col gap-space-lg">
-      {/* Top Banner / Breadcrumb */}
+      {/* Top Banner / Back Link */}
       <div className="flex flex-col md:flex-row md:items-end justify-between gap-space-md">
         <div>
           <div className="flex items-center gap-2 mb-1">
             <span className="px-2 py-0.5 rounded-full bg-primary-fixed text-primary font-label-sm text-label-sm tracking-wide uppercase">
-              Ops Hub Communication
+              Discussion Thread
             </span>
-            <span className="w-1.5 h-1.5 rounded-full bg-text-muted" />
-            <span className="font-label-sm text-label-sm text-text-secondary">Sync Engine v4.8</span>
+            {orgName && (
+              <>
+                <span className="w-1.5 h-1.5 rounded-full bg-text-muted" />
+                <span className="font-label-sm text-label-sm text-text-secondary">{orgName}</span>
+              </>
+            )}
           </div>
           <h1 className="font-headline-xl text-headline-xl text-text-primary tracking-tight">
-            Team Comms & Incident Threads
+            Team Discussions
           </h1>
-          <p className="font-body-md text-body-md text-text-secondary mt-1">
-            Real-time multi-team engineering threads, architectural RFCs, and decision records.
-          </p>
         </div>
         <Link
           to="/workspace/discussions"
-          className="px-4 py-2 bg-surface-card hover:bg-canvas-lavender text-text-primary border border-border-subtle rounded-lg font-label-md text-label-md flex items-center gap-1.5 shadow-sm transition-all"
+          className="px-4 py-2 bg-surface-card hover:bg-canvas-lavender text-text-primary border border-border-subtle rounded-lg font-label-md text-label-md flex items-center gap-1.5 shadow-sm transition-all self-start md:self-auto"
         >
           <span className="material-symbols-outlined text-[18px]">arrow_back</span>
           <span>Back to Feed</span>
         </Link>
       </div>
+
+      {actionError && (
+        <div className="px-4 py-2.5 bg-red-50 border border-red-200 text-red-700 text-sm rounded-xl flex items-center justify-between">
+          <span>{actionError}</span>
+          <button type="button" onClick={() => setActionError(null)} className="text-red-500 hover:text-red-700">
+            <span className="material-symbols-outlined text-base">close</span>
+          </button>
+        </div>
+      )}
 
       {/* Main Discussion Thread Container */}
       <article className="bg-surface-card rounded-2xl shadow-sm border border-border-subtle p-space-lg flex flex-col gap-space-md">
@@ -161,21 +268,51 @@ export const DiscussionThreadPage = () => {
               Discussions
             </Link>
             <span className="material-symbols-outlined text-[14px]">chevron_right</span>
-            <span className="capitalize">{discussion.category || 'General'}</span>
+            <span>{formatCategoryLabel(discussion.category)}</span>
             <span className="material-symbols-outlined text-[14px]">chevron_right</span>
-            <span className="text-text-secondary truncate max-w-[200px]">{discussion.title}</span>
+            <span className="text-text-secondary truncate max-w-[240px]">{discussion.title}</span>
           </div>
           <div className="flex items-center gap-2">
             {discussion.is_pinned && (
               <span className="px-2.5 py-1 rounded-full bg-severity-critical/15 text-severity-critical font-label-sm text-label-sm flex items-center gap-1 font-semibold">
                 <span className="material-symbols-outlined text-[14px]">push_pin</span>
-                <span>Pinned Announcement</span>
+                <span>Pinned</span>
               </span>
             )}
-            <span className="px-2.5 py-1 rounded-full bg-status-wip/15 text-status-wip font-label-sm text-label-sm flex items-center gap-1">
-              <span className="w-1.5 h-1.5 rounded-full bg-status-wip" />
-              <span>In Flight Ops</span>
-            </span>
+            {canPin && (
+              <button
+                type="button"
+                onClick={handleTogglePin}
+                disabled={isTogglingPin}
+                className="px-2.5 py-1 rounded-lg border border-border-subtle hover:bg-canvas-lavender text-text-secondary font-label-sm text-label-sm flex items-center gap-1 transition-colors disabled:opacity-50"
+              >
+                <span className="material-symbols-outlined text-[15px]">
+                  {discussion.is_pinned ? 'keep_off' : 'push_pin'}
+                </span>
+                <span>{discussion.is_pinned ? 'Unpin' : 'Pin'}</span>
+              </button>
+            )}
+            {canEditOrDelete && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => setIsEditModalOpen(true)}
+                  className="px-2.5 py-1 rounded-lg border border-border-subtle hover:bg-canvas-lavender text-text-secondary font-label-sm text-label-sm flex items-center gap-1 transition-colors"
+                >
+                  <span className="material-symbols-outlined text-[15px]">edit</span>
+                  <span>Edit</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleDeleteThread}
+                  disabled={isDeletingThread}
+                  className="px-2.5 py-1 rounded-lg border border-red-200 hover:bg-red-50 text-severity-blocker font-label-sm text-label-sm flex items-center gap-1 transition-colors disabled:opacity-50"
+                >
+                  <span className="material-symbols-outlined text-[15px]">delete</span>
+                  <span>{isDeletingThread ? 'Deleting...' : 'Delete'}</span>
+                </button>
+              </>
+            )}
           </div>
         </div>
 
@@ -185,77 +322,49 @@ export const DiscussionThreadPage = () => {
           <div className="flex items-start justify-between gap-space-md">
             <div className="flex items-center gap-3">
               <Avatar
-                src={author.avatar_url}
-                name={author.full_name}
+                src={author?.avatar_url}
+                name={authorName}
                 size="xl"
                 shape="rounded-xl"
                 ring="ring-2 ring-primary-fixed shadow-sm"
               />
               <div className="flex flex-col">
-                <div className="flex items-center gap-1.5">
-                  <span className="font-headline-sm text-headline-sm text-text-primary">{author.full_name}</span>
-                  <span className="material-symbols-outlined text-[16px] text-status-open" title="Verified Staff">
-                    verified
-                  </span>
-                  <span className="px-2 py-0.5 rounded bg-surface-container text-primary font-label-sm text-label-sm font-medium">
-                    {author.title || 'Architect'}
-                  </span>
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  <span className="font-headline-sm text-headline-sm text-text-primary">{authorName}</span>
+                  {author?.title && (
+                    <span className="px-2 py-0.5 rounded bg-surface-container text-primary font-label-sm text-label-sm font-medium">
+                      {author.title}
+                    </span>
+                  )}
                 </div>
                 <div className="flex items-center gap-2 mt-0.5 text-text-muted font-body-sm text-body-sm">
-                  <span>
-                    Posted {discussion.created_at ? new Date(discussion.created_at).toLocaleDateString() : 'Recently'}
-                  </span>
-                  <span>•</span>
-                  <span className="flex items-center gap-1">
-                    <span className="material-symbols-outlined text-[14px]">schedule</span>
-                    <span>Maintenance Window: 120 mins</span>
-                  </span>
+                  <RelativeDate date={discussion.created_at} prefix="Posted " />
                 </div>
               </div>
             </div>
-            <div className="hidden sm:flex items-center gap-1.5 px-3 py-1 rounded-lg bg-canvas-lavender text-text-secondary font-label-sm text-label-sm">
-              <span className="material-symbols-outlined text-[16px] text-primary">public</span>
-              <span>All Engineering & SRE</span>
-            </div>
+            {discussion.visibility && (
+              <div className="hidden sm:flex items-center gap-1.5 px-3 py-1 rounded-lg bg-canvas-lavender text-text-secondary font-label-sm text-label-sm">
+                <span className="material-symbols-outlined text-[16px] text-primary">public</span>
+                <span>{discussion.visibility}</span>
+              </div>
+            )}
           </div>
 
           {/* Thread Title */}
-          <h1 className="font-headline-lg text-headline-lg text-text-primary leading-tight">
+          <h2 className="font-headline-lg text-headline-lg text-text-primary leading-tight">
             {discussion.title}
-          </h1>
+          </h2>
 
           {/* Thread Body Text */}
           <div className="text-text-secondary font-body-md text-body-md space-y-3 leading-relaxed whitespace-pre-wrap">
             {discussion.content}
           </div>
 
-          {/* Quick Highlight Card / Safeguards */}
-          <div className="p-4 bg-canvas-lavender rounded-xl flex flex-col md:flex-row gap-4 my-2 border border-border-subtle">
-            <div className="flex items-start gap-3 flex-1">
-              <span className="material-symbols-outlined text-[20px] text-status-resolved mt-0.5">verified_user</span>
-              <div>
-                <h4 className="font-label-lg text-label-lg text-text-primary font-semibold">Safety Mitigation</h4>
-                <p className="font-body-sm text-body-sm text-text-secondary mt-0.5">
-                  Automated snapshot capture with active standby replica synched for safe fallback.
-                </p>
-              </div>
-            </div>
-            <div className="flex items-start gap-3 flex-1">
-              <span className="material-symbols-outlined text-[20px] text-status-open mt-0.5">ring_volume</span>
-              <div>
-                <h4 className="font-label-lg text-label-lg text-text-primary font-semibold">Incident Bridge</h4>
-                <p className="font-body-sm text-body-sm text-text-secondary mt-0.5">
-                  War room bridge active in Discord voice #eng-war-room with live telemetry monitoring.
-                </p>
-              </div>
-            </div>
-          </div>
-
           {/* Real Discussion Topic Attachments */}
           {discussion.attachments && discussion.attachments.length > 0 && (
             <div className="pt-2">
               <h4 className="font-label-sm text-label-sm text-text-secondary uppercase tracking-wider mb-1">
-                Attachments &amp; Artifacts ({discussion.attachments.length})
+                Attachments ({discussion.attachments.length})
               </h4>
               <DiscussionAttachmentList
                 attachments={discussion.attachments}
@@ -264,32 +373,35 @@ export const DiscussionThreadPage = () => {
             </div>
           )}
 
-          {/* Reactions Bar */}
-          <div className="flex items-center justify-between pt-2 border-t border-border-subtle">
+          {/* Reactions Bar (same set & persisted per user as list view) */}
+          <div className="flex flex-col gap-2 pt-2 border-t border-border-subtle">
             <div className="flex items-center gap-1.5 flex-wrap">
-              {['🚀', '👀', '👍', '❤️', '🙌'].map((emoji) => (
-                <button
-                  key={emoji}
-                  type="button"
-                  onClick={() => handleAddReaction(emoji)}
-                  className="px-2.5 py-1 rounded-full bg-surface-container text-primary font-label-sm text-label-sm flex items-center gap-1 hover:bg-surface-container-high transition-colors"
-                >
-                  <span>{emoji}</span>
-                  <span className="font-semibold text-text-secondary">{reactions[emoji] || 0}</span>
-                </button>
-              ))}
+              {DISCUSSION_REACTIONS.map((emoji) => {
+                const isReacted = userReactions.includes(emoji);
+                const count = reactionCounts[emoji] || 0;
+                return (
+                  <button
+                    key={emoji}
+                    type="button"
+                    onClick={() => handleToggleReaction(emoji)}
+                    aria-pressed={isReacted}
+                    className={`px-2.5 py-1 rounded-full font-label-sm text-label-sm flex items-center gap-1 transition-colors ${
+                      isReacted
+                        ? 'bg-surface-container text-primary ring-1 ring-primary/40 font-semibold'
+                        : 'bg-canvas-main hover:bg-surface-container text-text-primary'
+                    }`}
+                  >
+                    <span>{emoji}</span>
+                    <span className={isReacted ? 'font-semibold text-primary' : 'font-semibold text-text-secondary'}>
+                      {count}
+                    </span>
+                  </button>
+                );
+              })}
             </div>
-            <div className="flex items-center gap-3 text-text-muted font-body-sm text-body-sm">
-              <span className="flex items-center gap-1">
-                <span className="material-symbols-outlined text-[16px]">visibility</span>
-                <span>142 views</span>
-              </span>
-              <span>•</span>
-              <span className="flex items-center gap-1 text-primary font-label-sm text-label-sm">
-                <span className="material-symbols-outlined text-[16px]">bookmark_border</span>
-                <span>Saved</span>
-              </span>
-            </div>
+            {reactionError && (
+              <p className="text-xs text-red-600">{reactionError}</p>
+            )}
           </div>
         </div>
 
@@ -311,62 +423,138 @@ export const DiscussionThreadPage = () => {
           </div>
         </div>
 
-        {/* Replies List */}
+        {/* Replies List (Loading, Error, Empty, Loaded States) */}
         <div className="space-y-space-md">
-          {comments.map((comment) => {
-            const commentAuthor = comment.author || {
-              full_name: 'Engineering Contributor',
-              title: 'Member',
-              avatar_url: DEFAULT_USER.avatar_url,
-            };
-            return (
-              <div
-                key={comment.id}
-                className="p-4 rounded-xl bg-canvas-main hover:bg-canvas-lavender/40 border border-border-subtle transition-colors flex gap-3.5"
+          {commentsLoading ? (
+            <div className="py-8 flex items-center justify-center gap-2 text-text-muted font-body-md">
+              <span className="w-4 h-4 border-2 border-btn-primary border-t-transparent rounded-full animate-spin" />
+              <span>Loading replies...</span>
+            </div>
+          ) : commentsError ? (
+            <div className="p-6 rounded-xl bg-red-50/70 border border-red-200 text-center">
+              <p className="font-body-md text-red-700">{commentsError}</p>
+              <button
+                type="button"
+                onClick={loadComments}
+                className="mt-3 px-4 py-1.5 bg-btn-primary hover:bg-primary-hover text-on-primary rounded-lg font-label-sm text-label-sm"
               >
-                <Avatar
-                  src={commentAuthor.avatar_url}
-                  name={commentAuthor.full_name}
-                  size="md"
-                  shape="rounded-lg"
-                  className="shrink-0"
-                />
-                <div className="flex flex-col flex-1 min-w-0">
-                  <div className="flex items-baseline justify-between">
-                    <div className="flex items-center gap-2 flex-wrap">
-                      <span className="font-label-md text-label-md text-text-primary font-bold">
-                        {commentAuthor.full_name}
-                      </span>
-                      <span className="px-2 py-0.2 rounded bg-surface-container text-primary font-label-sm text-label-sm">
-                        {commentAuthor.title || 'Engineer'}
-                      </span>
-                      <span className="text-text-muted text-label-sm">•</span>
-                      <span className="font-body-sm text-body-sm text-text-muted">
-                        {comment.created_at ? new Date(comment.created_at).toLocaleTimeString() : 'Recently'}
-                      </span>
-                    </div>
-                  </div>
-                  {comment.content && (
-                    <p className="font-body-md text-body-md text-text-secondary mt-1 whitespace-pre-wrap">
-                      {comment.content}
-                    </p>
-                  )}
-                  {comment.attachments && comment.attachments.length > 0 && (
-                    <DiscussionAttachmentList
-                      attachments={comment.attachments}
-                      discussionId={discussion.id}
-                    />
-                  )}
-                </div>
-              </div>
-            );
-          })}
-
-          {comments.length === 0 && (
+                Retry
+              </button>
+            </div>
+          ) : comments.length === 0 ? (
             <div className="py-8 text-center text-text-muted font-body-md">
               <span className="material-symbols-outlined text-[32px] text-text-muted mb-1 block">forum</span>
-              No replies yet. Start the conversation below!
+              No replies yet. Start the conversation below.
             </div>
+          ) : (
+            comments.map((comment) => {
+              const commentAuthor = comment.author;
+              const commentAuthorName =
+                commentAuthor?.full_name || commentAuthor?.display_name || 'Unknown User';
+              const canManageComment = canModifyComment(comment, user);
+              const isEditingThis = editingCommentId === comment.id;
+
+              return (
+                <div
+                  key={comment.id}
+                  className="p-4 rounded-xl bg-canvas-main hover:bg-canvas-lavender/40 border border-border-subtle transition-colors flex gap-3.5"
+                >
+                  <Avatar
+                    src={commentAuthor?.avatar_url}
+                    name={commentAuthorName}
+                    size="md"
+                    shape="rounded-lg"
+                    className="shrink-0"
+                  />
+                  <div className="flex flex-col flex-1 min-w-0">
+                    <div className="flex items-baseline justify-between gap-2">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <span className="font-label-md text-label-md text-text-primary font-bold">
+                          {commentAuthorName}
+                        </span>
+                        {commentAuthor?.title && (
+                          <span className="px-2 py-0.2 rounded bg-surface-container text-primary font-label-sm text-label-sm">
+                            {commentAuthor.title}
+                          </span>
+                        )}
+                        <span className="text-text-muted text-label-sm">•</span>
+                        <RelativeDate
+                          date={comment.created_at}
+                          className="font-body-sm text-body-sm text-text-muted"
+                        />
+                      </div>
+                      {canManageComment && !isEditingThis && (
+                        <div className="flex items-center gap-1 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setEditingCommentId(comment.id);
+                              setEditingCommentText(comment.content || '');
+                            }}
+                            title="Edit reply"
+                            className="p-1 rounded text-text-muted hover:text-btn-primary hover:bg-surface-card transition-colors"
+                          >
+                            <span className="material-symbols-outlined text-[16px]">edit</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteComment(comment.id)}
+                            title="Delete reply"
+                            className="p-1 rounded text-text-muted hover:text-severity-blocker hover:bg-red-50 transition-colors"
+                          >
+                            <span className="material-symbols-outlined text-[16px]">delete</span>
+                          </button>
+                        </div>
+                      )}
+                    </div>
+
+                    {isEditingThis ? (
+                      <div className="mt-2 flex flex-col gap-2">
+                        <textarea
+                          value={editingCommentText}
+                          onChange={(e) => setEditingCommentText(e.target.value)}
+                          rows={2}
+                          className="w-full p-2.5 bg-surface-card border border-border-subtle rounded-lg font-body-md text-body-md text-text-primary focus:outline-none resize-none"
+                        />
+                        <div className="flex items-center gap-2 justify-end">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setEditingCommentId(null);
+                              setEditingCommentText('');
+                            }}
+                            className="px-3 py-1 rounded-lg text-text-secondary hover:bg-surface-card font-label-sm text-label-sm"
+                          >
+                            Cancel
+                          </button>
+                          <button
+                            type="button"
+                            disabled={isSavingComment || !editingCommentText.trim()}
+                            onClick={() => handleSaveCommentEdit(comment.id)}
+                            className="px-3 py-1 rounded-lg bg-btn-primary text-on-primary font-label-sm text-label-sm disabled:opacity-50"
+                          >
+                            {isSavingComment ? 'Saving...' : 'Save'}
+                          </button>
+                        </div>
+                      </div>
+                    ) : (
+                      comment.content && (
+                        <p className="font-body-md text-body-md text-text-secondary mt-1 whitespace-pre-wrap">
+                          {comment.content}
+                        </p>
+                      )
+                    )}
+
+                    {comment.attachments && comment.attachments.length > 0 && (
+                      <DiscussionAttachmentList
+                        attachments={comment.attachments}
+                        discussionId={discussion.id}
+                      />
+                    )}
+                  </div>
+                </div>
+              );
+            })
           )}
         </div>
 
@@ -379,7 +567,7 @@ export const DiscussionThreadPage = () => {
             value={replyText}
             onChange={(e) => setReplyText(e.target.value)}
             rows={3}
-            placeholder="Share insights, propose mitigations, or drop questions..."
+            placeholder="Share insights, feedback, or follow-up questions..."
             className="w-full p-3.5 bg-canvas-main border border-border-subtle rounded-xl font-body-md text-body-md text-text-primary placeholder:text-text-muted focus:outline-none focus:bg-surface-card resize-none"
           />
 
@@ -402,7 +590,7 @@ export const DiscussionThreadPage = () => {
           )}
           <div className="flex items-center justify-between pt-1">
             <span className="font-body-sm text-body-sm text-text-muted">
-              Press Enter or click Post to send to thread
+              Click Post Reply to send to thread
             </span>
             <button
               type="submit"
@@ -417,9 +605,15 @@ export const DiscussionThreadPage = () => {
           </div>
         </form>
       </article>
+
+      <CreateDiscussionModal
+        isOpen={isEditModalOpen}
+        onClose={() => setIsEditModalOpen(false)}
+        initialDiscussion={discussion}
+        onDiscussionUpdated={(updated) => setDiscussion(updated)}
+      />
     </div>
   );
 };
 
 export default DiscussionThreadPage;
-

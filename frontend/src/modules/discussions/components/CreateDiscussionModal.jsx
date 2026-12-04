@@ -1,22 +1,46 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import { discussionsService } from '../../../services/discussionsService';
+import { useAuth } from '../../../context/AuthContext';
 import { lockScroll, unlockScroll } from '../../../utils/scrollLock';
 import DiscussionAttachmentPicker from './DiscussionAttachmentPicker';
+import { DISCUSSION_CATEGORIES, isOrgAdminOrOwner } from '../constants';
 
-export const CreateDiscussionModal = ({ isOpen, onClose, onDiscussionCreated }) => {
+export const CreateDiscussionModal = ({
+  isOpen,
+  onClose,
+  onDiscussionCreated,
+  initialDiscussion = null,
+  onDiscussionUpdated,
+}) => {
+  const { user } = useAuth();
+  const canPin = isOrgAdminOrOwner(user);
+  const isEditing = Boolean(initialDiscussion?.id);
+
   const triggerRef = useRef(null);
   const modalRef = useRef(null);
-  const [discussionType, setDiscussionType] = useState('discussion'); // announcement, discussion, question
-  const [audienceScope, setAudienceScope] = useState('All Engineering & SRE');
+  const [category, setCategory] = useState('general');
   const [title, setTitle] = useState('');
   const [content, setContent] = useState('');
   const [isPinned, setIsPinned] = useState(false);
-  const [sendNotification, setSendNotification] = useState(true);
   const [attachmentIds, setAttachmentIds] = useState([]);
   const [isUploadingAttachments, setIsUploadingAttachments] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [error, setError] = useState(null);
+
+  useEffect(() => {
+    if (isOpen) {
+      setTitle(initialDiscussion?.title || '');
+      setContent(initialDiscussion?.content || '');
+      const initialCat = (initialDiscussion?.category || 'general').toLowerCase();
+      setCategory(
+        DISCUSSION_CATEGORIES.some((c) => c.value === initialCat) ? initialCat : 'general'
+      );
+      setIsPinned(Boolean(initialDiscussion?.is_pinned));
+      setAttachmentIds([]);
+      setError(null);
+    }
+  }, [isOpen, initialDiscussion]);
 
   // Focus management & body scroll lock
   useEffect(() => {
@@ -53,6 +77,9 @@ export const CreateDiscussionModal = ({ isOpen, onClose, onDiscussionCreated }) 
 
   if (!isOpen || typeof document === 'undefined') return null;
 
+  const selectedCategoryMeta =
+    DISCUSSION_CATEGORIES.find((c) => c.value === category) || DISCUSSION_CATEGORIES[0];
+
   const handleSubmit = async (e) => {
     e.preventDefault();
     if (!title.trim()) {
@@ -67,20 +94,31 @@ export const CreateDiscussionModal = ({ isOpen, onClose, onDiscussionCreated }) 
     try {
       setIsSubmitting(true);
       setError(null);
-      const payload = {
-        title: title.trim(),
-        content: content.trim(),
-        category: discussionType,
-        is_pinned: isPinned,
-        attachment_ids: attachmentIds.length > 0 ? attachmentIds : undefined,
-      };
-      const created = await discussionsService.createDiscussion(payload);
-      if (onDiscussionCreated) {
-        onDiscussionCreated(created);
+
+      if (isEditing) {
+        const updatePayload = {
+          title: title.trim(),
+          content: content.trim(),
+          category,
+          ...(canPin ? { is_pinned: isPinned } : {}),
+        };
+        const updated = await discussionsService.updateDiscussion(initialDiscussion.id, updatePayload);
+        onDiscussionUpdated?.(updated);
+      } else {
+        const createPayload = {
+          title: title.trim(),
+          content: content.trim(),
+          category,
+          is_pinned: canPin ? isPinned : false,
+          attachment_ids: attachmentIds.length > 0 ? attachmentIds : undefined,
+        };
+        const created = await discussionsService.createDiscussion(createPayload);
+        onDiscussionCreated?.(created);
       }
-      onClose();
+      onClose?.();
     } catch (err) {
-      setError(err?.response?.data?.detail?.message || err?.response?.data?.detail || 'Failed to create discussion');
+      const detail = err?.response?.data?.detail;
+      setError(detail?.message || (typeof detail === 'string' ? detail : null) || 'Failed to save discussion');
     } finally {
       setIsSubmitting(false);
     }
@@ -95,7 +133,10 @@ export const CreateDiscussionModal = ({ isOpen, onClose, onDiscussionCreated }) 
       }}
       className="fixed inset-0 z-50 flex items-center justify-center p-2 sm:p-4 bg-slate-900/40 backdrop-blur-xs overflow-y-auto"
     >
-      <div className="relative bg-surface-card w-full max-w-2xl rounded-2xl shadow-2xl border border-border-subtle overflow-hidden my-auto max-h-[92vh] overflow-y-auto animate-in fade-in zoom-in-95 duration-200">
+      <div
+        ref={modalRef}
+        className="relative bg-surface-card w-full max-w-2xl rounded-2xl shadow-2xl border border-border-subtle overflow-hidden my-auto max-h-[92vh] overflow-y-auto animate-in fade-in zoom-in-95 duration-200"
+      >
         {/* Modal Top Accent Banner */}
         <div className="h-1.5 bg-gradient-to-r from-btn-primary via-primary-light to-secondary-container" />
 
@@ -106,14 +147,13 @@ export const CreateDiscussionModal = ({ isOpen, onClose, onDiscussionCreated }) 
               <span className="material-symbols-outlined text-[22px]">forum</span>
             </div>
             <div>
-              <div className="flex items-center gap-2">
-                <h2 className="font-headline-md text-headline-md text-text-primary">Create Discussion</h2>
-                <span className="px-2 py-0.5 rounded-md bg-canvas-lavender text-text-secondary font-label-sm text-label-sm">
-                  Prompt 62
-                </span>
-              </div>
+              <h2 className="font-headline-md text-headline-md text-text-primary">
+                {isEditing ? 'Edit Discussion' : 'Create Discussion'}
+              </h2>
               <p className="font-body-sm text-body-sm text-text-secondary mt-0.5">
-                Broadcast architecture decisions, updates, or query engineers
+                {isEditing
+                  ? 'Update discussion details, category, or content'
+                  : 'Share updates, architectural RFCs, or questions with your organization'}
               </p>
             </div>
           </div>
@@ -135,76 +175,31 @@ export const CreateDiscussionModal = ({ isOpen, onClose, onDiscussionCreated }) 
         )}
 
         <form onSubmit={handleSubmit} className="px-space-lg space-y-space-md py-space-md">
-          {/* Segmented Type Selector */}
+          {/* Segmented Category Selector */}
           <div className="flex flex-col gap-1.5">
             <label className="font-label-sm text-label-sm text-text-secondary uppercase tracking-wider">
-              Discussion Type
+              Category
             </label>
-            <div className="grid grid-cols-3 gap-1.5 p-1 bg-canvas-lavender rounded-xl">
-              <button
-                type="button"
-                onClick={() => setDiscussionType('announcement')}
-                className={`flex items-center justify-center gap-1.5 py-2 px-2.5 rounded-lg font-label-md text-label-md transition-all ${
-                  discussionType === 'announcement'
-                    ? 'bg-surface-card text-btn-primary shadow-sm font-semibold'
-                    : 'text-text-secondary hover:text-text-primary'
-                }`}
-              >
-                <span className="material-symbols-outlined text-[18px] text-severity-critical">campaign</span>
-                <span className="truncate">Announcement</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setDiscussionType('discussion')}
-                className={`flex items-center justify-center gap-1.5 py-2 px-2.5 rounded-lg font-label-md text-label-md transition-all ${
-                  discussionType === 'discussion'
-                    ? 'bg-surface-card text-btn-primary shadow-sm font-semibold'
-                    : 'text-text-secondary hover:text-text-primary'
-                }`}
-              >
-                <span className="material-symbols-outlined text-[18px] text-primary">forum</span>
-                <span className="truncate">Discussion</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setDiscussionType('question')}
-                className={`flex items-center justify-center gap-1.5 py-2 px-2.5 rounded-lg font-label-md text-label-md transition-all ${
-                  discussionType === 'question'
-                    ? 'bg-surface-card text-btn-primary shadow-sm font-semibold'
-                    : 'text-text-secondary hover:text-text-primary'
-                }`}
-              >
-                <span className="material-symbols-outlined text-[18px] text-status-open">help</span>
-                <span className="truncate">Question</span>
-              </button>
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 p-1 bg-canvas-lavender rounded-xl">
+              {DISCUSSION_CATEGORIES.map((cat) => (
+                <button
+                  key={cat.value}
+                  type="button"
+                  onClick={() => setCategory(cat.value)}
+                  className={`flex items-center justify-center gap-1.5 py-2 px-2.5 rounded-lg font-label-md text-label-md transition-all ${
+                    category === cat.value
+                      ? 'bg-surface-card text-btn-primary shadow-sm font-semibold'
+                      : 'text-text-secondary hover:text-text-primary'
+                  }`}
+                >
+                  <span className="material-symbols-outlined text-[18px]">{cat.icon}</span>
+                  <span className="truncate">{cat.label}</span>
+                </button>
+              ))}
             </div>
             <p className="font-body-sm text-body-sm text-text-muted text-[11px] px-1">
-              {discussionType === 'announcement' && '📢 Broadcast high-priority notices and maintenance windows to the team.'}
-              {discussionType === 'discussion' && '💬 General ideation, tech design proposals, and asynchronous team feedback.'}
-              {discussionType === 'question' && '❓ Pose technical questions and crowdsource solutions from engineers.'}
+              {selectedCategoryMeta.description}
             </p>
-          </div>
-
-          {/* Audience Context Selector */}
-          <div className="flex flex-col gap-1.5">
-            <label className="font-label-sm text-label-sm text-text-secondary uppercase tracking-wider">
-              Target Audience Scope
-            </label>
-            <div className="relative">
-              <select
-                value={audienceScope}
-                onChange={(e) => setAudienceScope(e.target.value)}
-                className="w-full h-10 px-3.5 bg-canvas-main border border-border-subtle rounded-lg text-text-primary font-label-md text-label-md appearance-none focus:outline-none focus:ring-2 focus:ring-btn-primary/20"
-              >
-                <option value="All Engineering & SRE">All Engineering & SRE (36 members)</option>
-                <option value="Entire Workspace">Entire Workspace (48 members)</option>
-                <option value="Product & Design">Product & Design (12 members)</option>
-                <option value="Infrastructure Core">Infrastructure Core (10 members)</option>
-              </select>
-              <span className="material-symbols-outlined absolute right-3 top-2.5 text-text-muted pointer-events-none text-[18px]">
-                expand_more
-              </span>
-            </div>
           </div>
 
           {/* Title Field */}
@@ -219,16 +214,16 @@ export const CreateDiscussionModal = ({ isOpen, onClose, onDiscussionCreated }) 
               type="text"
               value={title}
               onChange={(e) => setTitle(e.target.value)}
-              placeholder="e.g. RFC: Implementing WebSocket Health Heartbeats in Gateway v4"
+              placeholder="e.g. RFC: Service Architecture Notes #infrastructure"
               maxLength={120}
               className="w-full h-11 px-3.5 bg-surface-card border border-border-subtle rounded-lg font-label-lg text-label-lg text-text-primary focus:outline-none focus:ring-2 focus:ring-btn-primary/20 placeholder:text-text-muted shadow-sm transition-all"
             />
           </div>
 
-          {/* Rich Text Editor Container */}
+          {/* Editor Container */}
           <div className="flex flex-col gap-1">
             <label className="font-label-sm text-label-sm text-text-secondary uppercase tracking-wider">
-              Specification & Message <span className="text-severity-blocker">*</span>
+              Message <span className="text-severity-blocker">*</span>
             </label>
             <div className="rounded-xl overflow-hidden border border-border-subtle bg-surface-card shadow-sm">
               {/* Formatting Toolbar */}
@@ -274,91 +269,81 @@ export const CreateDiscussionModal = ({ isOpen, onClose, onDiscussionCreated }) 
                 >
                   <span className="material-symbols-outlined text-[18px]">integration_instructions</span>
                 </button>
-                <div className="ml-auto flex items-center gap-1 text-text-muted text-[11px] pr-1.5">
-                  <span className="material-symbols-outlined text-[14px]">markdown</span>
-                  <span>Markdown Supported</span>
-                </div>
               </div>
               <textarea
                 value={content}
                 onChange={(e) => setContent(e.target.value)}
                 rows={5}
-                placeholder="Detail proposal objectives, risks, benchmark comparisons, and questions for reviewer feedback..."
+                placeholder="Write your update, proposal, or question. Use #tags to categorize topics."
                 className="w-full p-3.5 bg-surface-card font-body-md text-body-md text-text-primary placeholder:text-text-muted focus:outline-none resize-none"
               />
             </div>
           </div>
 
-          {/* Attachments Section */}
-          <div className="space-y-1">
-            <span className="font-label-sm text-label-sm text-text-secondary uppercase tracking-wider block mb-1">
-              Attached Artifacts &amp; Files
-            </span>
-            <DiscussionAttachmentPicker
-              discussionId="new"
-              onAttachmentIdsChange={setAttachmentIds}
-              onUploadingChange={setIsUploadingAttachments}
-              maxFiles={5}
-            />
-          </div>
+          {/* Attachments Section (creation only) */}
+          {!isEditing && (
+            <div className="space-y-1">
+              <span className="font-label-sm text-label-sm text-text-secondary uppercase tracking-wider block mb-1">
+                Attachments
+              </span>
+              <DiscussionAttachmentPicker
+                discussionId="new"
+                onAttachmentIdsChange={setAttachmentIds}
+                onUploadingChange={setIsUploadingAttachments}
+                maxFiles={5}
+              />
+            </div>
+          )}
 
-          {/* Admin Flags */}
-          <div className="p-3.5 bg-canvas-lavender/40 rounded-xl space-y-2.5 border border-border-subtle">
-            <label className="flex items-center gap-3 cursor-pointer select-none">
-              <input
-                type="checkbox"
-                checked={isPinned}
-                onChange={(e) => setIsPinned(e.target.checked)}
-                className="w-4 h-4 rounded text-btn-primary focus:ring-btn-primary"
-              />
-              <div className="flex items-center gap-1.5">
-                <span className="material-symbols-outlined text-[18px] text-severity-critical">push_pin</span>
-                <span className="font-label-md text-label-md text-text-primary">
-                  Pin this discussion to the top of the feed
-                </span>
-              </div>
-            </label>
-            <label className="flex items-center gap-3 cursor-pointer select-none">
-              <input
-                type="checkbox"
-                checked={sendNotification}
-                onChange={(e) => setSendNotification(e.target.checked)}
-                className="w-4 h-4 rounded text-btn-primary focus:ring-btn-primary"
-              />
-              <div className="flex items-center gap-1.5">
-                <span className="material-symbols-outlined text-[18px] text-text-secondary">notifications_active</span>
-                <span className="font-label-md text-label-md text-text-primary">
-                  Send instant notification to channel members (Slack & Email)
-                </span>
-              </div>
-            </label>
-          </div>
+          {/* Admin Pin Option (owner/admin only) */}
+          {canPin && (
+            <div className="p-3.5 bg-canvas-lavender/40 rounded-xl border border-border-subtle">
+              <label className="flex items-center gap-3 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={isPinned}
+                  onChange={(e) => setIsPinned(e.target.checked)}
+                  className="w-4 h-4 rounded text-btn-primary focus:ring-btn-primary"
+                />
+                <div className="flex items-center gap-1.5">
+                  <span className="material-symbols-outlined text-[18px] text-severity-critical">push_pin</span>
+                  <span className="font-label-md text-label-md text-text-primary">
+                    Pin this discussion to the top of the feed
+                  </span>
+                </div>
+              </label>
+            </div>
+          )}
 
           {/* Footer Actions */}
-          <div className="pt-space-sm flex items-center justify-between border-t border-border-subtle">
-            <div className="flex items-center gap-2 text-text-muted font-body-sm text-body-sm">
-              <span className="material-symbols-outlined text-[16px]">lock_reset</span>
-              <span>Draft autosaved</span>
-            </div>
-            <div className="flex items-center gap-space-sm">
-              <button
-                type="button"
-                onClick={onClose}
-                className="px-4 py-2 rounded-lg font-label-md text-label-md text-text-secondary hover:text-text-primary hover:bg-canvas-lavender transition-all"
-              >
-                Cancel
-              </button>
-              <button
-                type="submit"
-                disabled={isSubmitting || isUploadingAttachments}
-                className="px-5 py-2 rounded-lg bg-btn-primary hover:bg-primary-hover text-on-primary font-label-md text-label-md shadow-md flex items-center gap-1.5 transition-all disabled:opacity-50 cursor-pointer disabled:cursor-not-allowed"
-              >
-                <span className="material-symbols-outlined text-[18px]">
-                  {isSubmitting ? 'progress_activity' : 'send'}
-                </span>
-                <span>{isSubmitting ? 'Publishing...' : isUploadingAttachments ? 'Uploading files...' : 'Publish Discussion'}</span>
-              </button>
-            </div>
+          <div className="pt-space-sm flex items-center justify-end gap-space-sm border-t border-border-subtle">
+            <button
+              type="button"
+              onClick={onClose}
+              className="px-4 py-2 rounded-lg font-label-md text-label-md text-text-secondary hover:text-text-primary hover:bg-canvas-lavender transition-all"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={isSubmitting || isUploadingAttachments}
+              className="px-5 py-2 rounded-lg bg-btn-primary hover:bg-primary-hover text-on-primary font-label-md text-label-md shadow-md flex items-center gap-1.5 transition-all disabled:opacity-50 cursor-pointer disabled:cursor-not-allowed"
+            >
+              <span className="material-symbols-outlined text-[18px]">
+                {isSubmitting ? 'progress_activity' : isEditing ? 'save' : 'send'}
+              </span>
+              <span>
+                {isSubmitting
+                  ? isEditing
+                    ? 'Saving...'
+                    : 'Publishing...'
+                  : isUploadingAttachments
+                  ? 'Uploading files...'
+                  : isEditing
+                  ? 'Save Changes'
+                  : 'Publish Discussion'}
+              </span>
+            </button>
           </div>
         </form>
       </div>
@@ -369,4 +354,3 @@ export const CreateDiscussionModal = ({ isOpen, onClose, onDiscussionCreated }) 
 };
 
 export default CreateDiscussionModal;
-

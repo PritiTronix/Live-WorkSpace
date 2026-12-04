@@ -871,6 +871,17 @@ class CriticalIssuesResponse(BaseSchema):
 
 
 # --- Discussions Schemas ---
+from enum import Enum as _DiscussionStrEnum
+
+
+class DiscussionCategory(str, _DiscussionStrEnum):
+    general = "general"
+    announcement = "announcement"
+    rfc = "rfc"
+    question = "question"
+    discussion = "discussion"
+
+
 class DiscussionCommentBase(BaseSchema):
     content: Optional[str] = None
 
@@ -888,6 +899,18 @@ class DiscussionCommentCreate(BaseSchema):
         if self.attachment_ids and len(self.attachment_ids) > 5:
             raise ValueError("A reply can have at most 5 attachments.")
         return self
+
+
+class DiscussionCommentUpdate(BaseSchema):
+    content: str
+
+    @field_validator("content")
+    @classmethod
+    def validate_non_empty(cls, v: str) -> str:
+        cleaned = (v or "").strip()
+        if not cleaned:
+            raise ValueError("Reply content cannot be empty.")
+        return cleaned
 
 
 class DiscussionCommentRead(DiscussionCommentBase):
@@ -916,6 +939,55 @@ class DiscussionCreate(BaseSchema):
     reactions: Optional[str] = "{}"
     attachment_ids: Optional[List[str]] = None
 
+    @field_validator("title", "content")
+    @classmethod
+    def validate_required_text(cls, v: str) -> str:
+        cleaned = (v or "").strip()
+        if not cleaned:
+            raise ValueError("Field cannot be empty.")
+        return cleaned
+
+    @field_validator("category")
+    @classmethod
+    def normalize_category(cls, v: Optional[str]) -> str:
+        cleaned = (v or "general").strip().lower()
+        allowed = {c.value for c in DiscussionCategory}
+        if cleaned not in allowed:
+            raise ValueError(f"Invalid discussion category '{cleaned}'. Allowed: {sorted(allowed)}")
+        return cleaned
+
+
+class DiscussionUpdate(BaseSchema):
+    title: Optional[str] = None
+    content: Optional[str] = None
+    category: Optional[str] = None
+    is_pinned: Optional[bool] = None
+
+    @field_validator("title", "content")
+    @classmethod
+    def validate_optional_text(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return None
+        cleaned = v.strip()
+        if not cleaned:
+            raise ValueError("Field cannot be empty.")
+        return cleaned
+
+    @field_validator("category")
+    @classmethod
+    def normalize_optional_category(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return None
+        cleaned = v.strip().lower()
+        allowed = {c.value for c in DiscussionCategory}
+        if cleaned not in allowed:
+            raise ValueError(f"Invalid discussion category '{cleaned}'. Allowed: {sorted(allowed)}")
+        return cleaned
+
+
+class DiscussionPinUpdate(BaseSchema):
+    is_pinned: Optional[bool] = None
+
 
 class DiscussionRead(DiscussionBase):
     id: str
@@ -926,6 +998,44 @@ class DiscussionRead(DiscussionBase):
     author: Optional[UserRead] = None
     comments: List[DiscussionCommentRead] = Field(default_factory=list)
     attachments: List[TicketAttachmentRead] = Field(default_factory=list)
+    comment_count: int = 0
+    reaction_counts: Dict[str, int] = Field(default_factory=dict)
+    user_reactions: List[str] = Field(default_factory=list)
+    visibility: Optional[str] = None
+
+
+class DiscussionCategoryCount(BaseSchema):
+    key: str
+    label: str
+    count: int
+
+
+class DiscussionTopicCount(BaseSchema):
+    tag: str
+    count: int
+
+
+class DiscussionTrendingTopic(BaseSchema):
+    tag: str
+    contributions_count: int
+    threads_count: int
+
+
+class DiscussionPinnedSummary(BaseSchema):
+    id: str
+    title: str
+    category: str
+    created_at: datetime
+    updated_at: Optional[datetime] = None
+
+
+class DiscussionMetaRead(BaseSchema):
+    total_count: int = 0
+    categories: List[DiscussionCategoryCount] = Field(default_factory=list)
+    topics: List[DiscussionTopicCount] = Field(default_factory=list)
+    trending_topics: List[DiscussionTrendingTopic] = Field(default_factory=list)
+    pinned_discussions: List[DiscussionPinnedSummary] = Field(default_factory=list)
+    unread_count: Optional[int] = None
 
 
 # --- Project Files Schemas ---
