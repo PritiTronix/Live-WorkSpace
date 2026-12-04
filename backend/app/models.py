@@ -62,6 +62,7 @@ class User(Base):
     reset_token_expires_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     refresh_token_hash: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
     organization_id: Mapped[Optional[str]] = mapped_column(String(36), ForeignKey("organizations.id"), nullable=True)
+    notification_preferences: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
 
     organization: Mapped[Optional["Organization"]] = relationship(back_populates="users", foreign_keys=[organization_id])
@@ -489,6 +490,24 @@ class Notification(Base):
     target_type: Mapped[Optional[str]] = mapped_column(String(50), nullable=True)
     target_route: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+    __table_args__ = (
+        Index(
+            "uq_notifications_discussion_user_type_target",
+            "user_id",
+            "type",
+            "target_id",
+            unique=True,
+            postgresql_where=text(
+                "target_id IS NOT NULL AND type IN "
+                "('announcement_posted', 'discussion_posted', 'discussion_reply', 'discussion_mention')"
+            ),
+            sqlite_where=text(
+                "target_id IS NOT NULL AND type IN "
+                "('announcement_posted', 'discussion_posted', 'discussion_reply', 'discussion_mention')"
+            ),
+        ),
+    )
 
     user: Mapped["User"] = relationship("User", foreign_keys=[user_id])
     actor: Mapped[Optional["User"]] = relationship("User", foreign_keys=[actor_id])

@@ -874,6 +874,16 @@ class CriticalIssuesResponse(BaseSchema):
 from enum import Enum as _DiscussionStrEnum
 
 
+class NotificationType(str, _DiscussionStrEnum):
+    announcement_posted = "announcement_posted"
+    discussion_posted = "discussion_posted"
+    discussion_reply = "discussion_reply"
+    discussion_mention = "discussion_mention"
+
+
+DISCUSSION_NOTIFICATION_TYPES = tuple(t.value for t in NotificationType)
+
+
 class DiscussionCategory(str, _DiscussionStrEnum):
     general = "general"
     announcement = "announcement"
@@ -889,6 +899,7 @@ class DiscussionCommentBase(BaseSchema):
 class DiscussionCommentCreate(BaseSchema):
     content: Optional[str] = None
     attachment_ids: Optional[List[str]] = None
+    mentioned_user_ids: Optional[List[str]] = None
 
     @model_validator(mode="after")
     def validate_content_or_attachments(self) -> "DiscussionCommentCreate":
@@ -938,6 +949,7 @@ class DiscussionCreate(BaseSchema):
     is_pinned: Optional[bool] = False
     reactions: Optional[str] = "{}"
     attachment_ids: Optional[List[str]] = None
+    mentioned_user_ids: Optional[List[str]] = None
 
     @field_validator("title", "content")
     @classmethod

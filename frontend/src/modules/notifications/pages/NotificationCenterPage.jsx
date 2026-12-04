@@ -8,14 +8,19 @@
  * - NotificationDetailModal when clicking any notification.
  */
 import React, { useState } from 'react';
-import { useLocation } from 'react-router-dom';
-import NotificationItem from '../components/NotificationItem';
+import { useLocation, useNavigate } from 'react-router-dom';
+import NotificationItem, {
+  DISCUSSION_NOTIFICATION_TYPES,
+  NOTIFICATION_TYPES,
+  resolveTargetRoute,
+} from '../components/NotificationItem';
 import NotificationDetailModal from '../components/NotificationDetailModal';
 import useNotifications from '../hooks/useNotifications';
 
 const NOTIF_FILTERS = [
   { id: 'all', label: 'All' },
   { id: 'unread', label: 'Unread' },
+  { id: 'discussions', label: 'Discussions' },
   { id: 'mention', label: 'Mentions' },
   { id: 'system', label: 'System' },
 ];
@@ -23,6 +28,7 @@ const NOTIF_FILTERS = [
 const INBOX_FILTERS = [
   { id: 'all', label: 'All Actionable' },
   { id: 'unread', label: 'Unread' },
+  { id: 'discussions', label: 'Discussions' },
   { id: 'mention', label: 'Mentions' },
   { id: 'ticket_assigned', label: 'Assigned to Me' },
   { id: 'comment', label: 'Comments' },
@@ -30,6 +36,7 @@ const INBOX_FILTERS = [
 
 export const NotificationCenterPage = () => {
   const location = useLocation();
+  const navigate = useNavigate();
   const isInbox = location.pathname.includes('/inbox');
   const filters = isInbox ? INBOX_FILTERS : NOTIF_FILTERS;
 
@@ -42,12 +49,23 @@ export const NotificationCenterPage = () => {
   const filtered = notifications.filter((n) => {
     if (activeFilter === 'all') return true;
     if (activeFilter === 'unread') return !n.is_read;
+    if (activeFilter === 'discussions') {
+      return DISCUSSION_NOTIFICATION_TYPES.includes(n.type);
+    }
+    if (activeFilter === 'mention') {
+      return n.type === 'mention' || n.type === NOTIFICATION_TYPES.DISCUSSION_MENTION;
+    }
     return n.type === activeFilter;
   });
 
   const handleSelectNotification = (notif) => {
     if (!notif.is_read) {
       markRead(notif.id);
+    }
+    const targetRoute = resolveTargetRoute(notif);
+    if (DISCUSSION_NOTIFICATION_TYPES.includes(notif.type) && targetRoute) {
+      navigate(targetRoute);
+      return;
     }
     setSelectedNotification(notif);
   };

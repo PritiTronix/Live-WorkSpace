@@ -1,8 +1,8 @@
 import React from 'react';
 import { useNavigate } from 'react-router-dom';
+import Avatar from '../../../components/common/Avatar';
 import Modal from '../../../components/common/Modal';
-import { TYPE_META, resolveTargetRoute } from './NotificationItem';
-import { resolveApiUrl } from '../../../utils/apiUrl';
+import { NOTIFICATION_TYPES, TYPE_META, resolveTargetRoute } from './NotificationItem';
 
 /** Format ISO string → relative label (e.g. "4m ago", "2h ago") */
 const formatRelative = (isoString) => {
@@ -70,6 +70,11 @@ export const NotificationDetailModal = ({
       case 'ticket_assigned':
       case 'sla_breach':
         return 'View Ticket';
+      case NOTIFICATION_TYPES.ANNOUNCEMENT_POSTED:
+        return 'View Announcement';
+      case NOTIFICATION_TYPES.DISCUSSION_POSTED:
+      case NOTIFICATION_TYPES.DISCUSSION_REPLY:
+      case NOTIFICATION_TYPES.DISCUSSION_MENTION:
       case 'comment':
       case 'mention':
         return 'View Discussion';
@@ -123,11 +128,14 @@ export const NotificationDetailModal = ({
       <div className="space-y-5">
         {/* Header Summary Card */}
         <div className="flex items-start gap-4 p-4 rounded-2xl bg-canvas-main border border-border-subtle">
-          {notification.actor?.avatar_url ? (
-            <img
-              src={resolveApiUrl(notification.actor.avatar_url)}
-              alt={notification.actor.name || 'User'}
-              className="w-12 h-12 rounded-full object-cover shrink-0 ring-2 ring-primary/20"
+          {notification.actor ? (
+            <Avatar
+              src={notification.actor.avatar_url}
+              name={notification.actor.name || 'User'}
+              size="xl"
+              shape="rounded-full"
+              ring="ring-2 ring-primary/20"
+              className="shrink-0"
             />
           ) : (
             <div className={`w-12 h-12 rounded-2xl flex items-center justify-center shrink-0 ${meta.bg}`}>

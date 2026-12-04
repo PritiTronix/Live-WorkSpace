@@ -18,7 +18,17 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.app.database import get_db
 from backend.app.dependencies import get_current_active_user
-from backend.app.models import Notification, User, Membership, Ticket, Project
+from backend.app.models import (
+    Notification,
+    User,
+    Membership,
+    Ticket,
+    Project,
+    Discussion,
+    DiscussionComment,
+    Organization,
+)
+from backend.app.schemas import DISCUSSION_NOTIFICATION_TYPES, NotificationType
 from backend.app.core.websockets import ws_manager, authenticate_ws
 
 router = APIRouter()
@@ -89,16 +99,18 @@ def _format_notification_item(
     n: Notification,
     user_name_map: Optional[dict] = None,
     ticket_map: Optional[dict] = None,
+    discussion_map: Optional[dict] = None,
 ) -> NotificationItem:
     actor = None
     if n.actor:
         actor = NotificationActor(
             id=n.actor.id,
-            name=n.actor.full_name or n.actor.email,
+            name=n.actor.full_name or n.actor.display_name or n.actor.email,
             avatar_url=n.actor.avatar_url,
         )
     user_name_map = user_name_map or {}
     ticket_map = ticket_map or {}
+    discussion_map = discussion_map or {}
 
     target_label = None
     if n.target_type == "user" or (n.target_id and n.target_id.startswith("usr_")):
@@ -111,6 +123,12 @@ def _format_notification_item(
             target_label = n.target_id
         else:
             target_label = ticket_map.get(n.target_id, "Ticket")
+    elif n.target_type == "discussion" and n.target_id:
+        fallback = "Announcement" if n.type == NotificationType.announcement_posted.value else "Discussion"
+        target_label = discussion_map.get(n.target_id, fallback)
+    elif n.target_type == "discussion_comment" and n.target_id:
+        fallback = "Mention in Reply" if n.type == NotificationType.discussion_mention.value else "Discussion Reply"
+        target_label = discussion_map.get(n.target_id, fallback)
     elif n.target_type == "join_request":
         target_label = "Join Request"
     elif n.target_id and not n.target_id.startswith("usr_"):
@@ -155,9 +173,21 @@ async def list_notifications(
     if unread_only:
         base_filter.append(Notification.is_read.is_(False))
     if inbox_only:
-        base_filter.append(Notification.type.in_(["ticket_assigned", "mention", "comment"]))
+        base_filter.append(
+            Notification.type.in_([
+                "ticket_assigned",
+                "mention",
+                "comment",
+                NotificationType.discussion_mention.value,
+                NotificationType.discussion_reply.value,
+            ])
+        )
     if type and type.lower() != "all":
-        base_filter.append(Notification.type == type.lower())
+        clean_type = type.strip().lower()
+        if clean_type == "discussions":
+            base_filter.append(Notification.type.in_(DISCUSSION_NOTIFICATION_TYPES))
+        else:
+            base_filter.append(Notification.type == clean_type)
 
     # Total count matching filters
     count_q = select(func.count(Notification.id)).where(*base_filter)
@@ -171,9 +201,21 @@ async def list_notifications(
         Notification.is_read.is_(False),
     ]
     if inbox_only:
-        unread_filter.append(Notification.type.in_(["ticket_assigned", "mention", "comment"]))
+        unread_filter.append(
+            Notification.type.in_([
+                "ticket_assigned",
+                "mention",
+                "comment",
+                NotificationType.discussion_mention.value,
+                NotificationType.discussion_reply.value,
+            ])
+        )
     if type and type.lower() != "all":
-        unread_filter.append(Notification.type == type.lower())
+        clean_type = type.strip().lower()
+        if clean_type == "discussions":
+            unread_filter.append(Notification.type.in_(DISCUSSION_NOTIFICATION_TYPES))
+        else:
+            unread_filter.append(Notification.type == clean_type)
 
     unread_q = select(func.count(Notification.id)).where(*unread_filter)
     unread_res = await db.execute(unread_q)
@@ -230,7 +272,45 @@ async def list_notifications(
             if tnum:
                 ticket_map[tid] = tnum
 
-    items = [_format_notification_item(n, user_name_map, ticket_map) for n in notifications]
+    discussion_ids = {
+        n.target_id
+        for n in notifications
+        if n.target_id and n.target_type == "discussion"
+    }
+    comment_ids = {
+        n.target_id
+        for n in notifications
+        if n.target_id and n.target_type == "discussion_comment"
+    }
+    discussion_map = {}
+    if discussion_ids:
+        d_res = await db.execute(
+            select(Discussion.id, Discussion.title)
+            .join(Project, Discussion.project_id == Project.id)
+            .where(
+                Discussion.id.in_(discussion_ids),
+                Project.organization_id == user_org_id,
+            )
+        )
+        for did, dtitle in d_res.all():
+            if dtitle:
+                discussion_map[did] = dtitle[:60] + ("..." if len(dtitle) > 60 else "")
+
+    if comment_ids:
+        c_res = await db.execute(
+            select(DiscussionComment.id, Discussion.title)
+            .join(Discussion, DiscussionComment.discussion_id == Discussion.id)
+            .join(Project, Discussion.project_id == Project.id)
+            .where(
+                DiscussionComment.id.in_(comment_ids),
+                Project.organization_id == user_org_id,
+            )
+        )
+        for cid, dtitle in c_res.all():
+            if dtitle:
+                discussion_map[cid] = dtitle[:60] + ("..." if len(dtitle) > 60 else "")
+
+    items = [_format_notification_item(n, user_name_map, ticket_map, discussion_map) for n in notifications]
 
     return NotificationListResponse(
         items=items,
@@ -279,7 +359,13 @@ async def get_inbox_count(
         Notification.user_id == current_user.id,
         Notification.organization_id == user_org_id,
         Notification.is_read.is_(False),
-        Notification.type.in_(["ticket_assigned", "mention", "comment"])
+        Notification.type.in_([
+            "ticket_assigned",
+            "mention",
+            "comment",
+            NotificationType.discussion_mention.value,
+            NotificationType.discussion_reply.value,
+        ]),
     )
     res = await db.execute(inbox_q)
     count = res.scalar() or 0
@@ -323,7 +409,8 @@ async def mark_notification_read(
             "notification_id": notification_id,
             "user_id": current_user.id,
             "unread_count": new_unread,
-        }
+        },
+        organization_id=user_org_id,
     )
     return {"success": True, "notification_id": notification_id, "unread_count": new_unread}
 
@@ -355,7 +442,8 @@ async def mark_all_notifications_read(
             "marked_count": count,
             "user_id": current_user.id,
             "unread_count": 0,
-        }
+        },
+        organization_id=user_org_id,
     )
     return BulkMarkReadResponse(marked_count=count)
 
@@ -382,6 +470,11 @@ async def notifications_ws(
 
     user_org_id = _get_user_org_id(user)
     target_ws = workspace_id or user_org_id
+    if workspace_id and workspace_id != user_org_id:
+        org_res = await db.execute(select(Organization).where(Organization.slug == workspace_id))
+        matched_org = org_res.scalars().first()
+        if matched_org:
+            target_ws = matched_org.id
     await ws_manager.connect(websocket, target_ws, user_id=user.id)
 
     # Send current unread count on connect

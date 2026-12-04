@@ -7,7 +7,7 @@ from jose import jwt, JWTError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from backend.app.core.config import settings
-from backend.app.models import User, Organization
+from backend.app.models import User, Organization, Membership
 from backend.app.enums import PresenceStatus
 
 logger = logging.getLogger(__name__)
@@ -133,13 +133,24 @@ class WorkspaceWebSocketManager:
         for dead in dead_connections:
             self.disconnect(dead, workspace_id)
 
-    async def broadcast_to_user(self, user_id: str, payload: dict):
-        """Helper to broadcast dict payload exclusively to the specified recipient user's active connections."""
+    async def broadcast_to_user(
+        self,
+        user_id: str,
+        payload: dict,
+        organization_id: Optional[str] = None,
+    ):
+        """Helper to broadcast dict payload exclusively to the specified recipient user's active connections, optionally scoped to organization_id."""
         if user_id not in self._user_connections:
             return
+        connections = list(self._user_connections[user_id])
+        if organization_id:
+            org_conns = self._active_connections.get(organization_id, set())
+            connections = [c for c in connections if c in org_conns]
+            if not connections:
+                return
         message = json.dumps(payload, default=str)
         dead_connections = set()
-        for connection in list(self._user_connections[user_id]):
+        for connection in connections:
             try:
                 await connection.send_text(message)
             except Exception as e:
@@ -190,12 +201,29 @@ async def authenticate_ws(
         await websocket.close(code=status.WS_1008_POLICY_VIOLATION, reason="User account invalid or inactive")
         return None
 
+    mem_res = await db.execute(
+        select(Membership).where(
+            Membership.user_id == user.id,
+            Membership.status == "active",
+        )
+    )
+    active_memberships = mem_res.scalars().all()
+    if not user.organization_id and active_memberships:
+        user.organization_id = active_memberships[0].organization_id
+
     if required_workspace_id:
-        if user.organization_id != required_workspace_id:
-            # Check slug matching as well
-            org_res = await db.execute(select(Organization).where(Organization.id == user.organization_id))
-            org = org_res.scalars().first()
-            if not org or org.slug != required_workspace_id:
+        allowed_org_ids = {m.organization_id for m in active_memberships}
+        if user.organization_id and (not active_memberships or user.organization_id in allowed_org_ids):
+            allowed_org_ids.add(user.organization_id)
+        if required_workspace_id not in allowed_org_ids:
+            org_res = (
+                await db.execute(select(Organization).where(Organization.id.in_(allowed_org_ids)))
+                if allowed_org_ids
+                else None
+            )
+            orgs = org_res.scalars().all() if org_res else []
+            matched_org = next((o for o in orgs if o.slug == required_workspace_id), None)
+            if not matched_org:
                 await websocket.close(code=status.WS_1008_POLICY_VIOLATION, reason="Unauthorized tenant access")
                 return None
 

@@ -7,13 +7,30 @@
  */
 import React, { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { Link } from 'react-router-dom';
-import NotificationItem from './NotificationItem';
+import { Link, useNavigate } from 'react-router-dom';
+import Avatar from '../../../components/common/Avatar';
+import NotificationItem, {
+  DISCUSSION_NOTIFICATION_TYPES,
+  NOTIFICATION_TYPES,
+  TYPE_META,
+  resolveTargetRoute,
+} from './NotificationItem';
 import NotificationDetailModal from './NotificationDetailModal';
 import useNotifications from '../hooks/useNotifications';
 
 export const NotificationDropdown = ({ isOpen, onClose, triggerRef: triggerRefProp }) => {
-  const { notifications, unreadCount, loading, error, fetchNotifications, markRead, markAllRead } = useNotifications();
+  const navigate = useNavigate();
+  const {
+    notifications,
+    unreadCount,
+    loading,
+    error,
+    liveToast,
+    dismissToast,
+    fetchNotifications,
+    markRead,
+    markAllRead,
+  } = useNotifications();
   const dropdownRef = useRef(null);
   const triggerRef = useRef(null);
   const [positionStyle, setPositionStyle] = useState({ top: 68, right: 24 });
@@ -68,7 +85,80 @@ export const NotificationDropdown = ({ isOpen, onClose, triggerRef: triggerRefPr
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [isOpen, onClose, selectedNotification]);
 
-  if (!isOpen || typeof document === 'undefined') return null;
+  const toastMeta = liveToast ? (TYPE_META[liveToast.type] ?? TYPE_META.system) : null;
+  const isToastAnnouncement = liveToast?.type === NOTIFICATION_TYPES.ANNOUNCEMENT_POSTED;
+  const toastTargetRoute = liveToast ? resolveTargetRoute(liveToast) : null;
+
+  const handleToastClick = () => {
+    if (!liveToast) return;
+    if (!liveToast.is_read) {
+      markRead(liveToast.id);
+    }
+    dismissToast();
+    if (toastTargetRoute) {
+      navigate(toastTargetRoute);
+    } else {
+      navigate('/workspace/notifications');
+    }
+  };
+
+  const toastPortal =
+    liveToast && typeof document !== 'undefined'
+      ? createPortal(
+          <div
+            role="status"
+            aria-live="polite"
+            onClick={handleToastClick}
+            className={`fixed bottom-5 right-5 z-[60] w-80 max-w-[calc(100vw-2rem)] rounded-2xl shadow-2xl border p-3.5 cursor-pointer transition-all animate-in fade-in slide-in-from-bottom-4 ${
+              isToastAnnouncement
+                ? 'bg-amber-50 dark:bg-[#231d14] border-amber-400/70'
+                : 'bg-surface-card border-border-subtle'
+            }`}
+          >
+            <div className="flex items-start gap-3">
+              {liveToast.actor ? (
+                <Avatar
+                  src={liveToast.actor.avatar_url}
+                  name={liveToast.actor.name || 'User'}
+                  size="md"
+                  shape="rounded-full"
+                />
+              ) : (
+                <div className={`w-8 h-8 rounded-full flex items-center justify-center shrink-0 ${toastMeta.bg}`}>
+                  <span className={`material-symbols-outlined text-[16px] ${toastMeta.color}`}>{toastMeta.icon}</span>
+                </div>
+              )}
+              <div className="flex-1 min-w-0">
+                <div className="flex items-center justify-between gap-2">
+                  <span className={`text-[10px] font-bold uppercase tracking-wider px-1.5 py-0.5 rounded ${toastMeta.bg} ${toastMeta.color}`}>
+                    {toastMeta.label}
+                  </span>
+                  <button
+                    type="button"
+                    aria-label="Dismiss notification"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      dismissToast();
+                    }}
+                    className="text-text-muted hover:text-text-primary p-0.5 rounded"
+                  >
+                    <span className="material-symbols-outlined text-[15px]">close</span>
+                  </button>
+                </div>
+                <p className="font-label-md text-xs font-bold text-text-primary truncate mt-1">
+                  {liveToast.title}
+                </p>
+                <p className="font-body-sm text-xs text-text-secondary line-clamp-2 mt-0.5">
+                  {liveToast.body}
+                </p>
+              </div>
+            </div>
+          </div>,
+          document.body
+        )
+      : null;
+
+  if (!isOpen || typeof document === 'undefined') return toastPortal;
 
   const preview = notifications.slice(0, 5);
   const hasNotifications = preview.length > 0;
@@ -76,6 +166,12 @@ export const NotificationDropdown = ({ isOpen, onClose, triggerRef: triggerRefPr
   const handleSelectNotification = (notif) => {
     if (!notif.is_read) {
       markRead(notif.id);
+    }
+    const targetRoute = resolveTargetRoute(notif);
+    if (DISCUSSION_NOTIFICATION_TYPES.includes(notif.type) && targetRoute) {
+      onClose?.();
+      navigate(targetRoute);
+      return;
     }
     setSelectedNotification(notif);
   };
@@ -212,7 +308,12 @@ export const NotificationDropdown = ({ isOpen, onClose, triggerRef: triggerRefPr
     </>
   );
 
-  return createPortal(dropdownContent, document.body);
+  return (
+    <>
+      {toastPortal}
+      {createPortal(dropdownContent, document.body)}
+    </>
+  );
 };
 
 export default NotificationDropdown;

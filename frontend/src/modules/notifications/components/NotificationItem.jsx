@@ -5,10 +5,48 @@
  */
 import React from 'react';
 import { useNavigate } from 'react-router-dom';
-import { resolveApiUrl } from '../../../utils/apiUrl';
+import Avatar from '../../../components/common/Avatar';
+
+export const NOTIFICATION_TYPES = {
+  ANNOUNCEMENT_POSTED: 'announcement_posted',
+  DISCUSSION_POSTED: 'discussion_posted',
+  DISCUSSION_REPLY: 'discussion_reply',
+  DISCUSSION_MENTION: 'discussion_mention',
+};
+
+export const DISCUSSION_NOTIFICATION_TYPES = [
+  NOTIFICATION_TYPES.ANNOUNCEMENT_POSTED,
+  NOTIFICATION_TYPES.DISCUSSION_POSTED,
+  NOTIFICATION_TYPES.DISCUSSION_REPLY,
+  NOTIFICATION_TYPES.DISCUSSION_MENTION,
+];
 
 /** Map notification type → Material Symbol icon name + color classes */
 export const TYPE_META = {
+  [NOTIFICATION_TYPES.ANNOUNCEMENT_POSTED]: {
+    label: 'Announcement',
+    icon: 'campaign',
+    color: 'text-amber-700 dark:text-amber-300',
+    bg: 'bg-amber-100 dark:bg-amber-900/40',
+  },
+  [NOTIFICATION_TYPES.DISCUSSION_POSTED]: {
+    label: 'Discussion',
+    icon: 'forum',
+    color: 'text-primary',
+    bg: 'bg-canvas-lavender',
+  },
+  [NOTIFICATION_TYPES.DISCUSSION_REPLY]: {
+    label: 'Reply',
+    icon: 'reply',
+    color: 'text-status-wip',
+    bg: 'bg-indigo-100 dark:bg-indigo-900/40',
+  },
+  [NOTIFICATION_TYPES.DISCUSSION_MENTION]: {
+    label: 'Mention',
+    icon: 'alternate_email',
+    color: 'text-primary',
+    bg: 'bg-canvas-lavender',
+  },
   sla_breach: { label: 'SLA Breach', icon: 'timer_off', color: 'text-severity-blocker', bg: 'bg-red-100' },
   ticket_assigned: { label: 'Ticket Assigned', icon: 'confirmation_number', color: 'text-status-open', bg: 'bg-blue-100' },
   mention: { label: 'Mention', icon: 'alternate_email', color: 'text-primary', bg: 'bg-canvas-lavender' },
@@ -30,14 +68,6 @@ export const formatRelative = (isoString) => {
   return `${Math.floor(hrs / 24)}d ago`;
 };
 
-/** Get 2-letter uppercase initials from name */
-const getInitials = (name) => {
-  if (!name) return '';
-  const parts = name.trim().split(/\s+/);
-  if (parts.length >= 2) return `${parts[0][0]}${parts[1][0]}`.toUpperCase();
-  return name.slice(0, 2).toUpperCase();
-};
-
 /** Safely resolve target route with fallbacks and legacy path normalization */
 export const resolveTargetRoute = (notification) => {
   if (!notification) return null;
@@ -45,6 +75,9 @@ export const resolveTargetRoute = (notification) => {
   if (!route) {
     if (notification.target_type === 'join_request') {
       return '/workspace/members?tab=join-requests';
+    }
+    if (notification.target_type === 'discussion' && notification.target_id) {
+      return `/workspace/discussions/${notification.target_id}`;
     }
     if (notification.target_type === 'ticket' && notification.target_id) {
       return `/workspace/tickets/${notification.target_id}`;
@@ -57,6 +90,7 @@ export const resolveTargetRoute = (notification) => {
   if (route === '/dashboard') return '/workspace/dashboard';
   if (route.startsWith('/tickets/')) return `/workspace${route}`;
   if (route.startsWith('/members/')) return `/workspace${route}`;
+  if (route.startsWith('/discussions/')) return `/workspace${route}`;
   return route;
 };
 
@@ -70,6 +104,7 @@ export const NotificationItem = ({
   const navigate = useNavigate();
   const meta = TYPE_META[notification.type] ?? TYPE_META.system;
   const isUnread = !notification.is_read;
+  const isAnnouncement = notification.type === NOTIFICATION_TYPES.ANNOUNCEMENT_POSTED;
   const targetRoute = resolveTargetRoute(notification);
 
   const handleClick = () => {
@@ -97,7 +132,13 @@ export const NotificationItem = ({
     }
   };
 
-  const actorInitials = getInitials(notification.actor?.name);
+  const rowClasses = isAnnouncement
+    ? isUnread
+      ? 'border-l-4 border-amber-500 bg-amber-50/70 dark:bg-amber-950/25 hover:bg-amber-100/70 dark:hover:bg-amber-950/40'
+      : 'border-l-4 border-amber-400/60 hover:bg-amber-50/40 dark:hover:bg-amber-950/15'
+    : isUnread
+      ? 'bg-canvas-lavender/60 hover:bg-canvas-lavender'
+      : 'hover:bg-canvas-main';
 
   return (
     <div
@@ -111,21 +152,20 @@ export const NotificationItem = ({
         }
       }}
       className={`group w-full text-left flex items-start gap-3 px-4 transition-colors rounded-xl cursor-pointer select-none
-        ${isUnread ? 'bg-canvas-lavender/60 hover:bg-canvas-lavender' : 'hover:bg-canvas-main'}
+        ${rowClasses}
         ${compact ? 'py-2.5' : 'py-3.5'}`}
     >
-      {/* Actor avatar / initials or type icon */}
+      {/* Actor avatar (shared Avatar component) or type icon */}
       <div className="flex-shrink-0 relative mt-0.5">
-        {notification.actor?.avatar_url ? (
-          <img
-            src={resolveApiUrl(notification.actor.avatar_url)}
-            alt={notification.actor.name || 'User'}
-            className="w-9 h-9 rounded-full object-cover ring-1 ring-border-subtle"
+        {notification.actor ? (
+          <Avatar
+            src={notification.actor.avatar_url}
+            name={notification.actor.name || 'User'}
+            size="md"
+            shape="rounded-full"
+            ring="ring-1 ring-border-subtle"
+            className="w-9 h-9"
           />
-        ) : actorInitials ? (
-          <div className="w-9 h-9 rounded-full bg-btn-primary/90 text-white font-label-md text-xs font-bold flex items-center justify-center shadow-xs">
-            {actorInitials}
-          </div>
         ) : (
           <div className={`w-9 h-9 rounded-full flex items-center justify-center ${meta.bg}`}>
             <span className={`material-symbols-outlined text-[18px] ${meta.color}`}>{meta.icon}</span>
@@ -133,7 +173,7 @@ export const NotificationItem = ({
         )}
 
         {/* Small type icon badge over avatar */}
-        {(notification.actor?.avatar_url || actorInitials) && (
+        {notification.actor && (
           <span className={`absolute -bottom-1 -right-1 w-4 h-4 rounded-full flex items-center justify-center ring-2 ring-surface-card ${meta.bg}`}>
             <span className={`material-symbols-outlined text-[10px] ${meta.color}`}>{meta.icon}</span>
           </span>
@@ -143,9 +183,16 @@ export const NotificationItem = ({
       {/* Content */}
       <div className="flex-1 min-w-0">
         <div className="flex items-start justify-between gap-2">
-          <p className={`font-label-md text-sm leading-snug truncate ${isUnread ? 'text-text-primary font-bold' : 'text-text-primary font-medium'}`}>
-            {notification.title}
-          </p>
+          <div className="flex items-center gap-1.5 min-w-0">
+            {isAnnouncement && (
+              <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-800 dark:text-amber-300 text-[10px] font-bold uppercase tracking-wide shrink-0">
+                Announcement
+              </span>
+            )}
+            <p className={`font-label-md text-sm leading-snug truncate ${isUnread ? 'text-text-primary font-bold' : 'text-text-primary font-medium'}`}>
+              {notification.title}
+            </p>
+          </div>
           <span className="font-label-sm text-xs text-text-muted whitespace-nowrap flex-shrink-0">
             {formatRelative(notification.created_at)}
           </span>
@@ -162,7 +209,9 @@ export const NotificationItem = ({
         )}
 
         {(notification.target_label || (notification.target_id && !notification.target_id.startsWith('usr_') && notification.target_type !== 'user')) && (
-          <span className="inline-flex items-center mt-1.5 font-mono text-[11px] text-primary bg-primary/10 px-1.5 py-0.5 rounded font-medium">
+          <span className={`inline-flex items-center mt-1.5 font-mono text-[11px] px-1.5 py-0.5 rounded font-medium ${
+            isAnnouncement ? 'text-amber-800 dark:text-amber-300 bg-amber-500/10' : 'text-primary bg-primary/10'
+          }`}>
             {notification.target_label || notification.target_id}
           </span>
         )}
@@ -181,7 +230,7 @@ export const NotificationItem = ({
           </button>
         )}
         {isUnread && (
-          <span className="w-2 h-2 rounded-full bg-primary" aria-label="Unread" />
+          <span className={`w-2 h-2 rounded-full ${isAnnouncement ? 'bg-amber-500' : 'bg-primary'}`} aria-label="Unread" />
         )}
       </div>
     </div>

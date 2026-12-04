@@ -1,5 +1,6 @@
 import os
 import re
+import html
 import time
 import uuid
 import json
@@ -7,19 +8,24 @@ import logging
 from pathlib import Path
 from typing import List, Optional, Dict, Tuple, Set
 from datetime import datetime, timezone, timedelta
-from fastapi import APIRouter, Depends, HTTPException, Query, UploadFile, File, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, UploadFile, File, status
 from fastapi.responses import FileResponse
-from sqlalchemy import select, desc, or_, func
+from sqlalchemy import select, desc, or_, func, text
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import selectinload
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from backend.app.core.config import settings
-from backend.app.database import get_db
+from backend.app.core.websockets import ws_manager
+from backend.app.database import get_db, AsyncSessionLocal
 from backend.app.dependencies import get_current_active_user
 from backend.app.models import (
     Discussion,
     DiscussionComment,
+    Membership,
+    Notification,
     Project,
     ProjectActivity,
+    ProjectMember,
     TicketAttachment,
     AuditLog,
     User,
@@ -37,9 +43,11 @@ from backend.app.schemas import (
     DiscussionTopicCount,
     DiscussionTrendingTopic,
     DiscussionPinnedSummary,
+    NotificationType,
     ReactionRequest,
     TicketAttachmentRead,
 )
+from backend.app.routes.notifications import _format_notification_item
 from backend.app.routes.tickets import (
     validate_file_content,
     check_upload_rate_limit,
@@ -68,6 +76,13 @@ REACTION_ALIASES: Dict[str, str] = {
 }
 
 HASHTAG_RE = re.compile(r"(?<![\w/])#([a-zA-Z][a-zA-Z0-9_-]{1,30})(?!\w)")
+MENTION_RE = re.compile(r"(?<![\w.])@([a-zA-Z0-9._-]+(?:@[a-zA-Z0-9._-]+\.[a-zA-Z]{2,})?)")
+PREVIEW_MAX_LEN = 140
+TITLE_MAX_LEN = 255
+NOTIFICATION_BATCH_CONFLICT_WHERE = text(
+    "target_id IS NOT NULL AND type IN "
+    "('announcement_posted', 'discussion_posted', 'discussion_reply', 'discussion_mention')"
+)
 
 
 def _discussion_load_options():
@@ -89,24 +104,505 @@ def _require_user_org_id(current_user: User) -> str:
     return current_user.organization_id
 
 
+async def _resolve_user_org_from_db(current_user: User, db: AsyncSession) -> Tuple[str, str]:
+    """Resolve organization_id and membership role strictly from database membership."""
+    mem_res = await db.execute(select(Membership).where(Membership.user_id == current_user.id))
+    all_mems = mem_res.scalars().all()
+    active_mems = [m for m in all_mems if m.status == "active"]
+    if active_mems:
+        if current_user.organization_id:
+            matched = next((m for m in active_mems if m.organization_id == current_user.organization_id), None)
+            if matched:
+                return matched.organization_id, (matched.role or "member").strip().lower()
+        first = active_mems[0]
+        return first.organization_id, (first.role or "member").strip().lower()
+    if all_mems:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={"code": "organization_required", "message": "User has no active organization membership."},
+        )
+    if current_user.organization_id:
+        u_res = await db.execute(select(User).where(User.id == current_user.id))
+        db_user = u_res.scalars().first()
+        if db_user and db_user.organization_id:
+            return db_user.organization_id, (db_user.role or "member").strip().lower()
+        return current_user.organization_id, (current_user.role or "member").strip().lower()
+    raise HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail={"code": "organization_required", "message": "User has no associated organization workspace."},
+    )
+
+
 def _is_authorized_org(project: Optional[Project], current_user: User) -> bool:
     if not project or not current_user.organization_id:
         return False
     return project.organization_id == current_user.organization_id
 
 
-def _is_org_admin_or_owner(current_user: User, org_id: Optional[str]) -> bool:
+def _is_org_admin_or_owner(current_user: User, org_id: Optional[str], db_role: Optional[str] = None) -> bool:
     if not org_id:
         return False
+    if db_role is not None:
+        return db_role.strip().lower() in ("owner", "admin")
+    loaded_memberships = getattr(current_user, "__dict__", {}).get("memberships") or []
     active_memberships = [
-        m for m in (getattr(current_user, "memberships", None) or [])
+        m for m in loaded_memberships
         if m.organization_id == org_id and m.status == "active"
     ]
     if active_memberships:
         return any(m.role in ("owner", "admin") for m in active_memberships)
-    if current_user.organization_id == org_id and current_user.role in ("owner", "admin"):
+    if current_user.organization_id == org_id and (current_user.role or "").strip().lower() in ("owner", "admin"):
         return True
-    return is_org_owner(current_user, org_id)
+    return False
+
+
+def _build_session_factory(db: AsyncSession):
+    bind = getattr(db, "bind", None)
+    if isinstance(bind, AsyncEngine):
+        return async_sessionmaker(bind=bind, class_=AsyncSession, expire_on_commit=False)
+    sync_bind = db.get_bind()
+    if sync_bind is not None:
+        return async_sessionmaker(bind=AsyncEngine(sync_bind), class_=AsyncSession, expire_on_commit=False)
+    return AsyncSessionLocal
+
+
+def _build_preview_text(raw_text: Optional[str], max_len: int = PREVIEW_MAX_LEN) -> str:
+    cleaned = re.sub(r"\s+", " ", (raw_text or "").strip())
+    if not cleaned:
+        return ""
+    if len(cleaned) > max_len:
+        cleaned = cleaned[: max_len - 3].rstrip() + "..."
+    return html.escape(cleaned, quote=True)
+
+
+def _build_notif_title(prefix: str, raw_title: Optional[str], max_len: int = TITLE_MAX_LEN) -> str:
+    cleaned = re.sub(r"\s+", " ", (raw_title or "").strip())
+    safe_title = html.escape(cleaned, quote=True)
+    full = f"{prefix}: {safe_title}" if safe_title else prefix
+    if len(full) > max_len:
+        return full[: max_len - 3].rstrip() + "..."
+    return full
+
+
+def _user_allows_discussion_notifications(user: User) -> bool:
+    raw = getattr(user, "notification_preferences", None)
+    if not raw:
+        return True
+    try:
+        prefs = json.loads(raw) if isinstance(raw, str) else raw
+        if isinstance(prefs, dict) and "discussions" in prefs:
+            val = prefs["discussions"]
+            if isinstance(val, dict):
+                return bool(val.get("in_app", True))
+            return bool(val)
+    except Exception:
+        return True
+    return True
+
+
+async def _get_allowed_project_users(
+    db: AsyncSession,
+    project: Project,
+    org_id: str,
+) -> List[User]:
+    users_res = await db.execute(
+        select(User)
+        .join(Membership, Membership.user_id == User.id)
+        .where(
+            Membership.organization_id == org_id,
+            Membership.status == "active",
+            User.is_active.is_(True),
+        )
+    )
+    active_users = users_res.scalars().all()
+
+    visibility = (project.visibility or "organization").strip().lower()
+    if visibility in ("restricted", "private"):
+        pm_res = await db.execute(
+            select(ProjectMember.user_id).where(ProjectMember.project_id == project.id)
+        )
+        allowed_ids = {uid for uid in pm_res.scalars().all() if uid}
+        if project.lead_id:
+            allowed_ids.add(project.lead_id)
+        return [u for u in active_users if u.id in allowed_ids]
+    return list(active_users)
+
+
+async def _can_user_access_project(
+    db: AsyncSession,
+    project: Project,
+    user_id: str,
+    author_id: Optional[str] = None,
+) -> bool:
+    visibility = (project.visibility or "organization").strip().lower()
+    if visibility not in ("restricted", "private"):
+        return True
+    if project.lead_id == user_id or (author_id and author_id == user_id):
+        return True
+    pm_res = await db.execute(
+        select(ProjectMember.id).where(
+            ProjectMember.project_id == project.id,
+            ProjectMember.user_id == user_id,
+        )
+    )
+    return pm_res.scalars().first() is not None
+
+
+def _resolve_mentioned_user_ids(
+    text_body: Optional[str],
+    explicit_ids: Optional[List[str]],
+    allowed_users: List[User],
+    actor_id: str,
+) -> Set[str]:
+    allowed_map = {u.id: u for u in allowed_users if u.id != actor_id}
+    if not allowed_map:
+        return set()
+
+    mentioned: Set[str] = set()
+    for uid in (explicit_ids or []):
+        if uid in allowed_map:
+            mentioned.add(uid)
+
+    if not text_body:
+        return mentioned
+
+    tokens = {m.lower() for m in MENTION_RE.findall(text_body)}
+    if not tokens:
+        return mentioned
+
+    unique_lookup: Dict[str, str] = {}
+    ambiguous_keys: Set[str] = set()
+
+    def _register(key: str, uid: str) -> None:
+        if not key:
+            return
+        if key in ambiguous_keys:
+            return
+        existing = unique_lookup.get(key)
+        if existing and existing != uid:
+            unique_lookup.pop(key, None)
+            ambiguous_keys.add(key)
+        else:
+            unique_lookup[key] = uid
+
+    for uid, u in allowed_map.items():
+        email = (u.email or "").strip().lower()
+        if email:
+            _register(email, uid)
+            _register(email.split("@")[0], uid)
+        slack = (u.slack_handle or "").strip().lstrip("@").lower()
+        if slack:
+            _register(slack, uid)
+        for name_val in (u.display_name, u.full_name):
+            clean = (name_val or "").strip().lower()
+            if clean:
+                _register(re.sub(r"\s+", "_", clean), uid)
+                _register(re.sub(r"\s+", ".", clean), uid)
+                _register(clean.split()[0], uid)
+
+    for tok in tokens:
+        matched_uid = unique_lookup.get(tok)
+        if matched_uid:
+            mentioned.add(matched_uid)
+
+    return mentioned
+
+
+async def _bulk_insert_and_push_notifications(
+    db: AsyncSession,
+    rows: List[Dict],
+    actor: Optional[User],
+    org_id: str,
+    target_label: Optional[str],
+) -> int:
+    if not rows:
+        return 0
+
+    dialect_name = db.bind.dialect.name if db.bind is not None else "postgresql"
+    inserted_ids: List[str] = []
+
+    if dialect_name == "postgresql":
+        stmt = (
+            pg_insert(Notification)
+            .values(rows)
+            .on_conflict_do_nothing(
+                index_elements=["user_id", "type", "target_id"],
+                index_where=NOTIFICATION_BATCH_CONFLICT_WHERE,
+            )
+            .returning(Notification.id)
+        )
+        res = await db.execute(stmt)
+        inserted_ids = list(res.scalars().all())
+    else:
+        target_ids = {r["target_id"] for r in rows if r.get("target_id")}
+        types = {r["type"] for r in rows}
+        existing_res = await db.execute(
+            select(Notification.user_id, Notification.type, Notification.target_id).where(
+                Notification.target_id.in_(target_ids),
+                Notification.type.in_(types),
+            )
+        )
+        existing_keys = set(existing_res.all())
+        new_rows = [
+            r for r in rows
+            if (r["user_id"], r["type"], r.get("target_id")) not in existing_keys
+        ]
+        if new_rows:
+            db.add_all([Notification(**r) for r in new_rows])
+            inserted_ids = [r["id"] for r in new_rows]
+
+    await db.commit()
+
+    if not inserted_ids:
+        return 0
+
+    inserted_set = set(inserted_ids)
+    discussion_map = None
+    if target_label and rows[0].get("target_id"):
+        discussion_map = {rows[0]["target_id"]: target_label}
+
+    for r in rows:
+        if r["id"] not in inserted_set:
+            continue
+        try:
+            notif_obj = Notification(
+                id=r["id"],
+                user_id=r["user_id"],
+                organization_id=r["organization_id"],
+                type=r["type"],
+                title=r["title"],
+                body=r["body"],
+                is_read=False,
+                actor_id=r["actor_id"],
+                target_id=r["target_id"],
+                target_type=r["target_type"],
+                target_route=r["target_route"],
+                created_at=r["created_at"],
+            )
+            notif_obj.actor = actor
+            item = _format_notification_item(notif_obj, discussion_map=discussion_map)
+            await ws_manager.broadcast_to_user(
+                r["user_id"],
+                {
+                    "event": "new_notification",
+                    "user_id": r["user_id"],
+                    "organization_id": org_id,
+                    "notification": item.model_dump(mode="json"),
+                },
+                organization_id=org_id,
+            )
+        except Exception as exc:
+            logger.warning(
+                "WebSocket push failed for notification (entity_id=%s, error=%s)",
+                r.get("target_id"),
+                type(exc).__name__,
+            )
+
+    return len(inserted_ids)
+
+
+async def dispatch_new_discussion_notifications(
+    discussion_id: str,
+    actor_id: str,
+    org_id: str,
+    mentioned_user_ids: Optional[List[str]] = None,
+    session_factory=None,
+) -> int:
+    factory = session_factory or AsyncSessionLocal
+    async with factory() as db:
+        disc_res = await db.execute(
+            select(Discussion)
+            .options(selectinload(Discussion.project), selectinload(Discussion.author))
+            .where(Discussion.id == discussion_id)
+        )
+        disc = disc_res.scalars().first()
+        if not disc or not disc.project or disc.project.organization_id != org_id:
+            return 0
+
+        actor = disc.author
+        if not actor:
+            a_res = await db.execute(select(User).where(User.id == actor_id))
+            actor = a_res.scalars().first()
+
+        allowed_users = await _get_allowed_project_users(db, disc.project, org_id)
+        is_announcement = (disc.category or "").strip().lower() == "announcement"
+        now = datetime.now(timezone.utc)
+        preview = _build_preview_text(disc.content)
+        target_route = f"/workspace/discussions/{disc.id}"
+        target_label = (disc.title[:60] + ("..." if len(disc.title) > 60 else "")) if disc.title else None
+
+        rows: List[Dict] = []
+        if is_announcement:
+            title = _build_notif_title("Announcement", disc.title)
+            for u in allowed_users:
+                if u.id == actor_id:
+                    continue
+                rows.append({
+                    "id": str(uuid.uuid4()),
+                    "user_id": u.id,
+                    "organization_id": org_id,
+                    "type": NotificationType.announcement_posted.value,
+                    "title": title,
+                    "body": preview or "New announcement posted.",
+                    "is_read": False,
+                    "actor_id": actor_id,
+                    "target_id": disc.id,
+                    "target_type": "discussion",
+                    "target_route": target_route,
+                    "created_at": now,
+                })
+        else:
+            mentioned_ids = _resolve_mentioned_user_ids(
+                f"{disc.title}\n{disc.content}",
+                mentioned_user_ids,
+                allowed_users,
+                actor_id,
+            )
+            mention_title = _build_notif_title("Mentioned in", disc.title)
+            disc_title = _build_notif_title("New discussion", disc.title)
+            for u in allowed_users:
+                if u.id == actor_id:
+                    continue
+                if u.id in mentioned_ids:
+                    rows.append({
+                        "id": str(uuid.uuid4()),
+                        "user_id": u.id,
+                        "organization_id": org_id,
+                        "type": NotificationType.discussion_mention.value,
+                        "title": mention_title,
+                        "body": preview or "You were mentioned in a discussion.",
+                        "is_read": False,
+                        "actor_id": actor_id,
+                        "target_id": disc.id,
+                        "target_type": "discussion",
+                        "target_route": target_route,
+                        "created_at": now,
+                    })
+                elif _user_allows_discussion_notifications(u):
+                    rows.append({
+                        "id": str(uuid.uuid4()),
+                        "user_id": u.id,
+                        "organization_id": org_id,
+                        "type": NotificationType.discussion_posted.value,
+                        "title": disc_title,
+                        "body": preview or "New discussion posted.",
+                        "is_read": False,
+                        "actor_id": actor_id,
+                        "target_id": disc.id,
+                        "target_type": "discussion",
+                        "target_route": target_route,
+                        "created_at": now,
+                    })
+
+        return await _bulk_insert_and_push_notifications(db, rows, actor, org_id, target_label)
+
+
+async def dispatch_discussion_reply_notifications(
+    discussion_id: str,
+    comment_id: str,
+    actor_id: str,
+    org_id: str,
+    mentioned_user_ids: Optional[List[str]] = None,
+    session_factory=None,
+) -> int:
+    factory = session_factory or AsyncSessionLocal
+    async with factory() as db:
+        disc_res = await db.execute(
+            select(Discussion)
+            .options(selectinload(Discussion.project))
+            .where(Discussion.id == discussion_id)
+        )
+        disc = disc_res.scalars().first()
+        if not disc or not disc.project or disc.project.organization_id != org_id:
+            return 0
+
+        comment_res = await db.execute(
+            select(DiscussionComment)
+            .options(selectinload(DiscussionComment.author))
+            .where(DiscussionComment.id == comment_id, DiscussionComment.discussion_id == discussion_id)
+        )
+        comment = comment_res.scalars().first()
+        if not comment:
+            return 0
+
+        actor = comment.author
+        if not actor:
+            a_res = await db.execute(select(User).where(User.id == actor_id))
+            actor = a_res.scalars().first()
+
+        allowed_users = await _get_allowed_project_users(db, disc.project, org_id)
+        allowed_by_id = {u.id: u for u in allowed_users if u.id != actor_id}
+
+        earlier_res = await db.execute(
+            select(DiscussionComment.author_id).where(
+                DiscussionComment.discussion_id == discussion_id,
+                DiscussionComment.id != comment_id,
+            )
+        )
+        earlier_replier_ids = {uid for uid in earlier_res.scalars().all() if uid}
+
+        participant_ids = ({disc.author_id} | earlier_replier_ids) & set(allowed_by_id.keys())
+        mentioned_ids = _resolve_mentioned_user_ids(
+            comment.content,
+            mentioned_user_ids,
+            allowed_users,
+            actor_id,
+        )
+
+        now = datetime.now(timezone.utc)
+        preview = _build_preview_text(comment.content)
+        target_route = f"/workspace/discussions/{disc.id}"
+        target_label = (disc.title[:60] + ("..." if len(disc.title) > 60 else "")) if disc.title else None
+        mention_title = _build_notif_title("Mentioned in reply", disc.title)
+        reply_title = _build_notif_title("New reply on", disc.title)
+
+        rows: List[Dict] = []
+        for uid in mentioned_ids:
+            if uid not in allowed_by_id:
+                continue
+            rows.append({
+                "id": str(uuid.uuid4()),
+                "user_id": uid,
+                "organization_id": org_id,
+                "type": NotificationType.discussion_mention.value,
+                "title": mention_title,
+                "body": preview or "You were mentioned in a reply.",
+                "is_read": False,
+                "actor_id": actor_id,
+                "target_id": comment.id,
+                "target_type": "discussion_comment",
+                "target_route": target_route,
+                "created_at": now,
+            })
+
+        for uid in (participant_ids - mentioned_ids):
+            rows.append({
+                "id": str(uuid.uuid4()),
+                "user_id": uid,
+                "organization_id": org_id,
+                "type": NotificationType.discussion_reply.value,
+                "title": reply_title,
+                "body": preview or "New reply posted.",
+                "is_read": False,
+                "actor_id": actor_id,
+                "target_id": comment.id,
+                "target_type": "discussion_comment",
+                "target_route": target_route,
+                "created_at": now,
+            })
+
+        return await _bulk_insert_and_push_notifications(db, rows, actor, org_id, target_label)
+
+
+async def _safe_run_notification_task(coro_fn, *args, entity_id: str = "", **kwargs) -> None:
+    try:
+        await coro_fn(*args, **kwargs)
+    except Exception as exc:
+        logger.error(
+            "Failed to dispatch discussion notifications (entity_id=%s, error=%s)",
+            entity_id,
+            type(exc).__name__,
+        )
 
 
 def _ensure_aware_utc(dt: Optional[datetime]) -> Optional[datetime]:
@@ -184,7 +680,8 @@ async def _get_authorized_discussion(
     db: AsyncSession,
     full_load: bool = False,
 ) -> Discussion:
-    """Verifies discussion existence and organization authorization."""
+    """Verifies discussion existence, DB organization membership, and restricted audience access."""
+    org_id, _ = await _resolve_user_org_from_db(current_user, db)
     options = _discussion_load_options() if full_load else (
         selectinload(Discussion.project),
         selectinload(Discussion.author),
@@ -195,7 +692,12 @@ async def _get_authorized_discussion(
         .where(Discussion.id == discussion_id)
     )
     disc = res.scalars().first()
-    if not disc or not _is_authorized_org(disc.project, current_user):
+    if not disc or not disc.project or disc.project.organization_id != org_id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"code": "not_found", "message": "Discussion not found"},
+        )
+    if not await _can_user_access_project(db, disc.project, current_user.id, author_id=disc.author_id):
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail={"code": "not_found", "message": "Discussion not found"},
@@ -216,10 +718,10 @@ async def get_discussions_meta(
     db: AsyncSession = Depends(get_db),
 ):
     """Compute real categories, topics, trending topics (7d), and pinned notices for the user's organization."""
-    org_id = _require_user_org_id(current_user)
+    org_id, _ = await _resolve_user_org_from_db(current_user, db)
     query = (
         select(Discussion)
-        .options(selectinload(Discussion.comments))
+        .options(selectinload(Discussion.comments), selectinload(Discussion.project))
         .join(Discussion.project)
         .where(Project.organization_id == org_id)
     )
@@ -227,7 +729,11 @@ async def get_discussions_meta(
         query = query.where(Discussion.project_id == project_id)
 
     res = await db.execute(query)
-    discs = res.scalars().all()
+    raw_discs = res.scalars().all()
+    discs = []
+    for d in raw_discs:
+        if d.project and await _can_user_access_project(db, d.project, current_user.id, author_id=d.author_id):
+            discs.append(d)
 
     cat_counts: Dict[str, int] = {}
     topic_counts: Dict[str, int] = {}
@@ -324,7 +830,7 @@ async def list_discussions(
     db: AsyncSession = Depends(get_db)
 ):
     """List discussions with authors, comments, and attachments scoped to tenant."""
-    org_id = _require_user_org_id(current_user)
+    org_id, _ = await _resolve_user_org_from_db(current_user, db)
     query = (
         select(Discussion)
         .options(*_discussion_load_options())
@@ -342,7 +848,11 @@ async def list_discussions(
 
     query = query.order_by(desc(Discussion.is_pinned), desc(Discussion.created_at))
     res = await db.execute(query)
-    discs = res.scalars().all()
+    raw_discs = res.scalars().all()
+    discs = []
+    for d in raw_discs:
+        if d.project and await _can_user_access_project(db, d.project, current_user.id, author_id=d.author_id):
+            discs.append(d)
 
     if topic and topic.lower() != "all":
         clean_topic = topic.strip().lstrip("#").lower()
@@ -373,18 +883,35 @@ async def get_discussion(
 @router.post("/", response_model=DiscussionRead, status_code=status.HTTP_201_CREATED, include_in_schema=False)
 async def create_discussion(
     disc_in: DiscussionCreate,
+    background_tasks: BackgroundTasks,
     project_id: Optional[str] = Query(None, description="Project ID"),
     current_user: User = Depends(get_current_active_user),
     db: AsyncSession = Depends(get_db)
 ):
     """Create a new discussion topic or announcement in project within tenant with optional attachments."""
-    org_id = _require_user_org_id(current_user)
+    org_id, db_role = await _resolve_user_org_from_db(current_user, db)
+    is_admin_or_owner = _is_org_admin_or_owner(current_user, org_id, db_role=db_role)
+
+    category = (disc_in.category or "general").strip().lower()
+    if category == "announcement" and not is_admin_or_owner:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={"code": "forbidden", "message": "Only organization owners or administrators can create announcements."},
+        )
+
+    wants_pinned = bool(disc_in.is_pinned)
+    if wants_pinned and not is_admin_or_owner:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={"code": "forbidden", "message": "Only organization owners or administrators can pin discussions."},
+        )
+
     target_project_id = project_id
     if not target_project_id:
         p_res = await db.execute(
             select(Project)
             .where(Project.organization_id == org_id)
-            .order_by(Project.created_at)
+            .order_by((Project.visibility != "organization").asc(), Project.created_at)
         )
         proj = p_res.scalars().first()
         if not proj:
@@ -397,15 +924,14 @@ async def create_discussion(
                 Project.organization_id == org_id
             )
         )
-        if not p_res.scalars().first():
+        proj = p_res.scalars().first()
+        if not proj:
             raise HTTPException(status_code=404, detail="Project not found or not in your organization")
-
-    wants_pinned = bool(disc_in.is_pinned)
-    if wants_pinned and not _is_org_admin_or_owner(current_user, org_id):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail={"code": "forbidden", "message": "Only organization owners or administrators can pin discussions."},
-        )
+        if not await _can_user_access_project(db, proj, current_user.id):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail={"code": "forbidden", "message": "You do not have access to this restricted project."},
+            )
 
     now = datetime.now(timezone.utc)
     new_disc = Discussion(
@@ -413,7 +939,7 @@ async def create_discussion(
         author_id=current_user.id,
         title=disc_in.title.strip(),
         content=disc_in.content.strip(),
-        category=(disc_in.category or "general").strip().lower(),
+        category=category,
         is_pinned=wants_pinned,
         reactions="{}",
         created_at=now,
@@ -456,6 +982,17 @@ async def create_discussion(
     db.add(activity)
     await db.commit()
 
+    background_tasks.add_task(
+        _safe_run_notification_task,
+        dispatch_new_discussion_notifications,
+        discussion_id=new_disc.id,
+        actor_id=current_user.id,
+        org_id=org_id,
+        mentioned_user_ids=disc_in.mentioned_user_ids,
+        session_factory=_build_session_factory(db),
+        entity_id=new_disc.id,
+    )
+
     res = await db.execute(
         select(Discussion)
         .options(*_discussion_load_options())
@@ -495,7 +1032,13 @@ async def update_discussion(
     if disc_in.content is not None:
         disc.content = disc_in.content
     if disc_in.category is not None:
-        disc.category = disc_in.category
+        next_category = disc_in.category.strip().lower()
+        if next_category == "announcement" and not is_admin_or_owner:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail={"code": "forbidden", "message": "Only organization owners or administrators may set announcement category."},
+            )
+        disc.category = next_category
 
     now = datetime.now(timezone.utc)
     disc.updated_at = now
@@ -704,11 +1247,13 @@ async def list_discussion_comments(
 async def add_comment_to_discussion(
     discussion_id: str,
     comment_in: DiscussionCommentCreate,
+    background_tasks: BackgroundTasks,
     current_user: User = Depends(get_current_active_user),
     db: AsyncSession = Depends(get_db)
 ):
     """Reply or comment on a discussion thread with optional attachments."""
     disc = await _get_authorized_discussion(discussion_id, current_user, db)
+    org_id = disc.project.organization_id
 
     now = datetime.now(timezone.utc)
     new_comment = DiscussionComment(
@@ -758,6 +1303,18 @@ async def add_comment_to_discussion(
     )
     db.add(activity)
     await db.commit()
+
+    background_tasks.add_task(
+        _safe_run_notification_task,
+        dispatch_discussion_reply_notifications,
+        discussion_id=disc.id,
+        comment_id=new_comment.id,
+        actor_id=current_user.id,
+        org_id=org_id,
+        mentioned_user_ids=comment_in.mentioned_user_ids,
+        session_factory=_build_session_factory(db),
+        entity_id=new_comment.id,
+    )
 
     res = await db.execute(
         select(DiscussionComment)

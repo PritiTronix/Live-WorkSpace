@@ -217,6 +217,27 @@ async def delete_sla_configuration(
     return {"status": "success", "message": "SLA policy deleted."}
 
 
+def _parse_user_notification_prefs(user: User) -> Dict[str, Any]:
+    raw = getattr(user, "notification_preferences", None)
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw) if isinstance(raw, str) else raw
+        return parsed if isinstance(parsed, dict) else {}
+    except Exception:
+        return {}
+
+
+def _get_user_discussions_enabled(user: User) -> bool:
+    prefs = _parse_user_notification_prefs(user)
+    if "discussions" not in prefs:
+        return True
+    val = prefs["discussions"]
+    if isinstance(val, dict):
+        return bool(val.get("in_app", True))
+    return bool(val)
+
+
 @router.get("/notifications")
 async def get_notification_preferences(
     current_user: User = Depends(get_current_active_user),
@@ -225,28 +246,66 @@ async def get_notification_preferences(
     """Retrieve omnichannel notification and broadcast rules."""
     setting = await _get_or_create_setting(current_user.organization_id, db)
     try:
-        return json.loads(setting.notification_config or "{}")
+        cfg = json.loads(setting.notification_config or "{}")
     except Exception:
-        return {}
+        cfg = {}
+    if not isinstance(cfg, dict):
+        cfg = {}
+    u_res = await db.execute(select(User).where(User.id == current_user.id))
+    db_user = u_res.scalars().first()
+    cfg["discussions"] = _get_user_discussions_enabled(db_user or current_user)
+    return cfg
 
 
 @router.patch("/notifications")
 async def update_notification_preferences(
     payload: Dict[str, Any],
-    current_user: User = Depends(require_roles(["owner", "admin"])),
+    current_user: User = Depends(get_current_active_user),
     db: AsyncSession = Depends(get_db)
 ) -> Dict[str, Any]:
-    """Update notification preferences (Requires Admin or Owner role)."""
+    """Update per-user discussion preference or workspace notification preferences (Admin/Owner for workspace keys)."""
+    updates = dict(payload or {})
+    has_discussions = "discussions" in updates
+    discussions_raw = updates.pop("discussions", None)
+
+    if updates:
+        user_role = (getattr(current_user, "role", "") or "").strip().lower()
+        if user_role not in ("owner", "admin"):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Only organization owners or administrators can modify workspace notification rules.",
+            )
+
     setting = await _get_or_create_setting(current_user.organization_id, db)
     try:
         cfg = json.loads(setting.notification_config or "{}")
     except Exception:
         cfg = {}
+    if not isinstance(cfg, dict):
+        cfg = {}
 
-    cfg.update(payload)
-    setting.notification_config = json.dumps(cfg)
-    setting.updated_at = datetime.now(timezone.utc)
+    if updates:
+        cfg.update(updates)
+        setting.notification_config = json.dumps(cfg)
+        setting.updated_at = datetime.now(timezone.utc)
+
+    discussions_enabled = _get_user_discussions_enabled(current_user)
+    if has_discussions:
+        if isinstance(discussions_raw, dict):
+            discussions_enabled = bool(discussions_raw.get("in_app", True))
+        else:
+            discussions_enabled = bool(discussions_raw)
+        u_res = await db.execute(select(User).where(User.id == current_user.id))
+        db_user = u_res.scalars().first()
+        if db_user:
+            prefs = _parse_user_notification_prefs(db_user)
+            prefs["discussions"] = discussions_enabled
+            serialized = json.dumps(prefs)
+            db_user.notification_preferences = serialized
+            current_user.notification_preferences = serialized
+
     await db.commit()
+    cfg["discussions"] = discussions_enabled
     return {"status": "success", "config": cfg}
 
 

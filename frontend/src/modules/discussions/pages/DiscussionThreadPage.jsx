@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useCallback } from 'react';
-import { useParams, Link, useNavigate } from 'react-router-dom';
+import { useParams, Link, useNavigate, useLocation } from 'react-router-dom';
 import { discussionsService } from '../../../services/discussionsService';
 import { useAuth } from '../../../context/AuthContext';
 import Avatar from '../../../components/common/Avatar';
@@ -21,6 +21,7 @@ import {
 export const DiscussionThreadPage = () => {
   const { id } = useParams();
   const navigate = useNavigate();
+  const location = useLocation();
   const { user } = useAuth();
   const orgName = getUserOrganizationName(user);
   const canPin = isOrgAdminOrOwner(user);
@@ -87,6 +88,15 @@ export const DiscussionThreadPage = () => {
     loadThread();
     loadComments();
   }, [loadThread, loadComments]);
+
+  useEffect(() => {
+    if (loading || commentsLoading || !location.hash) return;
+    const targetId = location.hash.slice(1);
+    const el = document.getElementById(targetId);
+    if (el && typeof el.scrollIntoView === 'function') {
+      el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
+  }, [loading, commentsLoading, location.hash]);
 
   const handleToggleReaction = async (emoji) => {
     try {
@@ -260,7 +270,7 @@ export const DiscussionThreadPage = () => {
       )}
 
       {/* Main Discussion Thread Container */}
-      <article className="bg-surface-card rounded-2xl shadow-sm border border-border-subtle p-space-lg flex flex-col gap-space-md">
+      <article id="discussion-thread-top" className="bg-surface-card rounded-2xl shadow-sm border border-border-subtle p-space-lg flex flex-col gap-space-md">
         {/* Breadcrumbs & Metadata Bar */}
         <div className="flex flex-wrap items-center justify-between gap-space-sm border-b border-border-subtle pb-space-sm">
           <div className="flex items-center gap-1.5 font-body-sm text-body-sm text-text-muted">
@@ -457,6 +467,7 @@ export const DiscussionThreadPage = () => {
               return (
                 <div
                   key={comment.id}
+                  id={`comment-${comment.id}`}
                   className="p-4 rounded-xl bg-canvas-main hover:bg-canvas-lavender/40 border border-border-subtle transition-colors flex gap-3.5"
                 >
                   <Avatar

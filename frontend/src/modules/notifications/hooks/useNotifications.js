@@ -4,14 +4,25 @@
  */
 import { useState, useEffect, useCallback, useRef } from 'react';
 import { notificationService, connectNotificationsWebSocket, safeCloseWebSocket, authService } from '../../../services/api';
+import { NOTIFICATION_TYPES } from '../components/NotificationItem';
 
 export const useNotifications = ({ autoConnect = true, inboxOnly = false } = {}) => {
   const [notifications, setNotifications] = useState([]);
   const [unreadCount, setUnreadCount] = useState(0);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
+  const [liveToast, setLiveToast] = useState(null);
   const wsRef = useRef(null);
+  const toastTimerRef = useRef(null);
   const currentUserId = authService.getCurrentUserSync()?.id;
+
+  const dismissToast = useCallback(() => {
+    if (toastTimerRef.current) {
+      clearTimeout(toastTimerRef.current);
+      toastTimerRef.current = null;
+    }
+    setLiveToast(null);
+  }, []);
 
   const fetchNotifications = useCallback(async (params = {}) => {
     setLoading(true);
@@ -30,10 +41,19 @@ export const useNotifications = ({ autoConnect = true, inboxOnly = false } = {})
 
   const markRead = useCallback(async (id) => {
     await notificationService.markRead(id);
+    let wasUnread = false;
     setNotifications((prev) =>
-      prev.map((n) => (n.id === id ? { ...n, is_read: true } : n))
+      prev.map((n) => {
+        if (n.id === id) {
+          if (!n.is_read) wasUnread = true;
+          return { ...n, is_read: true };
+        }
+        return n;
+      })
     );
-    setUnreadCount((prev) => Math.max(0, prev - 1));
+    if (wasUnread) {
+      setUnreadCount((prev) => Math.max(0, prev - 1));
+    }
     if (typeof window !== 'undefined') {
       window.dispatchEvent(new CustomEvent('notifications-updated'));
     }
@@ -63,11 +83,35 @@ export const useNotifications = ({ autoConnect = true, inboxOnly = false } = {})
       case 'new_notification':
         if (data.notification) {
           // If inbox-only view, only add actionable types
-          if (inboxOnly && !['ticket_assigned', 'mention', 'comment'].includes(data.notification.type)) {
+          if (
+            inboxOnly &&
+            ![
+              'ticket_assigned',
+              'mention',
+              'comment',
+              NOTIFICATION_TYPES.DISCUSSION_MENTION,
+              NOTIFICATION_TYPES.DISCUSSION_REPLY,
+            ].includes(data.notification.type)
+          ) {
             break;
           }
-          setNotifications((prev) => [data.notification, ...prev]);
-          setUnreadCount((prev) => prev + 1);
+          let added = false;
+          setNotifications((prev) => {
+            if (prev.some((n) => n.id === data.notification.id)) {
+              return prev;
+            }
+            added = true;
+            return [data.notification, ...prev];
+          });
+          setUnreadCount((prev) => (added ? prev + 1 : prev));
+          setLiveToast(data.notification);
+          if (toastTimerRef.current) {
+            clearTimeout(toastTimerRef.current);
+          }
+          toastTimerRef.current = setTimeout(() => {
+            setLiveToast(null);
+            toastTimerRef.current = null;
+          }, 5000);
           if (typeof window !== 'undefined') {
             window.dispatchEvent(new CustomEvent('notifications-updated'));
           }
@@ -108,6 +152,10 @@ export const useNotifications = ({ autoConnect = true, inboxOnly = false } = {})
     if (!autoConnect) return;
     wsRef.current = connectNotificationsWebSocket(handleWsMessage);
     return () => {
+      if (toastTimerRef.current) {
+        clearTimeout(toastTimerRef.current);
+        toastTimerRef.current = null;
+      }
       if (wsRef.current) {
         safeCloseWebSocket(wsRef.current);
         wsRef.current = null;
@@ -120,6 +168,8 @@ export const useNotifications = ({ autoConnect = true, inboxOnly = false } = {})
     unreadCount,
     loading,
     error,
+    liveToast,
+    dismissToast,
     fetchNotifications,
     markRead,
     markAllRead,

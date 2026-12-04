@@ -209,6 +209,7 @@ export const SlaConfigPage = ({ initialTab = 'sla' }) => {
   // Notification matrix state
   const [notifForm, setNotifForm] = useState({
     sync_pagerduty: true,
+    discussions: true,
     p0_created: { email: true, in_app: true, slack: true },
     sla_approaching: { email: false, in_app: true, slack: true },
     sla_breached: { email: true, in_app: true, slack: true },
@@ -504,7 +505,10 @@ export const SlaConfigPage = ({ initialTab = 'sla' }) => {
   const handleSaveNotifications = async () => {
     try {
       setNotifSaving(true);
-      await settingsService.updateNotificationPreferences(notifForm);
+      const payload = canEdit
+        ? notifForm
+        : { discussions: notifForm.discussions ?? true };
+      await settingsService.updateNotificationPreferences(payload);
       triggerToast('Notification preferences successfully saved.');
     } catch (err) {
       console.error('Error saving notifications:', err);
@@ -1561,6 +1565,33 @@ export const SlaConfigPage = ({ initialTab = 'sla' }) => {
                       onChange={() => toggleNotifCheckbox('status_transitioned', 'slack')}
                     />
                   </td>
+                </tr>
+
+                <tr className="bg-white dark:bg-[#1a1b32] hover:bg-[#F5F4FC]/50 dark:hover:bg-[#242542]/50 transition-colors">
+                  <td className="px-4 py-3">
+                    <span className="font-semibold text-sm text-[#141529] dark:text-white block">
+                      Discussions
+                    </span>
+                    <span className="text-xs text-[#9C9CA9]">
+                      Personal preference: notify when normal discussions are posted (announcements are always delivered)
+                    </span>
+                  </td>
+                  <td className="px-4 py-3 text-center text-[#9C9CA9]">—</td>
+                  <td className="px-4 py-3 text-center">
+                    <input
+                      type="checkbox"
+                      aria-label="Discussions notifications"
+                      className="w-4 h-4 rounded text-[#6040F0] accent-[#6040F0] cursor-pointer"
+                      checked={notifForm.discussions ?? true}
+                      onChange={() =>
+                        setNotifForm((prev) => ({
+                          ...prev,
+                          discussions: !(prev.discussions ?? true),
+                        }))
+                      }
+                    />
+                  </td>
+                  <td className="px-4 py-3 text-center text-[#9C9CA9]">—</td>
                 </tr>
 
                 {/* GROUP 3 */}
