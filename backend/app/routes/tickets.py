@@ -5,7 +5,7 @@ import time
 import logging
 from pathlib import Path
 from typing import List, Optional, Dict
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from fastapi import (
     APIRouter,
     Depends,
@@ -25,6 +25,7 @@ from backend.app.core.config import settings
 from backend.app.database import get_db
 from backend.app.dependencies import get_current_active_user
 from backend.app.services.sla import is_active_sla_breach, check_ticket_sla_breach
+from backend.app.routes.sla import DEFAULT_POLICIES
 from backend.app.models import (
     Ticket,
     Project,
@@ -40,6 +41,7 @@ from backend.app.models import (
     Notification,
     Task,
     TaskActivity,
+    WorkspaceSetting,
 )
 from backend.app.enums import TicketStatus
 from fastapi.responses import FileResponse
@@ -462,6 +464,50 @@ async def list_tickets(
     )
 
 
+async def _resolve_sla_resolution_minutes(
+    db: AsyncSession,
+    organization_id: str,
+    severity: str,
+) -> int:
+    """Resolve SLA resolution target minutes from org settings or default SLA policies."""
+    sev = (severity or "major").lower()
+    res = await db.execute(
+        select(WorkspaceSetting).where(WorkspaceSetting.organization_id == organization_id)
+    )
+    setting = res.scalars().first()
+    if setting and setting.sla_config:
+        try:
+            cfg = json.loads(setting.sla_config)
+        except Exception:
+            cfg = {}
+        if isinstance(cfg, dict) and cfg.get("configured"):
+            target = (cfg.get("targets") or {}).get(sev)
+            if isinstance(target, dict) and target.get("resolution_value") is not None:
+                try:
+                    val = int(target.get("resolution_value", 0))
+                    unit = str(target.get("resolution_unit", "minutes")).lower()
+                    if val > 0:
+                        if unit == "hours":
+                            return val * 60
+                        if unit == "days":
+                            return val * 1440
+                        return val
+                except (TypeError, ValueError):
+                    pass
+
+    policy_id_by_sev = {
+        "blocker": "sla_p0",
+        "critical": "sla_p1",
+        "major": "sla_p2",
+        "minor": "sla_p3",
+    }
+    target_policy_id = policy_id_by_sev.get(sev, "sla_p2")
+    for policy in DEFAULT_POLICIES:
+        if policy.get("id") == target_policy_id:
+            return int(policy.get("resolution_time_minutes", 480))
+    return 480
+
+
 @router.post("", response_model=TicketRead, status_code=status.HTTP_201_CREATED)
 @router.post("/", response_model=TicketRead, status_code=status.HTTP_201_CREATED)
 async def create_ticket(
@@ -492,7 +538,7 @@ async def create_ticket(
             raise HTTPException(status_code=422, detail="Task belongs to another organization")
         
         if ticket_in.project_id:
-            if task.project_id and task.project_id != ticket_in.project_id:
+            if task.project_id != ticket_in.project_id:
                 raise HTTPException(status_code=422, detail="Task belongs to a different project than the ticket")
             target_project_id = ticket_in.project_id
         else:
@@ -514,18 +560,56 @@ async def create_ticket(
     if not project:
         raise HTTPException(status_code=404, detail="Project not found or does not belong to your organization")
 
-    # Validate assignee if provided
-    if ticket_in.assignee_id and ticket_in.assignee_id != current_user.id:
-        u_res = await db.execute(
-            select(User).where(
-                User.id == ticket_in.assignee_id,
-                User.organization_id == current_user.organization_id
+    # Validate assignee belongs to organization and is a member of the selected project
+    if ticket_in.assignee_id:
+        if ticket_in.assignee_id != current_user.id:
+            u_res = await db.execute(
+                select(User)
+                .outerjoin(Membership, Membership.user_id == User.id)
+                .where(
+                    User.id == ticket_in.assignee_id,
+                    or_(
+                        User.organization_id == current_user.organization_id,
+                        and_(
+                            Membership.organization_id == current_user.organization_id,
+                            Membership.status == "active",
+                        ),
+                    ),
+                )
+            )
+            if not u_res.scalars().first():
+                raise HTTPException(status_code=400, detail="Assignee does not belong to your organization")
+
+        pm_res = await db.execute(
+            select(ProjectMember).where(
+                ProjectMember.project_id == project.id,
+                ProjectMember.user_id == ticket_in.assignee_id,
             )
         )
-        if not u_res.scalars().first():
-            raise HTTPException(status_code=400, detail="Assignee does not belong to your organization")
+        if not pm_res.scalars().first() and project.lead_id != ticket_in.assignee_id:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Assignee must be a member of the selected project",
+            )
 
     now = datetime.now(timezone.utc)
+    normalized_severity = (ticket_in.severity or "major").lower()
+    user_role = (current_user.role or "").lower()
+    if ticket_in.deadline is not None:
+        if user_role not in ("owner", "admin"):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Only owners and admins can set a manual SLA resolution target override",
+            )
+        resolved_deadline = ticket_in.deadline
+    else:
+        resolution_minutes = await _resolve_sla_resolution_minutes(
+            db=db,
+            organization_id=current_user.organization_id,
+            severity=normalized_severity,
+        )
+        resolved_deadline = now + timedelta(minutes=resolution_minutes)
+
     new_ticket = None
     MAX_RETRIES = 5
 
@@ -567,13 +651,13 @@ async def create_ticket(
                     ticket_number=tkt_num,
                     title=ticket_in.title.strip(),
                     description=ticket_in.description,
-                    severity=(ticket_in.severity or "major").lower(),
+                    severity=normalized_severity,
                     status=(ticket_in.status or "open").lower(),
                     project_id=target_project_id,
                     task_id=task.id if task else None,
                     assignee_id=ticket_in.assignee_id,
-                    reporter_id=ticket_in.reporter_id or current_user.id,
-                    deadline=ticket_in.deadline,
+                    reporter_id=current_user.id,
+                    deadline=resolved_deadline,
                     first_response_at=ticket_in.first_response_at,
                     steps_to_reproduce=ticket_in.steps_to_reproduce,
                     diagnostic_trace=ticket_in.diagnostic_trace,

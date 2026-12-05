@@ -650,6 +650,22 @@ class TicketCreate(BaseSchema):
     rca_action_items: Optional[str] = None
     initial_comment: Optional[str] = None
 
+    @field_validator("title")
+    @classmethod
+    def validate_ticket_title(cls, v: str) -> str:
+        cleaned = (v or "").strip()
+        if not cleaned:
+            raise ValueError("Ticket title cannot be empty")
+        return cleaned
+
+    @field_validator("severity")
+    @classmethod
+    def validate_ticket_severity(cls, v: Optional[str]) -> str:
+        val = (v or "major").strip().lower()
+        if val not in ("blocker", "critical", "major", "minor"):
+            raise ValueError("Severity must be one of: blocker, critical, major, minor")
+        return val
+
 
 class TicketUpdate(BaseSchema):
     title: Optional[str] = None

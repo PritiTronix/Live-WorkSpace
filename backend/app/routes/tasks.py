@@ -19,7 +19,7 @@ from backend.app.dependencies import get_current_active_user
 from backend.app.models import (
     Task, Project, User, ProjectActivity, TaskComment, TaskAttachment,
     TaskActivity, Ticket, TicketActivity, TicketComment, TicketAttachment,
-    TicketHandoff, AuditLog, Membership
+    TicketHandoff, AuditLog, Membership, ProjectMember
 )
 from backend.app.enums import TaskStatus, TaskPriority, TaskType
 from backend.app.core.websockets import ws_manager, authenticate_ws
@@ -440,27 +440,40 @@ async def create_task(
                 detail="Referenced project does not exist or does not belong to your organization"
             )
 
-    # Validate assignee belongs to organization
-    if assignee_id and assignee_id != current_user.id:
-        u_res = await db.execute(
-            select(User)
-            .outerjoin(Membership, Membership.user_id == User.id)
-            .where(
-                User.id == assignee_id,
-                or_(
-                    User.organization_id == current_user.organization_id,
-                    and_(
-                        Membership.organization_id == current_user.organization_id,
-                        Membership.status == "active",
+    # Validate assignee belongs to organization and project
+    if assignee_id:
+        if assignee_id != current_user.id:
+            u_res = await db.execute(
+                select(User)
+                .outerjoin(Membership, Membership.user_id == User.id)
+                .where(
+                    User.id == assignee_id,
+                    or_(
+                        User.organization_id == current_user.organization_id,
+                        and_(
+                            Membership.organization_id == current_user.organization_id,
+                            Membership.status == "active",
+                        ),
                     ),
-                ),
+                )
             )
-        )
-        if not u_res.scalars().first():
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Assignee does not belong to your organization"
+            if not u_res.scalars().first():
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Assignee does not belong to your organization"
+                )
+        if project:
+            pm_res = await db.execute(
+                select(ProjectMember).where(
+                    ProjectMember.project_id == project.id,
+                    ProjectMember.user_id == assignee_id,
+                )
             )
+            if not pm_res.scalars().first() and project.lead_id != assignee_id:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail="Assignee must be a member of the selected project"
+                )
 
     # Generate sequential project-specific task number or org-level task number
     prefix = project.key if project else "TASK"

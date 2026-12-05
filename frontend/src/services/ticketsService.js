@@ -35,6 +35,16 @@ export const ticketsService = {
     return res.data;
   },
 
+  getSlaConfig: async () => {
+    const res = await apiClient.get('/settings/sla');
+    return res.data;
+  },
+
+  getSlaPolicies: async () => {
+    const res = await apiClient.get('/sla/policies');
+    return res.data;
+  },
+
   createTicket: async (ticketData) => {
     const res = await apiClient.post('/tickets', ticketData);
     return res.data;

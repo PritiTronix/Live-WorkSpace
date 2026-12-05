@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from datetime import datetime
 from typing import List, Optional, Dict
-from pydantic import BaseModel, ConfigDict, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from backend.app.schemas import TicketRead
 
 
@@ -122,7 +122,7 @@ class TaskCreate(BaseSchema):
     priority: str = "medium"        # TaskPriority enum value
     task_type: str = "feature"      # TaskType enum value
     type: Optional[str] = None
-    story_points: Optional[int] = None
+    story_points: Optional[int] = Field(default=None, ge=0)
     due_date: Optional[datetime] = None
     project_id: Optional[str] = None
     assignee_id: Optional[str] = None
@@ -131,6 +131,14 @@ class TaskCreate(BaseSchema):
     assigner_id: Optional[str] = None
     ticket_id: Optional[str] = None
     ticket_ids: Optional[List[str]] = None
+
+    @field_validator("title")
+    @classmethod
+    def validate_title_not_empty(cls, v: str) -> str:
+        cleaned = (v or "").strip()
+        if not cleaned:
+            raise ValueError("Task title cannot be empty")
+        return cleaned
 
     @model_validator(mode="after")
     def sync_assignee(self):
