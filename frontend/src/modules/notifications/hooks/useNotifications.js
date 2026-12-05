@@ -63,7 +63,7 @@ export const useNotifications = ({ autoConnect = true, inboxOnly = false } = {})
       case 'new_notification':
         if (data.notification) {
           // If inbox-only view, only add actionable types
-          if (inboxOnly && !['ticket_assigned', 'task_assigned', 'mention', 'comment'].includes(data.notification.type)) {
+          if (inboxOnly && !['ticket_assigned', 'task_assigned', 'mention', 'comment', 'discussion_reply', 'discussion_mention'].includes(data.notification.type)) {
             break;
           }
           setNotifications((prev) => [data.notification, ...prev]);

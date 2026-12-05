@@ -96,14 +96,30 @@ const AuthenticatedDiscussionThumbnail = ({ discussionId, attachment, onPreviewC
   );
 };
 
+const getFileTypeLabel = (file) => {
+  const name = (file?.original_name || file?.name || file?.filename || '').toLowerCase();
+  const mime = (file?.content_type || '').toLowerCase();
+  if (name.endsWith('.pdf') || mime === 'application/pdf') return 'PDF Document';
+  if (name.endsWith('.json') || mime.includes('json')) return 'JSON';
+  if (name.endsWith('.csv') || mime.includes('csv')) return 'CSV';
+  if (name.endsWith('.log')) return 'Log File';
+  if (name.endsWith('.txt') || mime === 'text/plain') return 'Text File';
+  if (mime.startsWith('image/')) return 'Image';
+  return 'Attachment';
+};
+
 export const DiscussionAttachmentList = ({
   attachments = [],
   discussionId,
+  canDelete = false,
+  onAttachmentDeleted,
   className = '',
 }) => {
   const [previewAttachment, setPreviewAttachment] = useState(null);
   const [previewUrl, setPreviewUrl] = useState(null);
   const [downloadingId, setDownloadingId] = useState(null);
+  const [deletingId, setDeletingId] = useState(null);
+  const [actionError, setActionError] = useState(null);
 
   if (!attachments || attachments.length === 0) {
     return null;
@@ -115,30 +131,65 @@ export const DiscussionAttachmentList = ({
   const handleDownload = async (attachment) => {
     const fileName = attachment.original_name || attachment.name || attachment.filename || 'attachment';
     try {
+      setActionError(null);
       setDownloadingId(attachment.id);
       await discussionsService.downloadAttachment(discussionId, attachment.id, fileName);
     } catch (err) {
-      console.error('Download failed:', err);
+      setActionError(err?.response?.data?.detail?.message || err?.response?.data?.detail || `Failed to download ${fileName}`);
     } finally {
       setDownloadingId(null);
     }
   };
 
+  const handleDelete = async (attachment) => {
+    const fileName = attachment.original_name || attachment.name || attachment.filename || 'attachment';
+    try {
+      setActionError(null);
+      setDeletingId(attachment.id);
+      await discussionsService.deleteAttachment(discussionId, attachment.id);
+      onAttachmentDeleted?.(attachment.id);
+    } catch (err) {
+      setActionError(err?.response?.data?.detail?.message || err?.response?.data?.detail || `Failed to delete ${fileName}`);
+    } finally {
+      setDeletingId(null);
+    }
+  };
+
   return (
     <div className={`flex flex-col gap-2.5 my-2 ${className}`}>
+      {actionError && (
+        <div className="px-3 py-1.5 rounded-lg bg-red-50 border border-red-200 text-red-700 text-xs flex items-center justify-between gap-2">
+          <span>{actionError}</span>
+          <button type="button" onClick={() => setActionError(null)} className="text-red-500 hover:text-red-700">
+            <span className="material-symbols-outlined text-sm">close</span>
+          </button>
+        </div>
+      )}
       {/* Image Thumbnails Grid */}
       {images.length > 0 && (
         <div className="flex flex-wrap gap-2">
           {images.map((img) => (
-            <AuthenticatedDiscussionThumbnail
-              key={img.id}
-              discussionId={discussionId}
-              attachment={img}
-              onPreviewClick={(att, url) => {
-                setPreviewAttachment(att);
-                setPreviewUrl(url);
-              }}
-            />
+            <div key={img.id} className="relative group">
+              <AuthenticatedDiscussionThumbnail
+                discussionId={discussionId}
+                attachment={img}
+                onPreviewClick={(att, url) => {
+                  setPreviewAttachment(att);
+                  setPreviewUrl(url);
+                }}
+              />
+              {canDelete && (
+                <button
+                  type="button"
+                  onClick={() => handleDelete(img)}
+                  disabled={deletingId === img.id}
+                  title="Remove attachment"
+                  className="absolute -top-1.5 -right-1.5 w-5 h-5 rounded-full bg-surface-card border border-border-subtle text-text-muted hover:text-severity-blocker shadow-sm flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity cursor-pointer"
+                >
+                  <span className="material-symbols-outlined text-[12px]">close</span>
+                </button>
+              )}
+            </div>
           ))}
         </div>
       )}
@@ -148,24 +199,28 @@ export const DiscussionAttachmentList = ({
         <div className="flex flex-wrap gap-2">
           {files.map((file) => {
             const fileName = file.original_name || file.name || file.filename || 'attachment';
-            const isPdf = fileName.toLowerCase().endsWith('.pdf');
-            const isJson = fileName.toLowerCase().endsWith('.json');
+            const lower = fileName.toLowerCase();
+            const isPdf = lower.endsWith('.pdf');
+            const isJson = lower.endsWith('.json');
+            const isCsv = lower.endsWith('.csv');
+            const isLog = lower.endsWith('.log');
             const isDownloading = downloadingId === file.id;
+            const isDeleting = deletingId === file.id;
 
             return (
               <div
                 key={file.id}
                 className="flex items-center gap-2.5 px-3 py-1.5 rounded-lg bg-surface-card border border-border-subtle shadow-2xs hover:border-border-strong transition-all max-w-full"
               >
-                <span className="material-symbols-outlined text-[18px] text-text-muted shrink-0">
-                  {isPdf ? 'picture_as_pdf' : isJson ? 'data_object' : 'description'}
+                <span className={`material-symbols-outlined text-[18px] shrink-0 ${isPdf ? 'text-severity-blocker' : 'text-text-muted'}`}>
+                  {isPdf ? 'picture_as_pdf' : isJson ? 'data_object' : isCsv ? 'table_chart' : isLog ? 'terminal' : 'description'}
                 </span>
                 <div className="flex flex-col min-w-0 pr-1">
                   <span className="font-medium text-xs text-text-primary truncate max-w-[200px] sm:max-w-[280px]" title={fileName}>
                     {fileName}
                   </span>
                   <span className="text-3xs text-text-muted">
-                    {formatBytes(file.size_bytes)}
+                    {formatBytes(file.size_bytes)} • {getFileTypeLabel(file)}
                   </span>
                 </div>
                 <button
@@ -180,6 +235,18 @@ export const DiscussionAttachmentList = ({
                   </span>
                   <span>{isDownloading ? '...' : 'Download'}</span>
                 </button>
+                {canDelete && (
+                  <button
+                    type="button"
+                    onClick={() => handleDelete(file)}
+                    disabled={isDeleting}
+                    className="p-1 rounded-md text-text-muted hover:text-severity-blocker hover:bg-red-50 transition-colors shrink-0 disabled:opacity-50 cursor-pointer"
+                    aria-label={`Remove ${fileName}`}
+                    title="Remove attachment"
+                  >
+                    <span className="material-symbols-outlined text-[15px]">delete</span>
+                  </button>
+                )}
               </div>
             );
           })}

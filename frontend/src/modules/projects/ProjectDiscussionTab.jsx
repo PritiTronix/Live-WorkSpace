@@ -1,9 +1,18 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useContext } from 'react';
 import { useParams, useOutletContext } from 'react-router-dom';
+import { AuthContext } from '../../context/AuthContext';
+import { authService, getApiErrorMessage } from '../../services/api';
 import projectsService from '../../services/projectsService';
 import Avatar from '../../components/common/Avatar';
 import DiscussionAttachmentPicker from '../discussions/components/DiscussionAttachmentPicker';
 import DiscussionAttachmentList from '../discussions/components/DiscussionAttachmentList';
+import {
+  getCategoryLabel,
+  getReactionInfo,
+  formatDiscussionTimestamp,
+} from '../discussions/utils/discussionHelpers';
+
+const PROJECT_REACTION_EMOJIS = ['👍', '🚀', '❤️'];
 
 /**
  * Screen 43: Project Discussion Tab
@@ -14,9 +23,12 @@ export const ProjectDiscussionTab = () => {
   const { id } = useParams();
   const context = useOutletContext();
   const project = context?.project;
+  const authContext = useContext(AuthContext);
+  const currentUser = authContext?.user || authService.getCurrentUserSync();
 
   const [discussions, setDiscussions] = useState([]);
   const [loading, setLoading] = useState(true);
+  const [feedError, setFeedError] = useState(null);
   const [activeCategory, setActiveCategory] = useState('all');
   const [search, setSearch] = useState('');
 
@@ -42,19 +54,20 @@ export const ProjectDiscussionTab = () => {
     { key: 'announcement', label: 'Announcements', icon: 'campaign' },
     { key: 'rfc', label: 'Technical RFCs', icon: 'code_blocks' },
     { key: 'question', label: 'Questions', icon: 'help' },
-    { key: 'resolved', label: 'Resolved', icon: 'check_circle' },
+    { key: 'general', label: 'General', icon: 'forum' },
   ];
 
   const fetchDiscussions = async () => {
     try {
       setLoading(true);
+      setFeedError(null);
       const data = await projectsService.getDiscussions(id, {
         category: activeCategory !== 'all' ? activeCategory : undefined,
         search: search.trim() || undefined,
       });
-      setDiscussions(data);
+      setDiscussions(Array.isArray(data) ? data : []);
     } catch (err) {
-      console.error('Failed to load discussions:', err);
+      setFeedError(getApiErrorMessage(err, 'Failed to load discussions'));
     } finally {
       setLoading(false);
     }
@@ -66,19 +79,28 @@ export const ProjectDiscussionTab = () => {
 
   const handleToggleReaction = async (discussionId, emoji) => {
     try {
+      setFeedError(null);
       if (projectsService.reactDiscussion) {
         await projectsService.reactDiscussion(id, discussionId, emoji);
+      } else {
+        const { discussionsService } = await import('../../services/discussionsService');
+        const res = await discussionsService.toggleReaction(discussionId, emoji);
+        setDiscussions((prev) =>
+          prev.map((d) =>
+            d.id === discussionId
+              ? {
+                  ...d,
+                  reactions: JSON.stringify(res.reactions || {}),
+                  reaction_summary: res.reaction_summary || d.reaction_summary,
+                }
+              : d
+          )
+        );
+        return;
       }
       fetchDiscussions();
-    } catch (_) {
-      setDiscussions((prev) =>
-        prev.map((d) => {
-          if (d.id !== discussionId) return d;
-          const current = { ...(d.reactions || {}) };
-          current[emoji] = (current[emoji] || 0) + 1;
-          return { ...d, reactions: current };
-        })
-      );
+    } catch (err) {
+      setFeedError(getApiErrorMessage(err, 'Failed to update reaction'));
     }
   };
 
@@ -192,6 +214,14 @@ export const ProjectDiscussionTab = () => {
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-space-lg items-start">
         {/* Left Column: Discussions Thread Feed (8 cols) */}
         <div className="lg:col-span-8 space-y-space-lg">
+          {feedError && (
+            <div className="px-4 py-2.5 bg-red-50 border border-red-200 text-red-700 text-xs rounded-xl flex items-center justify-between gap-2">
+              <span>{feedError}</span>
+              <button type="button" onClick={fetchDiscussions} className="underline font-semibold">
+                Retry
+              </button>
+            </div>
+          )}
           {loading ? (
             <div className="flex items-center justify-center p-12 bg-surface-card rounded-xl border border-border-subtle">
               <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-primary" />
@@ -205,7 +235,8 @@ export const ProjectDiscussionTab = () => {
             </div>
           ) : (
             discussions.map((d) => {
-              const reactionsObj = typeof d.reactions === 'string' ? JSON.parse(d.reactions || '{}') : (d.reactions || {});
+              const authorName = d.author?.display_name || d.author?.full_name || 'Unknown User';
+              const authorRole = d.author?.title || d.author?.role || '';
 
               return (
                 <article
@@ -217,21 +248,23 @@ export const ProjectDiscussionTab = () => {
                     <div className="flex items-center gap-space-sm">
                       <Avatar
                         src={d.author?.avatar_url}
-                        name={d.author?.full_name || 'Project Member'}
+                        name={authorName}
                         size="lg"
                         ring="ring-1 ring-border-subtle"
                       />
                       <div>
                         <div className="flex items-center gap-2">
                           <span className="font-headline-sm text-[14px] font-bold text-text-primary">
-                            {d.author?.full_name || 'Project Member'}
+                            {authorName}
                           </span>
-                          <span className="font-body-sm text-[11px] text-text-muted">
-                            {d.author?.title || 'Engineer'}
-                          </span>
+                          {authorRole && (
+                            <span className="font-body-sm text-[11px] text-text-muted capitalize">
+                              {authorRole}
+                            </span>
+                          )}
                         </div>
                         <span className="font-body-sm text-[11px] text-text-muted block">
-                          Posted recently • {d.category.toUpperCase()}
+                          {formatDiscussionTimestamp(d.created_at)} • {getCategoryLabel(d.category)}
                         </span>
                       </div>
                     </div>
@@ -264,18 +297,25 @@ export const ProjectDiscussionTab = () => {
 
                   {/* Reaction Badges & Counts */}
                   <div className="flex items-center gap-space-sm pt-space-xs border-t border-border-subtle/50">
-                    {Object.entries(reactionsObj).map(([emoji, count]) => (
-                      <button
-                        key={emoji}
-                        type="button"
-                        onClick={() => handleToggleReaction(d.id, emoji)}
-                        className="px-2.5 py-1 rounded-lg bg-canvas-main hover:bg-canvas-lavender text-text-primary font-body-sm text-body-sm flex items-center gap-1.5 border border-border-subtle cursor-pointer active:scale-95 transition-all"
-                        title={`React with ${emoji}`}
-                      >
-                        <span>{emoji}</span>
-                        <span className="font-bold text-[12px]">{count}</span>
-                      </button>
-                    ))}
+                    {PROJECT_REACTION_EMOJIS.map((emoji) => {
+                      const info = getReactionInfo(d, emoji, currentUser?.id);
+                      return (
+                        <button
+                          key={emoji}
+                          type="button"
+                          onClick={() => handleToggleReaction(d.id, emoji)}
+                          className={`px-2.5 py-1 rounded-lg font-body-sm text-body-sm flex items-center gap-1.5 border cursor-pointer active:scale-95 transition-all ${
+                            info.userReacted
+                              ? 'bg-surface-container border-btn-primary/40 text-btn-primary'
+                              : 'bg-canvas-main hover:bg-canvas-lavender text-text-primary border-border-subtle'
+                          }`}
+                          title={`React with ${emoji}`}
+                        >
+                          <span>{emoji}</span>
+                          <span className="font-bold text-[12px]">{info.count}</span>
+                        </button>
+                      );
+                    })}
                     <div className="ml-auto flex items-center gap-1 text-text-muted font-label-sm text-label-sm">
                       <span className="material-symbols-outlined text-[16px]">chat_bubble_outline</span>
                       <span>{d.comments?.length || 0} Replies</span>
@@ -289,9 +329,11 @@ export const ProjectDiscussionTab = () => {
                         <div key={c.id} className="p-space-sm rounded-lg bg-canvas-main border border-border-subtle/40">
                           <div className="flex items-center justify-between mb-1">
                             <span className="font-label-sm text-label-sm font-bold text-text-primary">
-                              {c.author?.full_name || 'Member'}
+                              {c.author?.display_name || c.author?.full_name || 'Unknown User'}
                             </span>
-                            <span className="font-body-sm text-[10px] text-text-muted">Reply</span>
+                            <span className="font-body-sm text-[10px] text-text-muted">
+                              {formatDiscussionTimestamp(c.created_at)}
+                            </span>
                           </div>
                           <p className="font-body-sm text-body-sm text-text-secondary">{c.content}</p>
                           {c.attachments && c.attachments.length > 0 && (

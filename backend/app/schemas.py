@@ -969,6 +969,22 @@ class DiscussionCommentRead(DiscussionCommentBase):
     attachments: List[TicketAttachmentRead] = Field(default_factory=list)
 
 
+class DiscussionCommentUpdate(BaseSchema):
+    content: str
+
+
+class ReactionUserSummary(BaseSchema):
+    id: str
+    full_name: str
+    avatar_url: Optional[str] = None
+
+
+class ReactionDetail(BaseSchema):
+    count: int = 0
+    user_reacted: bool = False
+    users: List[ReactionUserSummary] = Field(default_factory=list)
+
+
 class DiscussionBase(BaseSchema):
     title: str
     content: str
@@ -985,17 +1001,56 @@ class DiscussionCreate(BaseSchema):
     is_pinned: Optional[bool] = False
     reactions: Optional[str] = "{}"
     attachment_ids: Optional[List[str]] = None
+    send_notification: Optional[bool] = True
+
+
+class DiscussionUpdate(BaseSchema):
+    title: Optional[str] = None
+    content: Optional[str] = None
+    category: Optional[str] = None
+    is_pinned: Optional[bool] = None
+    is_resolved: Optional[bool] = None
 
 
 class DiscussionRead(DiscussionBase):
     id: str
     project_id: str
+    project_name: Optional[str] = None
+    project_visibility: Optional[str] = None
     author_id: str
     created_at: datetime
     updated_at: Optional[datetime] = None
     author: Optional[UserRead] = None
     comments: List[DiscussionCommentRead] = Field(default_factory=list)
+    comments_count: int = 0
     attachments: List[TicketAttachmentRead] = Field(default_factory=list)
+    tags: List[str] = Field(default_factory=list)
+    reaction_summary: Dict[str, ReactionDetail] = Field(default_factory=dict)
+
+
+class PinnedNoticeRead(BaseSchema):
+    id: str
+    title: str
+    category: str
+    project_id: str
+    project_name: Optional[str] = None
+    project_visibility: Optional[str] = None
+    author_name: Optional[str] = None
+    created_at: datetime
+    updated_at: Optional[datetime] = None
+
+
+class TopicCountRead(BaseSchema):
+    tag: str
+    count: int
+
+
+class DiscussionSummaryRead(BaseSchema):
+    total: int = 0
+    counts: Dict[str, int] = Field(default_factory=dict)
+    pinned_notices: List[PinnedNoticeRead] = Field(default_factory=list)
+    topics: List[TopicCountRead] = Field(default_factory=list)
+    trending_topics: List[TopicCountRead] = Field(default_factory=list)
 
 
 # --- Project Files Schemas ---
