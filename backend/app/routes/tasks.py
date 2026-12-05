@@ -23,6 +23,7 @@ from backend.app.models import (
 )
 from backend.app.enums import TaskStatus, TaskPriority, TaskType
 from backend.app.core.websockets import ws_manager, authenticate_ws
+from backend.app.routes.notifications import create_in_app_notifications, broadcast_notification_events
 from backend.app.services.metrics import get_my_tasks_stats
 from backend.app.schemas import TicketRead
 from backend.app.routes.tasks_schemas import (
@@ -197,6 +198,7 @@ def _format_task_read(t: Task, current_user: Optional[User] = None) -> TaskRead:
         1 for tk in tickets_list
         if (getattr(tk, "status", None) or "").lower() not in ("closed", "resolved")
     )
+    project_obj = getattr(t, "project", None)
     return TaskRead(
         id=t.id,
         task_number=t.task_number,
@@ -208,6 +210,8 @@ def _format_task_read(t: Task, current_user: Optional[User] = None) -> TaskRead:
         story_points=t.story_points,
         due_date=t.due_date,
         project_id=t.project_id,
+        project_name=project_obj.name if project_obj else None,
+        project_key=project_obj.key if project_obj else None,
         assignee_id=t.assignee_id,
         assigned_to_id=t.assignee_id,
         reporter_id=t.reporter_id,
@@ -298,6 +302,7 @@ async def list_tasks(
     query = (
         select(Task)
         .options(
+            selectinload(Task.project),
             selectinload(Task.assignee),
             selectinload(Task.reporter),
             selectinload(Task.comments),
@@ -367,6 +372,7 @@ async def get_task(
     res = await db.execute(
         select(Task)
         .options(
+            selectinload(Task.project),
             selectinload(Task.assignee),
             selectinload(Task.reporter),
             selectinload(Task.comments),
@@ -424,7 +430,7 @@ async def create_task(
                 detail="Assigner does not belong to your organization"
             )
 
-    # Validate project belongs to user's organization
+    # Validate project belongs to user's organization and caller has access
     project = None
     if payload.project_id:
         p_res = await db.execute(
@@ -439,6 +445,20 @@ async def create_task(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="Referenced project does not exist or does not belong to your organization"
             )
+        if (project.visibility or "").lower() == "restricted":
+            is_org_admin = user_role in ("owner", "admin")
+            if not is_org_admin and project.lead_id != current_user.id:
+                caller_pm = await db.execute(
+                    select(ProjectMember).where(
+                        ProjectMember.project_id == project.id,
+                        ProjectMember.user_id == current_user.id,
+                    )
+                )
+                if not caller_pm.scalars().first():
+                    raise HTTPException(
+                        status_code=status.HTTP_403_FORBIDDEN,
+                        detail="Forbidden: You do not have access to create tasks in this restricted project."
+                    )
 
     # Validate assignee belongs to organization and project
     if assignee_id:
@@ -448,6 +468,7 @@ async def create_task(
                 .outerjoin(Membership, Membership.user_id == User.id)
                 .where(
                     User.id == assignee_id,
+                    User.is_active.is_(True),
                     or_(
                         User.organization_id == current_user.organization_id,
                         and_(
@@ -606,12 +627,31 @@ async def create_task(
             )
             db.add(tick_act)
 
+    assign_ws_events = []
+    if assignee_id and assignee_id != current_user.id:
+        actor_name = _get_actor_display_name(current_user)
+        assign_ws_events = create_in_app_notifications(
+            db,
+            organization_id=current_user.organization_id,
+            recipient_ids=[assignee_id],
+            notif_type="task_assigned",
+            title="New Task Assigned to You",
+            body=f"{actor_name} assigned task {new_task.task_number} ({new_task.title}) to you",
+            actor_id=current_user.id,
+            target_id=new_task.id,
+            target_type="task",
+            target_route=f"/workspace/tasks?task_id={new_task.id}",
+        )
+
     await db.commit()
+    if assign_ws_events:
+        await broadcast_notification_events(assign_ws_events)
 
     # Re-fetch with relationships loaded
     res = await db.execute(
         select(Task)
         .options(
+            selectinload(Task.project),
             selectinload(Task.assignee),
             selectinload(Task.reporter),
             selectinload(Task.comments),
@@ -671,6 +711,7 @@ async def update_task(
     res = await db.execute(
         select(Task)
         .options(
+            selectinload(Task.project),
             selectinload(Task.assignee),
             selectinload(Task.reporter),
             selectinload(Task.comments),
@@ -791,15 +832,25 @@ async def update_task(
             t.task_type = new_type
             _log_field_activity("field_updated", "task_type", old_task_type, new_type)
 
-    if payload.story_points is not None and "story_points" in provided_fields:
+    if "story_points" in provided_fields:
         if payload.story_points != old_story_points:
             t.story_points = payload.story_points
-            _log_field_activity("field_updated", "story_points", str(old_story_points) if old_story_points is not None else None, str(payload.story_points))
+            _log_field_activity(
+                "field_updated",
+                "story_points",
+                str(old_story_points) if old_story_points is not None else None,
+                str(payload.story_points) if payload.story_points is not None else None,
+            )
 
-    if payload.due_date is not None and "due_date" in provided_fields:
+    if "due_date" in provided_fields:
         if payload.due_date != old_due_date:
             t.due_date = payload.due_date
-            _log_field_activity("field_updated", "due_date", old_due_date.isoformat() if old_due_date else None, payload.due_date.isoformat() if payload.due_date else None)
+            _log_field_activity(
+                "field_updated",
+                "due_date",
+                old_due_date.isoformat() if old_due_date else None,
+                payload.due_date.isoformat() if payload.due_date else None,
+            )
 
     if payload.project_id is not None and "project_id" in provided_fields:
         p_res = await db.execute(
@@ -849,36 +900,40 @@ async def update_task(
             t.reporter_id = target_assigner
             _log_field_activity("field_updated", "reporter_id", old_reporter_id, target_assigner)
 
-    target_assignee = payload.assignee_id or payload.assigned_to_id
-    if target_assignee is not None and bool(provided_fields & {"assignee_id", "assigned_to_id"}):
+    reassign_ws_events = []
+    if bool(provided_fields & {"assignee_id", "assigned_to_id"}):
+        target_assignee = payload.assignee_id or payload.assigned_to_id
         new_assignee_user = None
-        if target_assignee != current_user.id:
-            u_res = await db.execute(
-                select(User)
-                .outerjoin(Membership, Membership.user_id == User.id)
-                .where(
-                    User.id == target_assignee,
-                    or_(
-                        User.organization_id == current_user.organization_id,
-                        and_(
-                            Membership.organization_id == current_user.organization_id,
-                            Membership.status == "active",
+        if target_assignee:
+            if target_assignee != current_user.id:
+                u_res = await db.execute(
+                    select(User)
+                    .outerjoin(Membership, Membership.user_id == User.id)
+                    .where(
+                        User.id == target_assignee,
+                        User.is_active.is_(True),
+                        or_(
+                            User.organization_id == current_user.organization_id,
+                            and_(
+                                Membership.organization_id == current_user.organization_id,
+                                Membership.status == "active",
+                            ),
                         ),
-                    ),
+                    )
                 )
-            )
-            new_assignee_user = u_res.scalars().first()
-            if not new_assignee_user:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail="Assignee does not belong to your organization"
-                )
-        else:
-            new_assignee_user = current_user
+                new_assignee_user = u_res.scalars().first()
+                if not new_assignee_user:
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail="Assignee does not belong to your organization"
+                    )
+            else:
+                new_assignee_user = current_user
 
         if target_assignee != old_assignee_id:
+            old_assignee_obj = t.assignee
             t.assignee_id = target_assignee
-            old_name = _get_actor_display_name(t.assignee) if t.assignee else "Unassigned"
+            old_name = _get_actor_display_name(old_assignee_obj) if old_assignee_obj else "Unassigned"
             new_name = _get_actor_display_name(new_assignee_user) if new_assignee_user else "Unassigned"
             _log_field_activity(
                 "assignee_changed",
@@ -887,14 +942,31 @@ async def update_task(
                 target_assignee,
                 meta={"old_assignee_name": old_name, "new_assignee_name": new_name}
             )
+            if target_assignee and target_assignee != current_user.id:
+                actor_name = _get_actor_display_name(current_user)
+                reassign_ws_events = create_in_app_notifications(
+                    db,
+                    organization_id=current_user.organization_id,
+                    recipient_ids=[target_assignee],
+                    notif_type="task_assigned",
+                    title="Task Assigned to You",
+                    body=f"{actor_name} assigned task {t.task_number} ({t.title}) to you",
+                    actor_id=current_user.id,
+                    target_id=t.id,
+                    target_type="task",
+                    target_route=f"/workspace/tasks?task_id={t.id}",
+                )
 
     t.updated_at = now
     await db.commit()
+    if reassign_ws_events:
+        await broadcast_notification_events(reassign_ws_events)
 
     # Re-fetch with relationships loaded
     refetch = await db.execute(
         select(Task)
         .options(
+            selectinload(Task.project),
             selectinload(Task.assignee),
             selectinload(Task.reporter),
             selectinload(Task.comments),

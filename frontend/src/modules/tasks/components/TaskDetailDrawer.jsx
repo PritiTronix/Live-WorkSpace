@@ -9,10 +9,10 @@ import Avatar from '../../../components/common/Avatar';
 import CreateTicketModal from '../../tickets/components/CreateTicketModal';
 import { STATUS_CONFIG, SEVERITY_CONFIG } from '../../tickets/constants/ticketConstants';
 import { taskService, connectTasksWebSocket } from '../services/taskService';
-import { safeCloseWebSocket } from '../../../services/api';
+import { projectsService } from '../../../services/projectsService';
+import { getApiErrorMessage, safeCloseWebSocket } from '../../../services/api';
 import Modal from '../../../components/common/Modal';
 import {
-  TASK_STATUS_OPTIONS,
   TASK_STATUS_LABEL,
   TASK_PRIORITY_OPTIONS,
   TASK_PRIORITY_LABEL,
@@ -21,7 +21,7 @@ import {
 } from '../constants/taskEnums';
 
 /**
- * Format timestamp into relative or locale string
+ * Format timestamp into relative string for activity items
  */
 const formatTimestamp = (isoString) => {
   if (!isoString) return '';
@@ -34,6 +34,22 @@ const formatTimestamp = (isoString) => {
   return new Date(isoString).toLocaleDateString(undefined, {
     month: 'short',
     day: 'numeric',
+  });
+};
+
+/**
+ * Format full persisted timestamp (Created at / Last updated at)
+ */
+const formatFullDateTime = (isoString) => {
+  if (!isoString) return '—';
+  const d = new Date(isoString);
+  if (Number.isNaN(d.getTime())) return '—';
+  return d.toLocaleString(undefined, {
+    year: 'numeric',
+    month: 'short',
+    day: 'numeric',
+    hour: 'numeric',
+    minute: '2-digit',
   });
 };
 
@@ -66,17 +82,20 @@ const formatActivitySummary = (act) => {
       'Unassigned';
     return `${actorName} changed assignee from ${fromVal} to ${toVal}`;
   }
-  if (act.action === 'field_changed') {
+  if (act.action === 'field_updated' || act.action === 'field_changed') {
     const field = act.field_name || 'details';
     let fromVal = act.old_value || 'none';
     let toVal = act.new_value || 'none';
 
     if (field === 'priority') {
-      fromVal = TASK_PRIORITY_LABEL[act.old_value] || act.old_value;
-      toVal = TASK_PRIORITY_LABEL[act.new_value] || act.new_value;
+      fromVal = TASK_PRIORITY_LABEL[act.old_value] || fromVal;
+      toVal = TASK_PRIORITY_LABEL[act.new_value] || toVal;
     } else if (field === 'task_type') {
-      fromVal = TASK_TYPE_LABEL[act.old_value] || act.old_value;
-      toVal = TASK_TYPE_LABEL[act.new_value] || act.new_value;
+      fromVal = TASK_TYPE_LABEL[act.old_value] || fromVal;
+      toVal = TASK_TYPE_LABEL[act.new_value] || toVal;
+    } else if (field === 'due_date') {
+      fromVal = act.old_value ? new Date(act.old_value).toLocaleDateString() : 'No due date';
+      toVal = act.new_value ? new Date(act.new_value).toLocaleDateString() : 'No due date';
     } else if (field === 'description') {
       fromVal = fromVal.length > 40 ? `${fromVal.slice(0, 40)}...` : fromVal;
       toVal = toVal.length > 40 ? `${toVal.slice(0, 40)}...` : toVal;
@@ -119,29 +138,42 @@ const formatActivitySummary = (act) => {
 
 /**
  * TaskDetailDrawer (Task 4)
- * Comprehensive task details drawer with:
+ * Comprehensive task details drawer shared across All Tasks, My Tasks, and Project Board:
+ * - Hydrates authoritative persisted task details via GET /api/v1/tasks/{id}
  * - Server-driven permissions enforcement (can_edit_details, can_change_status, can_delete)
- * - Read-only fields with lock badge when can_edit_details is false
- * - 403 error banner with aria-live and automated task refresh
- * - 4 Contextual Tabs: Discussion, Files, Activity, Tickets with count badges
- * - Activity timeline with WebSocket live stream, pagination, real names & avatars
- * - Tickets tab with linked ticket list, status/severity badges, unlink and Create Ticket modal integration
+ * - Full metadata: Project, Type, Priority, Status, Story Points, Due Date, Created by, Assignee, Created/Updated timestamps
+ * - Editable project-scoped Assignee selector for authorized users
+ * - Accessible Escape dismissal and focus restoration to opener element
+ * - 4 Contextual Tabs: Discussion, Files, Activity, Tickets with WebSocket live stream
  */
 export const TaskDetailDrawer = ({
   isOpen,
   onClose,
   task: initialTask,
   initialTab = 'discussion',
+  project = null,
+  triggerRef: triggerRefProp,
   onUpdateTask,
   onDeleteTask,
 }) => {
   const [task, setTask] = useState(initialTask);
+  const [hydratingTask, setHydratingTask] = useState(false);
+  const [hydrateError, setHydrateError] = useState(null);
   const [isEditingTitle, setIsEditingTitle] = useState(false);
   const [title, setTitle] = useState(initialTask?.title || '');
   const [description, setDescription] = useState(initialTask?.description || '');
+  const [storyPointsInput, setStoryPointsInput] = useState(
+    initialTask?.story_points !== null && initialTask?.story_points !== undefined
+      ? String(initialTask.story_points)
+      : ''
+  );
   const [isStatusPopoverOpen, setIsStatusPopoverOpen] = useState(false);
   const [isDeleteDialogOpen, setIsDeleteDialogOpen] = useState(false);
   const [isDeletingTask, setIsDeletingTask] = useState(false);
+
+  // Project members for Assignee reassignment
+  const [projectMembers, setProjectMembers] = useState([]);
+  const [loadingMembers, setLoadingMembers] = useState(false);
 
   // Active drawer tab: 'discussion' | 'files' | 'activity' | 'tickets'
   const [activeTab, setActiveTab] = useState(initialTab || 'discussion');
@@ -167,6 +199,10 @@ export const TaskDetailDrawer = ({
   const [isCreateTicketModalOpen, setIsCreateTicketModalOpen] = useState(false);
   const [unlinkingTicketId, setUnlinkingTicketId] = useState(null);
 
+  const drawerRef = useRef(null);
+  const openerRef = useRef(null);
+  const latestMembersProjRef = useRef('');
+
   // Permissions resolved from server
   const permissions = task?.permissions || {
     can_edit_details: true,
@@ -177,68 +213,180 @@ export const TaskDetailDrawer = ({
   const canChangeStatus = Boolean(permissions.can_change_status);
   const canDelete = Boolean(permissions.can_delete);
 
+  const syncFormStateFromTask = useCallback((taskData) => {
+    if (!taskData) return;
+    setTask(taskData);
+    setTitle(taskData.title || '');
+    setDescription(taskData.description || '');
+    setStoryPointsInput(
+      taskData.story_points !== null && taskData.story_points !== undefined
+        ? String(taskData.story_points)
+        : ''
+    );
+    setCommentsCount(taskData.comment_count || 0);
+    setAttachmentsCount(taskData.attachment_count || 0);
+  }, []);
+
   // Sync initial task and tab
   useEffect(() => {
     if (initialTask) {
-      setTask(initialTask);
-      setTitle(initialTask.title || '');
-      setDescription(initialTask.description || '');
-      setCommentsCount(initialTask.comment_count || 0);
-      setAttachmentsCount(initialTask.attachment_count || 0);
+      syncFormStateFromTask(initialTask);
       setIsEditingTitle(false);
       setErrorMessage(null);
     }
     if (isOpen && initialTab) {
       setActiveTab(initialTab);
     }
-  }, [initialTask, isOpen, initialTab]);
+  }, [initialTask, isOpen, initialTab, syncFormStateFromTask]);
 
-  // Lock scroll and handle escape
+  const hydrateTask = useCallback(async (taskId) => {
+    if (!taskId) return null;
+    setHydratingTask(true);
+    setHydrateError(null);
+    try {
+      const fresh = await taskService.get(taskId);
+      if (fresh) {
+        syncFormStateFromTask(fresh);
+        return fresh;
+      }
+      setHydrateError('Could not load the latest task details from the server.');
+      return null;
+    } finally {
+      setHydratingTask(false);
+    }
+  }, [syncFormStateFromTask]);
+
+  // Hydrate full persisted task from backend when drawer opens
+  useEffect(() => {
+    if (!isOpen || !initialTask?.id) return;
+    let isMounted = true;
+    setHydratingTask(true);
+    setHydrateError(null);
+    taskService.get(initialTask.id)
+      .then((fresh) => {
+        if (!isMounted) return;
+        if (fresh) {
+          syncFormStateFromTask(fresh);
+        } else {
+          setHydrateError('Could not load the latest task details from the server.');
+        }
+      })
+      .finally(() => {
+        if (isMounted) setHydratingTask(false);
+      });
+    return () => {
+      isMounted = false;
+    };
+  }, [isOpen, initialTask?.id, syncFormStateFromTask]);
+
+  // Load eligible project members for Assignee selection
+  useEffect(() => {
+    const targetProjectId = task?.project_id;
+    if (!isOpen || !targetProjectId) {
+      latestMembersProjRef.current = '';
+      setProjectMembers([]);
+      setLoadingMembers(false);
+      return;
+    }
+
+    latestMembersProjRef.current = targetProjectId;
+    setLoadingMembers(true);
+    projectsService.getProjectMembers(targetProjectId)
+      .then((data) => {
+        if (latestMembersProjRef.current !== targetProjectId) return;
+        const rawMembers = Array.isArray(data) ? data : (data?.members || []);
+        const uniqueMap = new Map();
+        for (const m of rawMembers) {
+          const u = m?.user || m;
+          if (
+            u &&
+            u.id &&
+            u.is_active !== false &&
+            u.account_state !== 'inactive' &&
+            u.status !== 'suspended' &&
+            !uniqueMap.has(u.id)
+          ) {
+            uniqueMap.set(u.id, {
+              ...u,
+              project_role: m?.role || u.role,
+            });
+          }
+        }
+        setProjectMembers(Array.from(uniqueMap.values()));
+      })
+      .catch((err) => {
+        if (latestMembersProjRef.current !== targetProjectId) return;
+        console.warn('Failed to load project members for task drawer:', err);
+        setProjectMembers([]);
+      })
+      .finally(() => {
+        if (latestMembersProjRef.current === targetProjectId) {
+          setLoadingMembers(false);
+        }
+      });
+  }, [isOpen, task?.project_id]);
+
+  // Lock scroll, capture/restore focus, and move focus into drawer
   useEffect(() => {
     if (!isOpen) return;
+
+    openerRef.current = triggerRefProp?.current || document.activeElement;
     lockScroll();
+
+    const focusTimer = setTimeout(() => {
+      drawerRef.current?.focus();
+    }, 50);
+
+    return () => {
+      clearTimeout(focusTimer);
+      unlockScroll();
+      const targetTrigger = triggerRefProp?.current || openerRef.current;
+      if (targetTrigger && document.body.contains(targetTrigger) && typeof targetTrigger.focus === 'function') {
+        targetTrigger.focus();
+      }
+    };
+  }, [isOpen, triggerRefProp]);
+
+  // Handle Escape dismissal
+  useEffect(() => {
+    if (!isOpen) return;
     const handleKeyDown = (e) => {
       if (e.key === 'Escape' && !isStatusPopoverOpen && !isDeleteDialogOpen && !isCreateTicketModalOpen) {
         onClose();
       }
     };
     window.addEventListener('keydown', handleKeyDown);
-    return () => {
-      unlockScroll();
-      window.removeEventListener('keydown', handleKeyDown);
-    };
+    return () => window.removeEventListener('keydown', handleKeyDown);
   }, [isOpen, onClose, isStatusPopoverOpen, isDeleteDialogOpen, isCreateTicketModalOpen]);
 
-  // Refresh task helper (called on 403 or after permission changes)
+  // Refresh task helper (called on 403 or after updates)
   const refreshTask = useCallback(async () => {
-    if (!task?.id) return;
+    if (!task?.id) return null;
     try {
       const refreshed = await taskService.get(task.id);
       if (refreshed) {
-        setTask(refreshed);
-        setTitle(refreshed.title || '');
-        setDescription(refreshed.description || '');
-        setCommentsCount(refreshed.comment_count || 0);
-        setAttachmentsCount(refreshed.attachment_count || 0);
-        onUpdateTask?.(task.id, refreshed);
+        syncFormStateFromTask(refreshed);
       }
+      return refreshed;
     } catch (err) {
       console.warn('Failed to refresh task:', err);
+      return null;
     }
-  }, [task?.id, onUpdateTask]);
+  }, [task?.id, syncFormStateFromTask]);
 
   // Handle action errors (especially 403 task_edit_forbidden)
   const handleActionError = useCallback(
     async (err, defaultMsg = 'Action failed') => {
       const status = err.response?.status;
       const detail = err.response?.data?.detail;
-      const code = err.response?.data?.code;
+      const code = err.response?.data?.code || (typeof detail === 'object' ? detail?.code : null);
+      const parsedMessage = getApiErrorMessage(err, defaultMsg);
 
       if (status === 403 || code === 'task_edit_forbidden') {
-        setErrorMessage(detail || 'Only the task creator or the owner can edit these details.');
+        setErrorMessage(parsedMessage || 'Only the task creator or the owner can edit these details.');
         await refreshTask();
       } else {
-        setErrorMessage(detail || defaultMsg);
+        setErrorMessage(parsedMessage);
       }
     },
     [refreshTask]
@@ -302,20 +450,21 @@ export const TaskDetailDrawer = ({
     }
   }, [isOpen, task?.id]);
 
-  // Real-time WebSocket listener for task activities
+  // Real-time WebSocket listener for task activities and task mutations
   useEffect(() => {
     if (!isOpen || !task?.id) return;
 
     const ws = connectTasksWebSocket((msg) => {
       if (!msg) return;
 
-      // Handle task activity push
       if (msg.event === 'task_activity' && msg.activity) {
         if (msg.activity.task_id === task.id) {
-          setActivities((prev) => [msg.activity, ...prev]);
-          setActivityTotal((prev) => prev + 1);
+          setActivities((prev) => {
+            if (prev.some((a) => a.id === msg.activity.id)) return prev;
+            setActivityTotal((t) => t + 1);
+            return [msg.activity, ...prev];
+          });
 
-          // If ticket linked/unlinked, update tickets list
           if (
             msg.activity.action === 'ticket_linked' ||
             msg.activity.action === 'ticket_unlinked'
@@ -325,27 +474,48 @@ export const TaskDetailDrawer = ({
         }
       }
 
-      // Handle task updates
-      if (msg.event === 'task_updated' && msg.task_id === task.id && msg.changes) {
-        setTask((prev) => ({ ...prev, ...msg.changes }));
+      if (msg.event === 'task_updated') {
+        if (msg.task && msg.task.id === task.id) {
+          syncFormStateFromTask(msg.task);
+        } else if (msg.task_id === task.id && msg.changes) {
+          setTask((prev) => (prev ? { ...prev, ...msg.changes } : prev));
+        }
+      }
+
+      if (msg.event === 'task_status_changed' && msg.task_id === task.id && msg.status) {
+        setTask((prev) => (prev ? { ...prev, status: msg.status } : prev));
+      }
+
+      if (msg.event === 'task_deleted' && msg.task_id === task.id) {
+        onClose();
       }
     });
 
     return () => {
       if (ws) safeCloseWebSocket(ws);
     };
-  }, [isOpen, task?.id, fetchLinkedTickets]);
+  }, [isOpen, task?.id, fetchLinkedTickets, syncFormStateFromTask, onClose]);
 
   if (!isOpen || !task) return null;
+
+  const applyUpdatedTask = (updated, fallbackPatch) => {
+    if (updated && updated.id) {
+      syncFormStateFromTask(updated);
+    } else if (fallbackPatch) {
+      setTask((prev) => (prev ? { ...prev, ...fallbackPatch } : prev));
+    }
+  };
 
   // Title Save
   const handleTitleBlur = async () => {
     setIsEditingTitle(false);
     if (!canEditDetails) return;
-    if (title.trim() && title !== task.title) {
+    if (title.trim() && title.trim() !== task.title) {
+      const nextTitle = title.trim();
       try {
         setErrorMessage(null);
-        await onUpdateTask?.(task.id, { title: title.trim() });
+        const updated = await onUpdateTask?.(task.id, { title: nextTitle });
+        applyUpdatedTask(updated, { title: nextTitle });
       } catch (err) {
         handleActionError(err, 'Failed to update title.');
         setTitle(task.title || '');
@@ -361,7 +531,8 @@ export const TaskDetailDrawer = ({
     if (description !== (task.description || '')) {
       try {
         setErrorMessage(null);
-        await onUpdateTask?.(task.id, { description });
+        const updated = await onUpdateTask?.(task.id, { description });
+        applyUpdatedTask(updated, { description });
       } catch (err) {
         handleActionError(err, 'Failed to update description.');
         setDescription(task.description || '');
@@ -376,7 +547,8 @@ export const TaskDetailDrawer = ({
     if (newPriority && newPriority !== task.priority) {
       try {
         setErrorMessage(null);
-        await onUpdateTask?.(task.id, { priority: newPriority });
+        const updated = await onUpdateTask?.(task.id, { priority: newPriority });
+        applyUpdatedTask(updated, { priority: newPriority });
       } catch (err) {
         handleActionError(err, 'Failed to update priority.');
       }
@@ -390,22 +562,36 @@ export const TaskDetailDrawer = ({
     if (newType && newType !== task.task_type) {
       try {
         setErrorMessage(null);
-        await onUpdateTask?.(task.id, { task_type: newType });
+        const updated = await onUpdateTask?.(task.id, { task_type: newType });
+        applyUpdatedTask(updated, { task_type: newType });
       } catch (err) {
         handleActionError(err, 'Failed to update task type.');
       }
     }
   };
 
-  // Story Points Change
-  const handlePointsChange = async (e) => {
+  // Story Points Save on blur/Enter
+  const handlePointsCommit = async () => {
     if (!canEditDetails) return;
-    const val = e.target.value === '' ? null : Number(e.target.value);
+    const trimmed = storyPointsInput.trim();
+    const nextVal = trimmed === '' ? null : Number(trimmed);
+    if (trimmed !== '' && (!Number.isInteger(nextVal) || nextVal < 0)) {
+      setErrorMessage('Story points must be a whole number of 0 or greater.');
+      setStoryPointsInput(
+        task.story_points !== null && task.story_points !== undefined ? String(task.story_points) : ''
+      );
+      return;
+    }
+    if (nextVal === (task.story_points ?? null)) return;
     try {
       setErrorMessage(null);
-      await onUpdateTask?.(task.id, { story_points: val });
+      const updated = await onUpdateTask?.(task.id, { story_points: nextVal });
+      applyUpdatedTask(updated, { story_points: nextVal });
     } catch (err) {
       handleActionError(err, 'Failed to update story points.');
+      setStoryPointsInput(
+        task.story_points !== null && task.story_points !== undefined ? String(task.story_points) : ''
+      );
     }
   };
 
@@ -415,9 +601,44 @@ export const TaskDetailDrawer = ({
     const val = e.target.value ? new Date(e.target.value).toISOString() : null;
     try {
       setErrorMessage(null);
-      await onUpdateTask?.(task.id, { due_date: val });
+      const updated = await onUpdateTask?.(task.id, { due_date: val });
+      applyUpdatedTask(updated, { due_date: val });
     } catch (err) {
       handleActionError(err, 'Failed to update due date.');
+    }
+  };
+
+  // Assignee Change
+  const handleAssigneeChange = async (e) => {
+    if (!canEditDetails) return;
+    const nextAssigneeId = e.target.value || null;
+    const currentAssigneeId = task.assignee_id || task.assigned_to_id || null;
+    if (nextAssigneeId === currentAssigneeId) return;
+
+    try {
+      setErrorMessage(null);
+      const updated = await onUpdateTask?.(task.id, {
+        assignee_id: nextAssigneeId,
+        assigned_to_id: nextAssigneeId,
+      });
+      const matchedMember = nextAssigneeId
+        ? projectMembers.find((m) => m.id === nextAssigneeId) || null
+        : null;
+      applyUpdatedTask(updated, {
+        assignee_id: nextAssigneeId,
+        assigned_to_id: nextAssigneeId,
+        assignee: matchedMember
+          ? {
+              id: matchedMember.id,
+              full_name: matchedMember.full_name || matchedMember.display_name || matchedMember.email,
+              display_name: matchedMember.display_name || matchedMember.full_name,
+              avatar_url: matchedMember.avatar_url,
+              role: matchedMember.project_role || matchedMember.role,
+            }
+          : null,
+      });
+    } catch (err) {
+      handleActionError(err, 'Failed to update assignee.');
     }
   };
 
@@ -426,7 +647,8 @@ export const TaskDetailDrawer = ({
     if (!canChangeStatus) return;
     try {
       setErrorMessage(null);
-      await onUpdateTask?.(task.id, { status: newStatus });
+      const updated = await onUpdateTask?.(task.id, { status: newStatus });
+      applyUpdatedTask(updated, { status: newStatus });
     } catch (err) {
       handleActionError(err, 'Failed to change task status.');
     }
@@ -460,9 +682,28 @@ export const TaskDetailDrawer = ({
     }
   };
 
-  // Assignee display names (strictly real names, never raw ids)
-  const assigneeName = task.assignee?.full_name || task.assignee?.display_name || (task.assignee_id ? 'Assigned' : 'Unassigned');
-  const assignerName = (task.assigner || task.reporter)?.full_name || (task.assigner || task.reporter)?.display_name || '—';
+  // Display names (strictly real names, never raw IDs)
+  const assigneeName =
+    task.assignee?.display_name ||
+    task.assignee?.full_name ||
+    (task.assignee_id ? 'Assigned' : 'Unassigned');
+  const creatorObj = task.reporter || task.assigner;
+  const creatorName =
+    creatorObj?.display_name ||
+    creatorObj?.full_name ||
+    'Unknown';
+  const resolvedProjectName =
+    task.project_name ||
+    project?.name ||
+    (task.project_id ? 'Project' : 'No project (Organization Task)');
+  const resolvedProjectKey = task.project_key || project?.key || '';
+  const projectLabel = resolvedProjectKey && task.project_id
+    ? `${resolvedProjectName} (${resolvedProjectKey})`
+    : resolvedProjectName;
+  const currentAssigneeValue = task.assignee_id || task.assigned_to_id || '';
+  const hasCurrentAssigneeInMembers = Boolean(
+    currentAssigneeValue && projectMembers.some((m) => m.id === currentAssigneeValue)
+  );
 
   return createPortal(
     <>
@@ -475,14 +716,17 @@ export const TaskDetailDrawer = ({
 
       {/* Drawer Container */}
       <div
-        className="fixed inset-y-0 right-0 z-50 w-full max-w-2xl bg-surface-card shadow-2xl border-l border-border-subtle flex flex-col overflow-hidden animate-in slide-in-from-right duration-200"
+        ref={drawerRef}
+        tabIndex={-1}
+        className="fixed inset-y-0 right-0 z-50 w-full max-w-2xl bg-surface-card shadow-2xl border-l border-border-subtle flex flex-col overflow-hidden animate-in slide-in-from-right duration-200 outline-none"
         role="dialog"
+        aria-modal="true"
         aria-label="Task Details"
       >
         {/* Top Header */}
-        <div className="px-6 py-4 border-b border-border-subtle flex items-center justify-between bg-canvas-main/60">
-          <div className="flex items-center gap-3">
-            <span className="font-mono text-label-md font-bold text-primary bg-primary-fixed px-2.5 py-1 rounded-md">
+        <div className="px-6 py-4 border-b border-border-subtle flex items-center justify-between bg-canvas-main/60 gap-3">
+          <div className="flex items-center gap-2.5 flex-wrap min-w-0">
+            <span className="font-mono text-label-md font-bold text-primary bg-primary-fixed px-2.5 py-1 rounded-md shrink-0">
               {task.task_number}
             </span>
             <div
@@ -494,16 +738,22 @@ export const TaskDetailDrawer = ({
             >
               <TaskStatusBadge status={task.status} interactive={canChangeStatus} />
             </div>
+            {hydratingTask && (
+              <span className="text-[11px] text-text-muted flex items-center gap-1">
+                <span className="material-symbols-outlined text-[14px] animate-spin">refresh</span>
+                Syncing...
+              </span>
+            )}
           </div>
 
-          <div className="flex items-center gap-1">
+          <div className="flex items-center gap-1 shrink-0">
             {/* Delete button (hidden if can_delete is false) */}
             {canDelete && (
               <button
                 type="button"
                 onClick={() => setIsDeleteDialogOpen(true)}
                 title="Delete task"
-                className="w-8 h-8 rounded-lg hover:bg-error-container/40 text-text-muted hover:text-error flex items-center justify-center transition-colors"
+                className="w-8 h-8 rounded-lg hover:bg-error-container/40 text-text-muted hover:text-error flex items-center justify-center transition-colors cursor-pointer"
                 aria-label="Delete task"
               >
                 <span className="material-symbols-outlined text-[18px]">delete</span>
@@ -513,7 +763,7 @@ export const TaskDetailDrawer = ({
               type="button"
               onClick={onClose}
               title="Close drawer"
-              className="w-8 h-8 rounded-lg hover:bg-canvas-lavender text-text-muted hover:text-text-primary flex items-center justify-center transition-colors"
+              className="w-8 h-8 rounded-lg hover:bg-canvas-lavender text-text-muted hover:text-text-primary flex items-center justify-center transition-colors cursor-pointer"
               aria-label="Close drawer"
             >
               <span className="material-symbols-outlined text-[20px]">close</span>
@@ -527,6 +777,27 @@ export const TaskDetailDrawer = ({
           style={{ overscrollBehavior: 'contain' }}
         >
           {/* 403 / Error Banner with aria-live */}
+          {hydrateError && !errorMessage && (
+            <div
+              role="alert"
+              aria-live="polite"
+              className="flex items-center justify-between gap-3 p-3.5 rounded-xl bg-amber-50 border border-amber-200 text-amber-800 text-body-sm"
+            >
+              <div className="flex items-center gap-2">
+                <span className="material-symbols-outlined text-[18px] shrink-0">warning</span>
+                <span>{hydrateError}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => hydrateTask(task.id)}
+                disabled={hydratingTask}
+                className="text-xs font-semibold px-2.5 py-1 rounded-lg bg-amber-100 hover:bg-amber-200 text-amber-900 cursor-pointer disabled:opacity-50"
+              >
+                Retry
+              </button>
+            </div>
+          )}
+
           {errorMessage && (
             <div
               role="alert"
@@ -540,7 +811,7 @@ export const TaskDetailDrawer = ({
               <button
                 type="button"
                 onClick={() => setErrorMessage(null)}
-                className="text-error/70 hover:text-error font-semibold text-xs"
+                className="text-error/70 hover:text-error font-semibold text-xs cursor-pointer"
                 aria-label="Dismiss error"
               >
                 Dismiss
@@ -568,6 +839,7 @@ export const TaskDetailDrawer = ({
                   onKeyDown={(e) => {
                     if (e.key === 'Enter') handleTitleBlur();
                     if (e.key === 'Escape') {
+                      e.stopPropagation();
                       setTitle(task.title || '');
                       setIsEditingTitle(false);
                     }
@@ -600,17 +872,49 @@ export const TaskDetailDrawer = ({
           </div>
 
           {/* Properties Grid (Permissions-aware) */}
-          <div className="bg-canvas-main/80 rounded-2xl p-4 border border-border-subtle grid grid-cols-2 gap-4">
+          <div className="bg-canvas-main/80 rounded-2xl p-4 border border-border-subtle grid grid-cols-1 sm:grid-cols-2 gap-4">
+            {/* Project */}
+            <div className="sm:col-span-2 pb-2 border-b border-border-subtle/50 flex items-center justify-between gap-2">
+              <div className="min-w-0">
+                <span className="block text-[11px] font-semibold text-text-muted uppercase tracking-wider mb-1">
+                  Project
+                </span>
+                <div className="flex items-center gap-2 min-w-0">
+                  <span className="material-symbols-outlined text-[17px] text-primary shrink-0">
+                    {task.project_id ? 'folder' : 'apartment'}
+                  </span>
+                  <span className="font-label-md text-label-md text-text-primary truncate">
+                    {projectLabel}
+                  </span>
+                </div>
+              </div>
+              <div className="text-right shrink-0">
+                <span className="block text-[11px] font-semibold text-text-muted uppercase tracking-wider mb-1">
+                  Status
+                </span>
+                <button
+                  type="button"
+                  disabled={!canChangeStatus}
+                  onClick={() => canChangeStatus && setIsStatusPopoverOpen(true)}
+                  className={canChangeStatus ? 'cursor-pointer' : 'cursor-default'}
+                  title={canChangeStatus ? 'Click to change status' : undefined}
+                >
+                  <TaskStatusBadge status={task.status} interactive={canChangeStatus} />
+                </button>
+              </div>
+            </div>
+
             {/* Priority */}
             <div>
-              <label className="block text-[11px] font-semibold text-text-muted uppercase tracking-wider mb-1">
+              <label htmlFor="drawer-task-priority" className="block text-[11px] font-semibold text-text-muted uppercase tracking-wider mb-1">
                 Priority
               </label>
               {canEditDetails ? (
                 <select
+                  id="drawer-task-priority"
                   value={task.priority || ''}
                   onChange={handlePriorityChange}
-                  className="w-full h-9 px-2.5 rounded-lg border border-border-subtle bg-surface-card text-text-primary font-label-md focus:outline-none focus:ring-2 focus:ring-primary/20"
+                  className="w-full h-9 px-2.5 rounded-lg border border-border-subtle bg-surface-card text-text-primary font-label-md focus:outline-none focus:ring-2 focus:ring-primary/20 cursor-pointer"
                 >
                   <option value="" disabled>Select priority</option>
                   {TASK_PRIORITY_OPTIONS.map((pr) => (
@@ -628,14 +932,15 @@ export const TaskDetailDrawer = ({
 
             {/* Type */}
             <div>
-              <label className="block text-[11px] font-semibold text-text-muted uppercase tracking-wider mb-1">
-                Type
+              <label htmlFor="drawer-task-type" className="block text-[11px] font-semibold text-text-muted uppercase tracking-wider mb-1">
+                Task Type
               </label>
               {canEditDetails ? (
                 <select
+                  id="drawer-task-type"
                   value={task.task_type || ''}
                   onChange={handleTypeChange}
-                  className="w-full h-9 px-2.5 rounded-lg border border-border-subtle bg-surface-card text-text-primary font-label-md focus:outline-none focus:ring-2 focus:ring-primary/20"
+                  className="w-full h-9 px-2.5 rounded-lg border border-border-subtle bg-surface-card text-text-primary font-label-md focus:outline-none focus:ring-2 focus:ring-primary/20 cursor-pointer"
                 >
                   <option value="" disabled>Select type</option>
                   {TASK_TYPE_OPTIONS.map((tp) => (
@@ -653,33 +958,52 @@ export const TaskDetailDrawer = ({
 
             {/* Story Points */}
             <div>
-              <label className="block text-[11px] font-semibold text-text-muted uppercase tracking-wider mb-1">
+              <label htmlFor="drawer-task-story-points" className="block text-[11px] font-semibold text-text-muted uppercase tracking-wider mb-1">
                 Story Points
               </label>
               {canEditDetails ? (
                 <input
+                  id="drawer-task-story-points"
                   type="number"
                   min="0"
-                  max="100"
-                  value={task.story_points ?? ''}
-                  onChange={handlePointsChange}
-                  placeholder="0"
-                  className="w-full h-9 px-2.5 rounded-lg border border-border-subtle bg-surface-card text-text-primary font-body-sm focus:outline-none focus:ring-2 focus:ring-primary/20"
+                  step="1"
+                  value={storyPointsInput}
+                  onChange={(e) => setStoryPointsInput(e.target.value)}
+                  onBlur={handlePointsCommit}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.currentTarget.blur();
+                    }
+                  }}
+                  placeholder="Not set"
+                  className="w-full h-9 px-2.5 rounded-lg border border-border-subtle bg-surface-card text-text-primary font-body-sm placeholder:text-text-muted focus:outline-none focus:ring-2 focus:ring-primary/20"
                 />
               ) : (
                 <div className="h-9 px-2.5 flex items-center font-body-sm text-body-sm text-text-primary">
-                  {task.story_points ?? '—'}
+                  {task.story_points ?? 'Not set'}
                 </div>
               )}
             </div>
 
             {/* Due Date */}
             <div>
-              <label className="block text-[11px] font-semibold text-text-muted uppercase tracking-wider mb-1">
-                Due Date
-              </label>
+              <div className="flex items-center justify-between mb-1">
+                <label htmlFor="drawer-task-due-date" className="block text-[11px] font-semibold text-text-muted uppercase tracking-wider">
+                  Due Date
+                </label>
+                {canEditDetails && task.due_date && (
+                  <button
+                    type="button"
+                    onClick={() => handleDueDateChange({ target: { value: '' } })}
+                    className="text-[11px] text-text-muted hover:text-primary cursor-pointer"
+                  >
+                    Clear
+                  </button>
+                )}
+              </div>
               {canEditDetails ? (
                 <input
+                  id="drawer-task-due-date"
                   type="date"
                   value={task.due_date ? task.due_date.slice(0, 10) : ''}
                   onChange={handleDueDateChange}
@@ -693,77 +1017,125 @@ export const TaskDetailDrawer = ({
                         month: 'short',
                         day: 'numeric',
                       })
-                    : '—'}
+                    : 'No due date'}
                 </div>
               )}
             </div>
 
             {/* Assignee */}
             <div>
-              <label className="block text-[11px] font-semibold text-text-muted uppercase tracking-wider mb-1">
-                Assignee
-              </label>
+              <div className="flex items-center justify-between mb-1">
+                <label htmlFor="drawer-task-assignee" className="block text-[11px] font-semibold text-text-muted uppercase tracking-wider">
+                  Assignee
+                </label>
+                {loadingMembers && (
+                  <span className="text-[10px] text-text-muted flex items-center gap-1">
+                    <span className="material-symbols-outlined text-[12px] animate-spin">refresh</span>
+                    Loading...
+                  </span>
+                )}
+              </div>
+              {canEditDetails && task.project_id ? (
+                <select
+                  id="drawer-task-assignee"
+                  value={currentAssigneeValue}
+                  onChange={handleAssigneeChange}
+                  disabled={loadingMembers}
+                  className="w-full h-9 px-2.5 rounded-lg border border-border-subtle bg-surface-card text-text-primary font-label-md text-label-md focus:outline-none focus:ring-2 focus:ring-primary/20 cursor-pointer disabled:opacity-60"
+                >
+                  <option value="">Unassigned</option>
+                  {currentAssigneeValue && !hasCurrentAssigneeInMembers && (
+                    <option value={currentAssigneeValue}>{assigneeName}</option>
+                  )}
+                  {projectMembers.map((u) => (
+                    <option key={u.id} value={u.id}>
+                      {u.display_name || u.full_name || u.email}
+                    </option>
+                  ))}
+                </select>
+              ) : (
+                <div className="h-9 px-2.5 flex items-center gap-2 min-w-0">
+                  {task.assignee ? (
+                    <>
+                      <Avatar
+                        src={task.assignee.avatar_url}
+                        name={assigneeName}
+                        size="xs"
+                        shape="rounded-full"
+                      />
+                      <span className="font-label-md text-label-md text-text-primary truncate">
+                        {assigneeName}
+                      </span>
+                    </>
+                  ) : (
+                    <span className="font-body-sm text-body-sm text-text-muted">Unassigned</span>
+                  )}
+                </div>
+              )}
+            </div>
+
+            {/* Created by */}
+            <div>
+              <span className="block text-[11px] font-semibold text-text-muted uppercase tracking-wider mb-1">
+                Created by
+              </span>
               <div className="h-9 px-2.5 flex items-center gap-2 min-w-0">
-                {task.assignee ? (
+                {creatorObj ? (
                   <>
                     <Avatar
-                      src={task.assignee.avatar_url}
-                      name={assigneeName}
+                      src={creatorObj.avatar_url}
+                      name={creatorName}
                       size="xs"
                       shape="rounded-full"
                     />
                     <span className="font-label-md text-label-md text-text-primary truncate">
-                      {assigneeName}
+                      {creatorName}
                     </span>
                   </>
                 ) : (
-                  <span className="font-body-sm text-body-sm text-text-muted">Unassigned</span>
+                  <span className="font-body-sm text-body-sm text-text-muted">Unknown</span>
                 )}
               </div>
             </div>
 
-            {/* Assigner */}
+            {/* Created at & Last updated at */}
             <div>
-              <label className="block text-[11px] font-semibold text-text-muted uppercase tracking-wider mb-1">
-                Assigner
-              </label>
-              <div className="h-9 px-2.5 flex items-center gap-2 min-w-0">
-                {task.assigner || task.reporter ? (
-                  <>
-                    <Avatar
-                      src={(task.assigner || task.reporter).avatar_url}
-                      name={assignerName}
-                      size="xs"
-                      shape="rounded-full"
-                    />
-                    <span className="font-label-md text-label-md text-text-primary truncate">
-                      {assignerName}
-                    </span>
-                  </>
-                ) : (
-                  <span className="font-body-sm text-body-sm text-text-muted">—</span>
-                )}
+              <span className="block text-[11px] font-semibold text-text-muted uppercase tracking-wider mb-1">
+                Created at
+              </span>
+              <div className="h-9 px-2.5 flex items-center font-body-sm text-body-sm text-text-secondary">
+                {formatFullDateTime(task.created_at)}
+              </div>
+            </div>
+
+            <div>
+              <span className="block text-[11px] font-semibold text-text-muted uppercase tracking-wider mb-1">
+                Last updated at
+              </span>
+              <div className="h-9 px-2.5 flex items-center font-body-sm text-body-sm text-text-secondary">
+                {formatFullDateTime(task.updated_at)}
               </div>
             </div>
           </div>
 
           {/* Description Section (Permissions-aware) */}
           <div className="space-y-2">
-            <label className="block font-label-md text-label-md text-text-secondary">
+            <label htmlFor="drawer-task-description" className="block font-label-md text-label-md text-text-secondary">
               Description
             </label>
             {canEditDetails ? (
               <textarea
+                id="drawer-task-description"
                 rows={4}
                 value={description}
                 onChange={(e) => setDescription(e.target.value)}
                 onBlur={handleDescriptionBlur}
-                placeholder="Add detailed task description, acceptance criteria, or technical notes..."
+                placeholder="No description. Add detailed task description, acceptance criteria, or technical notes..."
                 className="w-full p-3 rounded-xl border border-border-subtle bg-surface-card text-text-primary font-body-sm placeholder:text-text-muted focus:outline-none focus:ring-2 focus:ring-primary/20 resize-y"
               />
             ) : (
               <div className="p-3 rounded-xl bg-canvas-main/40 text-text-primary font-body-sm whitespace-pre-wrap min-h-[5rem]">
-                {task.description ? task.description : <span className="text-text-muted italic">No description provided.</span>}
+                {task.description ? task.description : <span className="text-text-muted italic">No description</span>}
               </div>
             )}
           </div>
@@ -860,17 +1232,13 @@ export const TaskDetailDrawer = ({
                     setCommentsCount(cCount);
                     setAttachmentsCount(aCount);
                   }}
-                  onCommentAdded={(newComment) => {
+                  onCommentAdded={() => {
                     setCommentsCount((prev) => prev + 1);
-                    onUpdateTask?.(task.id, {
-                      comment_count: (task.comment_count || 0) + 1,
-                    });
+                    setTask((prev) => (prev ? { ...prev, comment_count: (prev.comment_count || 0) + 1 } : prev));
                   }}
-                  onAttachmentAdded={(newAtt) => {
+                  onAttachmentAdded={() => {
                     setAttachmentsCount((prev) => prev + 1);
-                    onUpdateTask?.(task.id, {
-                      attachment_count: (task.attachment_count || 0) + 1,
-                    });
+                    setTask((prev) => (prev ? { ...prev, attachment_count: (prev.attachment_count || 0) + 1 } : prev));
                   }}
                 />
               )}
@@ -885,17 +1253,15 @@ export const TaskDetailDrawer = ({
                     setCommentsCount(cCount);
                     setAttachmentsCount(aCount);
                   }}
-                  onAttachmentAdded={(newAtt) => {
+                  onAttachmentAdded={() => {
                     setAttachmentsCount((prev) => prev + 1);
-                    onUpdateTask?.(task.id, {
-                      attachment_count: (task.attachment_count || 0) + 1,
-                    });
+                    setTask((prev) => (prev ? { ...prev, attachment_count: (prev.attachment_count || 0) + 1 } : prev));
                   }}
                   onAttachmentDeleted={() => {
                     setAttachmentsCount((prev) => Math.max(0, prev - 1));
-                    onUpdateTask?.(task.id, {
-                      attachment_count: Math.max(0, (task.attachment_count || 1) - 1),
-                    });
+                    setTask((prev) =>
+                      prev ? { ...prev, attachment_count: Math.max(0, (prev.attachment_count || 1) - 1) } : prev
+                    );
                   }}
                 />
               )}
@@ -956,7 +1322,6 @@ export const TaskDetailDrawer = ({
                           : '';
                         const relTime = formatTimestamp(act.created_at);
 
-                        // Select marker icon
                         let markerIcon = 'edit';
                         if (act.action === 'created') markerIcon = 'add_circle';
                         else if (act.action === 'status_changed') markerIcon = 'sync_alt';
@@ -967,7 +1332,6 @@ export const TaskDetailDrawer = ({
 
                         return (
                           <div key={act.id} className="relative group">
-                            {/* Dot on timeline */}
                             <div className="absolute -left-6 top-1 w-4 h-4 rounded-full bg-surface-card border-2 border-primary flex items-center justify-center">
                               <span className="w-1.5 h-1.5 rounded-full bg-primary" />
                             </div>
@@ -1122,7 +1486,6 @@ export const TaskDetailDrawer = ({
                                 </a>
 
                                 <div className="flex items-center gap-2 mt-1">
-                                  {/* Severity Badge */}
                                   <span
                                     className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-semibold ${
                                       sevConfig.bgBadge || 'bg-canvas-main'
@@ -1136,7 +1499,6 @@ export const TaskDetailDrawer = ({
                                     {sevConfig.label || t.severity}
                                   </span>
 
-                                  {/* Status Badge */}
                                   <span
                                     className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-medium ${
                                       stConfig.bgBadge || 'bg-canvas-main'
@@ -1145,7 +1507,6 @@ export const TaskDetailDrawer = ({
                                     {stConfig.label || t.status}
                                   </span>
 
-                                  {/* Assignee */}
                                   <div className="flex items-center gap-1 text-[11px] text-text-secondary pl-1 border-l border-border-subtle">
                                     <Avatar
                                       src={t.assignee?.avatar_url}
@@ -1159,7 +1520,6 @@ export const TaskDetailDrawer = ({
                               </div>
                             </div>
 
-                            {/* Unlink Action Button */}
                             <button
                               type="button"
                               onClick={() => handleUnlinkTicket(t.id)}

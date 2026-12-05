@@ -173,7 +173,7 @@ export const projectsService = {
     return response.data;
   },
 
-  getProjectActivity: async (projectId) => {
+  getProjectOverviewActivity: async (projectId) => {
     const response = await apiClient.get(`/projects/${projectId}/overview/activity`);
     return response.data;
   },
@@ -301,7 +301,7 @@ export const projectsService = {
    * @param {Object} params - { category, actor_id, search }
    */
   getProjectActivity: async (projectId, params = {}) => {
-    const response = await apiClient.get('/audit-logs', { params: { project_id: projectId, ...params } });
+    const response = await apiClient.get(`/projects/${projectId}/activity`, { params });
     return response.data;
   },
 };

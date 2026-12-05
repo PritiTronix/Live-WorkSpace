@@ -1,7 +1,9 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { useParams, Outlet, useNavigate } from 'react-router-dom';
 import ProjectHeaderTabs from './ProjectHeaderTabs';
 import projectsService from '../../services/projectsService';
+import { connectTasksWebSocket } from '../tasks/services/taskService';
+import { safeCloseWebSocket } from '../../services/api';
 
 /**
  * ProjectWorkspacePage
@@ -21,24 +23,91 @@ export const ProjectWorkspacePage = () => {
   const [project, setProject] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
+  const [taskSyncVersion, setTaskSyncVersion] = useState(0);
 
-  const fetchProject = async () => {
+  const projectRef = useRef(null);
+  const syncTimerRef = useRef(null);
+
+  const fetchProject = useCallback(async ({ silent = false } = {}) => {
     try {
-      setLoading(true);
+      if (!silent) setLoading(true);
       setError(null);
       const data = await projectsService.getProject(id);
+      projectRef.current = data;
       setProject(data);
     } catch (err) {
       console.error('Failed to load project workspace:', err);
-      setError(err.message || 'Project not found');
+      if (!silent) {
+        setError(err.message || 'Project not found');
+      }
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
-  };
+  }, [id]);
+
+  const handleProjectUpdated = useCallback(() => {
+    fetchProject({ silent: true });
+  }, [fetchProject]);
+
+  const scheduleProjectSync = useCallback(() => {
+    if (syncTimerRef.current) {
+      clearTimeout(syncTimerRef.current);
+    }
+    syncTimerRef.current = setTimeout(() => {
+      syncTimerRef.current = null;
+      fetchProject({ silent: true });
+      setTaskSyncVersion((v) => v + 1);
+    }, 80);
+  }, [fetchProject]);
 
   useEffect(() => {
     fetchProject();
-  }, [id]);
+  }, [fetchProject]);
+
+  useEffect(() => {
+    const matchesCurrentProject = (taskObj) => {
+      const currentProj = projectRef.current;
+      const targetProjId = taskObj?.project_id;
+      if (!targetProjId) return false;
+      return targetProjId === id || (currentProj?.id && targetProjId === currentProj.id);
+    };
+
+    const handleLocalTaskEvent = (e) => {
+      const detail = e?.detail;
+      // If project_id is unknown (e.g. delete event) or matches this project, refresh
+      if (!detail || !detail.project_id || matchesCurrentProject(detail)) {
+        scheduleProjectSync();
+      }
+    };
+
+    window.addEventListener('task-created', handleLocalTaskEvent);
+    window.addEventListener('task-updated', handleLocalTaskEvent);
+    window.addEventListener('task-deleted', handleLocalTaskEvent);
+    window.addEventListener('ticket-created', scheduleProjectSync);
+
+    const ws = connectTasksWebSocket((payload) => {
+      if (!payload?.event) return;
+      if (payload.event === 'task_created' || payload.event === 'task_updated') {
+        if (!payload.task || !payload.task.project_id || matchesCurrentProject(payload.task)) {
+          scheduleProjectSync();
+        }
+      } else if (payload.event === 'task_status_changed' || payload.event === 'task_deleted') {
+        scheduleProjectSync();
+      }
+    });
+
+    return () => {
+      window.removeEventListener('task-created', handleLocalTaskEvent);
+      window.removeEventListener('task-updated', handleLocalTaskEvent);
+      window.removeEventListener('task-deleted', handleLocalTaskEvent);
+      window.removeEventListener('ticket-created', scheduleProjectSync);
+      if (syncTimerRef.current) {
+        clearTimeout(syncTimerRef.current);
+        syncTimerRef.current = null;
+      }
+      if (ws) safeCloseWebSocket(ws);
+    };
+  }, [id, scheduleProjectSync]);
 
   if (loading) {
     return (
@@ -73,16 +142,15 @@ export const ProjectWorkspacePage = () => {
       {/* Shared Project Workspace Header & Tabs (Screens 38 & 39) */}
       <ProjectHeaderTabs
         project={project}
-        onProjectUpdated={fetchProject}
+        onProjectUpdated={handleProjectUpdated}
       />
 
       {/* Dynamic Tab View Sub-Routes */}
       <div className="flex-1 pb-space-2xl">
-        <Outlet context={{ project, onProjectUpdated: fetchProject }} />
+        <Outlet context={{ project, onProjectUpdated: handleProjectUpdated, taskSyncVersion }} />
       </div>
     </div>
   );
 };
 
 export default ProjectWorkspacePage;
-

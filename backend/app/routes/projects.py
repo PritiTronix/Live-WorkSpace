@@ -390,21 +390,26 @@ async def get_project_activity(
     """Screen 45: Get activity events for a specific project."""
     proj_res = await db.execute(
         select(Project).where(
-            Project.id == project_id,
+            or_(Project.id == project_id, Project.key == project_id),
             Project.organization_id == current_user.organization_id
         )
     )
-    if not proj_res.scalars().first():
+    project = proj_res.scalars().first()
+    if not project:
         raise HTTPException(status_code=404, detail="Project not found")
 
-    query = select(ProjectActivity).where(ProjectActivity.project_id == project_id)
+    query = (
+        select(ProjectActivity)
+        .options(selectinload(ProjectActivity.actor))
+        .where(ProjectActivity.project_id == project.id)
+    )
     if category and category.lower() != "all":
         query = query.where(ProjectActivity.category == category)
     if actor_id and actor_id.lower() != "all":
         query = query.where(ProjectActivity.actor_id == actor_id)
     if search:
         s = f"%{search.strip()}%"
-        query = query.where(ProjectActivity.description.ilike(s))
+        query = query.where(or_(ProjectActivity.details.ilike(s), ProjectActivity.target_title.ilike(s)))
 
     query = query.order_by(desc(ProjectActivity.created_at))
     res = await db.execute(query)

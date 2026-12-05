@@ -2,8 +2,10 @@ import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react'
 import Modal from '../../design-system/components/Modal';
 import Avatar from '../../../components/common/Avatar';
 import { projectsService } from '../../../services/projectsService';
-import { authService } from '../../../services/api';
+import { authService, getApiErrorMessage } from '../../../services/api';
 import {
+  TASK_STATUS,
+  TASK_STATUS_LABEL,
   TASK_PRIORITY_OPTIONS,
   TASK_PRIORITY_LABEL,
   TASK_TYPE_OPTIONS,
@@ -14,23 +16,49 @@ import {
 
 const ORG_TASK_VALUE = '__org__';
 
+const INITIAL_STATUS_OPTIONS = [
+  TASK_STATUS.TODO,
+  TASK_STATUS.IN_PROGRESS,
+  TASK_STATUS.IN_REVIEW,
+  TASK_STATUS.DONE,
+];
+
+const normalizeInitialStatus = (rawStatus) => {
+  const normalized = String(rawStatus || TASK_STATUS.TODO)
+    .toLowerCase()
+    .trim()
+    .replace('to_do', 'todo');
+  return INITIAL_STATUS_OPTIONS.includes(normalized) ? normalized : TASK_STATUS.TODO;
+};
+
 /**
  * CreateTaskModal
- * Modal for creating tasks aligned with project > task > ticket hierarchy:
- * - Required Project selector starting on placeholder 'Select project'
- * - Explicit 'No Project (Organization Task)' option (supported by backend)
- * - Server sets initial task status to 'todo'
- * - Read-only 'Created by' showing the authenticated user
- * - Project-scoped Assignee selector disabled until a project is chosen
+ * Shared, context-aware modal for creating tasks across Dashboard, Tasks pages, and Project views:
+ * - Global / Dashboard context: selectable Project (including Organization Task option), Initial Status defaults to To Do
+ * - Project context (lockProject): read-only locked Project context using the project's actual ID
+ * - Board column '+' trigger: pre-selects Initial Status from the column (todo, in_progress, in_review, done)
+ * - Read-only 'Created by' showing the authenticated user (creator is derived server-side)
+ * - Project-scoped Assignee selector that clears incompatible assignees when the project changes
  */
 export const CreateTaskModal = ({
   isOpen,
   onClose,
   onCreateTask,
   defaultProjectId = '',
+  defaultStatus = TASK_STATUS.TODO,
+  lockProject = false,
+  project = null,
 }) => {
+  const normalizedDefaultStatus = useMemo(
+    () => normalizeInitialStatus(defaultStatus),
+    [defaultStatus]
+  );
+
+  const lockedProjectId = lockProject ? (project?.id || defaultProjectId || '') : '';
+
   const [title, setTitle] = useState('');
   const [description, setDescription] = useState('');
+  const [status, setStatus] = useState(normalizedDefaultStatus);
   const [priority, setPriority] = useState('');
   const [taskType, setTaskType] = useState('');
   const [storyPoints, setStoryPoints] = useState('');
@@ -38,7 +66,7 @@ export const CreateTaskModal = ({
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [errorMessage, setErrorMessage] = useState('');
 
-  const [projectId, setProjectId] = useState(defaultProjectId || '');
+  const [projectId, setProjectId] = useState(lockedProjectId || defaultProjectId || '');
   const [projects, setProjects] = useState([]);
   const [isLoadingProjects, setIsLoadingProjects] = useState(false);
   const [projectsError, setProjectsError] = useState(null);
@@ -54,8 +82,21 @@ export const CreateTaskModal = ({
 
   const assigneeRef = useRef(null);
   const latestProjectReqRef = useRef('');
+  const isSubmittingRef = useRef(false);
 
-  const hasSelectedRealProject = Boolean(projectId && projectId !== ORG_TASK_VALUE);
+  const effectiveLockedProject = useMemo(() => {
+    if (!lockProject) return null;
+    if (project && (project.id || project.name)) return project;
+    return projects.find((p) => p.id === lockedProjectId || p.key === lockedProjectId) || null;
+  }, [lockProject, project, projects, lockedProjectId]);
+
+  const resolvedProjectId = lockProject
+    ? (effectiveLockedProject?.id || lockedProjectId || projectId)
+    : projectId;
+
+  const hasSelectedRealProject = Boolean(
+    resolvedProjectId && resolvedProjectId !== ORG_TASK_VALUE
+  );
 
   const fetchProjects = useCallback(async () => {
     setIsLoadingProjects(true);
@@ -63,10 +104,13 @@ export const CreateTaskModal = ({
     try {
       const data = await projectsService.getProjects();
       const list = Array.isArray(data) ? data : (data?.projects || data?.items || []);
-      setProjects(list || []);
+      const safeList = list || [];
+      setProjects(safeList);
+      return safeList;
     } catch (err) {
       console.error('Failed to load projects:', err);
       setProjectsError('Failed to load projects.');
+      return [];
     } finally {
       setIsLoadingProjects(false);
     }
@@ -106,7 +150,9 @@ export const CreateTaskModal = ({
           });
         }
       }
-      setProjectMembers(Array.from(uniqueMap.values()));
+      const nextMembers = Array.from(uniqueMap.values());
+      setProjectMembers(nextMembers);
+      setAssigneeId((prev) => (prev && !nextMembers.some((m) => m.id === prev) ? '' : prev));
     } catch (err) {
       if (latestProjectReqRef.current !== targetProjId) return;
       console.error('Failed to load project members:', err);
@@ -120,41 +166,63 @@ export const CreateTaskModal = ({
   }, []);
 
   useEffect(() => {
-    if (isOpen) {
-      setTitle('');
-      setDescription('');
-      setPriority('');
-      setTaskType('');
-      setStoryPoints('');
-      setDueDate('');
-      setErrorMessage('');
-      setIsSubmitting(false);
+    if (!isOpen) return;
 
-      const initialProj = defaultProjectId || '';
-      setProjectId(initialProj);
-      setAssigneeId('');
-      setIsAssigneeOpen(false);
-      setAssigneeSearch('');
-      setProjectMembers([]);
-      setMembersError(null);
+    isSubmittingRef.current = false;
+    setTitle('');
+    setDescription('');
+    setStatus(normalizedDefaultStatus);
+    setPriority('');
+    setTaskType('');
+    setStoryPoints('');
+    setDueDate('');
+    setErrorMessage('');
+    setIsSubmitting(false);
 
-      const user = authService.getCurrentUserSync();
-      if (user) {
-        setCurrentUser(user);
-      } else {
-        authService.getCurrentUser().then((u) => {
-          if (u) setCurrentUser(u);
-        });
-      }
+    const initialProj = lockProject
+      ? (project?.id || defaultProjectId || '')
+      : (defaultProjectId || '');
+    setProjectId(initialProj);
+    setAssigneeId('');
+    setIsAssigneeOpen(false);
+    setAssigneeSearch('');
+    setProjectMembers([]);
+    setMembersError(null);
+    setProjectsError(null);
 
-      fetchProjects();
-      if (initialProj && initialProj !== ORG_TASK_VALUE) {
-        fetchProjectMembers(initialProj);
-      }
+    const user = authService.getCurrentUserSync();
+    if (user && user.id) {
+      setCurrentUser(user);
     }
-  }, [isOpen, defaultProjectId, fetchProjects, fetchProjectMembers]);
+    authService.getCurrentUser().then((u) => {
+      if (u && u.id) setCurrentUser(u);
+    }).catch(() => {});
+
+    if (lockProject && project?.id) {
+      fetchProjectMembers(project.id);
+    } else {
+      fetchProjects().then((loadedProjects) => {
+        if (!initialProj || initialProj === ORG_TASK_VALUE) return;
+        const matched = loadedProjects.find(
+          (p) => p.id === initialProj || p.key === initialProj
+        );
+        const resolvedId = matched ? matched.id : initialProj;
+        setProjectId(resolvedId);
+        fetchProjectMembers(resolvedId);
+      });
+    }
+  }, [
+    isOpen,
+    lockProject,
+    project,
+    defaultProjectId,
+    normalizedDefaultStatus,
+    fetchProjects,
+    fetchProjectMembers,
+  ]);
 
   const handleProjectChange = (newProjId) => {
+    if (lockProject) return;
     setProjectId(newProjId);
     setAssigneeId('');
     setAssigneeSearch('');
@@ -191,26 +259,39 @@ export const CreateTaskModal = ({
   const creatorName = currentUser?.display_name || currentUser?.full_name || currentUser?.email || 'Current User';
   const creatorRole = currentUser?.title || currentUser?.role || '';
 
+  const lockedProjectDisplay = useMemo(() => {
+    if (!lockProject) return '';
+    if (effectiveLockedProject?.name) {
+      return effectiveLockedProject.key
+        ? `${effectiveLockedProject.name} (${effectiveLockedProject.key})`
+        : effectiveLockedProject.name;
+    }
+    if (isLoadingProjects) return 'Loading project...';
+    return resolvedProjectId || 'Current Project';
+  }, [lockProject, effectiveLockedProject, isLoadingProjects, resolvedProjectId]);
+
   const hasUnsavedChanges = Boolean(
     title.trim() ||
     description.trim() ||
+    status !== normalizedDefaultStatus ||
     priority ||
     taskType ||
     storyPoints !== '' ||
     dueDate ||
-    (projectId && projectId !== (defaultProjectId || '')) ||
+    (!lockProject && projectId && projectId !== (defaultProjectId || '')) ||
     assigneeId
   );
 
   const handleSubmit = async (e) => {
     if (e && e.preventDefault) e.preventDefault();
+    if (isSubmittingRef.current) return;
     setErrorMessage('');
 
     if (!title.trim()) {
       setErrorMessage('Task title is required.');
       return;
     }
-    if (!projectId) {
+    if (!resolvedProjectId) {
       setErrorMessage('Project selection is required.');
       return;
     }
@@ -223,12 +304,24 @@ export const CreateTaskModal = ({
     }
 
     try {
+      isSubmittingRef.current = true;
       setIsSubmitting(true);
-      const effectiveProjectId = projectId === ORG_TASK_VALUE ? null : projectId;
-      const effectiveAssigneeId = effectiveProjectId && assigneeId ? assigneeId : null;
+
+      const effectiveProjectId = lockProject
+        ? (effectiveLockedProject?.id || lockedProjectId)
+        : (resolvedProjectId === ORG_TASK_VALUE ? null : resolvedProjectId);
+
+      const isValidAssignee = Boolean(
+        effectiveProjectId &&
+        assigneeId &&
+        projectMembers.some((m) => m.id === assigneeId)
+      );
+      const effectiveAssigneeId = isValidAssignee ? assigneeId : null;
+
       const payload = {
         title: title.trim(),
         description: description.trim() || null,
+        status: status || TASK_STATUS.TODO,
         priority: priority || TASK_PRIORITY.MEDIUM,
         task_type: taskType || TASK_TYPE.FEATURE,
         story_points: storyPoints !== '' ? Number(storyPoints) : null,
@@ -236,22 +329,15 @@ export const CreateTaskModal = ({
         project_id: effectiveProjectId,
         assignee_id: effectiveAssigneeId,
         assigned_to_id: effectiveAssigneeId,
-        assigner_id: currentUser?.id,
-        reporter_id: currentUser?.id,
       };
 
       await onCreateTask(payload);
       onClose();
     } catch (err) {
       console.error('Failed to create task', err);
-      const detail = err.response?.data?.detail;
-      const msg = Array.isArray(detail)
-        ? detail.map((d) => d?.msg || String(d)).join(', ')
-        : typeof detail === 'string'
-        ? detail
-        : detail?.message || err.message || 'Failed to create task.';
-      setErrorMessage(msg);
+      setErrorMessage(getApiErrorMessage(err, 'Failed to create task.'));
     } finally {
+      isSubmittingRef.current = false;
       setIsSubmitting(false);
     }
   };
@@ -262,7 +348,7 @@ export const CreateTaskModal = ({
         type="button"
         onClick={onClose}
         disabled={isSubmitting}
-        className="px-4 py-2.5 rounded-xl border border-border-subtle text-text-secondary hover:bg-canvas-lavender font-label-md text-label-md transition-colors"
+        className="px-4 py-2.5 rounded-xl border border-border-subtle text-text-secondary hover:bg-canvas-lavender font-label-md text-label-md transition-colors disabled:opacity-50"
       >
         Cancel
       </button>
@@ -270,7 +356,7 @@ export const CreateTaskModal = ({
         type="button"
         onClick={handleSubmit}
         disabled={isSubmitting}
-        className="px-5 py-2.5 rounded-xl bg-btn-primary hover:bg-primary-hover text-on-primary font-label-md text-label-md shadow-sm transition-all flex items-center gap-1.5 disabled:opacity-50"
+        className="px-5 py-2.5 rounded-xl bg-btn-primary hover:bg-primary-hover text-on-primary font-label-md text-label-md shadow-sm transition-all flex items-center gap-1.5 disabled:opacity-50 cursor-pointer"
       >
         {isSubmitting ? (
           <>
@@ -295,6 +381,8 @@ export const CreateTaskModal = ({
       subtitle="Add an operational or feature work item"
       size="lg"
       footer={footer}
+      closeOnBackdrop={!isSubmitting}
+      closeOnEscape={!isSubmitting}
       hasUnsavedChanges={hasUnsavedChanges}
     >
       <form onSubmit={handleSubmit} className="space-y-4">
@@ -323,38 +411,90 @@ export const CreateTaskModal = ({
           />
         </div>
 
-        {/* Project */}
-        <div>
-          <div className="flex items-center justify-between mb-1">
-            <label htmlFor="create-task-project" className="block font-label-md text-label-md text-text-secondary">
-              Project <span className="text-error">*</span>
-            </label>
-            {isLoadingProjects && (
-              <span className="text-[11px] text-text-muted flex items-center gap-1">
-                <span className="material-symbols-outlined text-[13px] animate-spin">refresh</span>
-                Loading...
-              </span>
+        {/* Project & Initial Status */}
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          {/* Project */}
+          <div>
+            <div className="flex items-center justify-between mb-1">
+              <label htmlFor="create-task-project" className="block font-label-md text-label-md text-text-secondary">
+                Project <span className="text-error">*</span>
+              </label>
+              {lockProject ? (
+                <span className="text-[11px] text-text-muted flex items-center gap-0.5">
+                  <span className="material-symbols-outlined text-[13px]">lock</span>
+                  Read-only
+                </span>
+              ) : (
+                isLoadingProjects && (
+                  <span className="text-[11px] text-text-muted flex items-center gap-1">
+                    <span className="material-symbols-outlined text-[13px] animate-spin">refresh</span>
+                    Loading...
+                  </span>
+                )
+              )}
+            </div>
+
+            {lockProject ? (
+              <div
+                id="create-task-project"
+                role="textbox"
+                aria-readonly="true"
+                aria-label="Project"
+                className="w-full h-11 px-3 rounded-lg border border-border-subtle bg-canvas-main/70 flex items-center justify-between opacity-90"
+              >
+                <div className="flex items-center gap-2 min-w-0 pr-2">
+                  <span className="material-symbols-outlined text-primary text-[18px] shrink-0">
+                    {effectiveLockedProject?.icon || 'folder'}
+                  </span>
+                  <span className="font-label-md text-label-md text-text-primary truncate">
+                    {lockedProjectDisplay}
+                  </span>
+                </div>
+                <span className="material-symbols-outlined text-text-muted text-[16px] shrink-0">lock</span>
+              </div>
+            ) : (
+              <>
+                <select
+                  id="create-task-project"
+                  value={projectId}
+                  onChange={(e) => handleProjectChange(e.target.value)}
+                  aria-required="true"
+                  required
+                  className="w-full h-11 px-3 rounded-lg border border-border-subtle bg-canvas-main text-text-primary font-body-sm focus:outline-none focus:ring-2 focus:ring-primary/20 cursor-pointer"
+                >
+                  <option value="">Select project</option>
+                  {projects.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.name} ({p.key})
+                    </option>
+                  ))}
+                  <option value={ORG_TASK_VALUE}>No Project (Organization Task)</option>
+                </select>
+                {projectsError && (
+                  <p className="text-xs text-error mt-1">{projectsError}</p>
+                )}
+              </>
             )}
           </div>
-          <select
-            id="create-task-project"
-            value={projectId}
-            onChange={(e) => handleProjectChange(e.target.value)}
-            aria-required="true"
-            required
-            className="w-full h-11 px-3 rounded-lg border border-border-subtle bg-canvas-main text-text-primary font-body-sm focus:outline-none focus:ring-2 focus:ring-primary/20 cursor-pointer"
-          >
-            <option value="">Select project</option>
-            {projects.map((p) => (
-              <option key={p.id} value={p.id}>
-                {p.name} ({p.key})
-              </option>
-            ))}
-            <option value={ORG_TASK_VALUE}>No Project (Organization Task)</option>
-          </select>
-          {projectsError && (
-            <p className="text-xs text-error mt-1">{projectsError}</p>
-          )}
+
+          {/* Initial Status */}
+          <div>
+            <label htmlFor="create-task-status" className="block font-label-md text-label-md text-text-secondary mb-1">
+              Initial Status
+            </label>
+            <select
+              id="create-task-status"
+              value={status}
+              onChange={(e) => setStatus(e.target.value)}
+              className="w-full h-11 px-3 rounded-lg border border-border-subtle bg-canvas-main text-text-primary font-body-sm focus:outline-none focus:ring-2 focus:ring-primary/20 cursor-pointer"
+            >
+              {INITIAL_STATUS_OPTIONS.map((st) => (
+                <option key={st} value={st}>
+                  {TASK_STATUS_LABEL[st]}
+                </option>
+              ))}
+            </select>
+          </div>
         </div>
 
         {/* Type & Priority */}
@@ -527,9 +667,9 @@ export const CreateTaskModal = ({
                       <span className="material-symbols-outlined text-[16px]">person</span>
                     </span>
                     <span className="font-body-sm text-body-sm text-text-muted">
-                      {!projectId
+                      {!resolvedProjectId
                         ? 'Select a project first'
-                        : projectId === ORG_TASK_VALUE
+                        : resolvedProjectId === ORG_TASK_VALUE
                         ? 'Project required to assign'
                         : 'Unassigned'}
                     </span>
@@ -586,7 +726,7 @@ export const CreateTaskModal = ({
                       <p className="text-xs">{membersError}</p>
                       <button
                         type="button"
-                        onClick={() => fetchProjectMembers(projectId)}
+                        onClick={() => fetchProjectMembers(resolvedProjectId)}
                         className="px-2.5 py-1 text-xs rounded-lg bg-error-container/40 text-error hover:bg-error-container font-semibold transition-colors"
                       >
                         Retry

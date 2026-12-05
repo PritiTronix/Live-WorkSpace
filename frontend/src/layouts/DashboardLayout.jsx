@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { Outlet, Link, useLocation, useNavigate } from 'react-router-dom';
 import Sidebar from '../components/navigation/Sidebar';
 import GlobalTopBar from '../components/navigation/GlobalTopBar';
@@ -59,6 +59,9 @@ export const DashboardLayout = () => {
     return syncUser?.memberships?.[0]?.organization_name || syncUser?.organization_summary?.name || syncUser?.organization?.name || '';
   });
   const [currentProjectName, setCurrentProjectName] = useState(null);
+  const [taskToast, setTaskToast] = useState(null);
+  const lastToastedTaskIdRef = useRef(null);
+  const taskToastTimerRef = useRef(null);
 
   // Responsive Breakpoint Handler: automatically adapt sidebar on tablet vs desktop
   useEffect(() => {
@@ -128,7 +131,11 @@ export const DashboardLayout = () => {
       if (
         event.type === 'METRICS_UPDATE' ||
         event.type === 'PRIORITY_TICKETS_UPDATE' ||
-        event.type === 'NOTIFICATION_NEW'
+        event.type === 'NOTIFICATION_NEW' ||
+        event.event === 'task_created' ||
+        event.event === 'task_updated' ||
+        event.event === 'task_status_changed' ||
+        event.event === 'task_deleted'
       ) {
         refreshBadges();
       }
@@ -148,10 +155,29 @@ export const DashboardLayout = () => {
     const handleNotifUpdate = () => {
       refreshBadges();
     };
+    const handleTaskCreatedToast = (e) => {
+      refreshBadges();
+      const created = e?.detail;
+      if (!created) return;
+      if (created.id && lastToastedTaskIdRef.current === created.id) return;
+      if (created.id) lastToastedTaskIdRef.current = created.id;
+
+      const label = created.task_number ? `${created.task_number}: ${created.title}` : (created.title || 'Task');
+      setTaskToast(`Created task ${label}`);
+      if (taskToastTimerRef.current) clearTimeout(taskToastTimerRef.current);
+      taskToastTimerRef.current = setTimeout(() => setTaskToast(null), 4000);
+    };
     window.addEventListener('notifications-updated', handleNotifUpdate);
+    window.addEventListener('task-created', handleTaskCreatedToast);
+    window.addEventListener('task-updated', handleNotifUpdate);
+    window.addEventListener('task-deleted', handleNotifUpdate);
 
     return () => {
       window.removeEventListener('notifications-updated', handleNotifUpdate);
+      window.removeEventListener('task-created', handleTaskCreatedToast);
+      window.removeEventListener('task-updated', handleNotifUpdate);
+      window.removeEventListener('task-deleted', handleNotifUpdate);
+      if (taskToastTimerRef.current) clearTimeout(taskToastTimerRef.current);
       if (ws) safeCloseWebSocket(ws);
       if (notifWs) safeCloseWebSocket(notifWs);
     };
@@ -461,11 +487,11 @@ export const DashboardLayout = () => {
       <CreateTaskModal
         isOpen={isCreateTaskModalOpen}
         onClose={() => setIsCreateTaskModalOpen(false)}
+        defaultProjectId={currentProjectId || ''}
         onCreateTask={async (payload) => {
-          await taskService.create({
-            ...payload,
-            project_id: payload.project_id || currentProjectId,
-          });
+          const created = await taskService.create(payload);
+          window.dispatchEvent(new CustomEvent('task-created', { detail: created }));
+          return created;
         }}
       />
 
@@ -516,6 +542,25 @@ export const DashboardLayout = () => {
         isOpen={isShortcutsOpen}
         onClose={() => setIsShortcutsOpen(false)}
       />
+
+      {taskToast && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="fixed bottom-20 md:bottom-6 right-4 sm:right-6 z-[110] flex items-center gap-2.5 px-4 py-3 rounded-xl bg-surface-card border border-status-resolved/30 shadow-xl text-text-primary text-sm font-medium animate-in fade-in slide-in-from-bottom-3 duration-200"
+        >
+          <span className="material-symbols-outlined text-status-resolved text-[20px]">check_circle</span>
+          <span className="truncate max-w-xs sm:max-w-md">{taskToast}</span>
+          <button
+            type="button"
+            onClick={() => setTaskToast(null)}
+            aria-label="Dismiss notification"
+            className="ml-1 text-text-muted hover:text-text-primary p-0.5 rounded cursor-pointer"
+          >
+            <span className="material-symbols-outlined text-[16px]">close</span>
+          </button>
+        </div>
+      )}
     </div>
   );
 };

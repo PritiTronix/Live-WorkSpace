@@ -11,6 +11,7 @@ import { resolveApiUrl } from '../../../utils/apiUrl';
 export const TYPE_META = {
   sla_breach: { label: 'SLA Breach', icon: 'timer_off', color: 'text-severity-blocker', bg: 'bg-red-100' },
   ticket_assigned: { label: 'Ticket Assigned', icon: 'confirmation_number', color: 'text-status-open', bg: 'bg-blue-100' },
+  task_assigned: { label: 'Task Assigned', icon: 'task_alt', color: 'text-primary', bg: 'bg-canvas-lavender' },
   mention: { label: 'Mention', icon: 'alternate_email', color: 'text-primary', bg: 'bg-canvas-lavender' },
   comment: { label: 'Comment', icon: 'chat_bubble', color: 'text-status-wip', bg: 'bg-indigo-100' },
   join_request: { label: 'Join Request', icon: 'person_add', color: 'text-primary', bg: 'bg-purple-100' },
@@ -50,7 +51,7 @@ export const resolveTargetRoute = (notification) => {
       return `/workspace/tickets/${notification.target_id}`;
     }
     if (notification.target_type === 'task' && notification.target_id) {
-      return `/workspace/tasks`;
+      return `/workspace/tasks?task_id=${notification.target_id}`;
     }
     return null;
   }

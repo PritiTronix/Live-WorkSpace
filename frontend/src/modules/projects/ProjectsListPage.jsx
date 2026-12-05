@@ -1,7 +1,8 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { projectsService } from '../../services/projectsService';
-import { authService } from '../../services/api';
+import { authService, safeCloseWebSocket } from '../../services/api';
+import { connectTasksWebSocket } from '../tasks/services/taskService';
 import Avatar from '../../components/common/Avatar';
 import ProjectOptionsMenu from './ProjectOptionsMenu';
 import CreateProjectModal from './CreateProjectModal';
@@ -91,9 +92,9 @@ export const ProjectsListPage = () => {
   }, []);
 
   // Fetch initial projects & users from FastAPI backend
-  const fetchProjects = async () => {
+  const fetchProjects = async ({ silent = false } = {}) => {
     try {
-      setIsLoading(true);
+      if (!silent) setIsLoading(true);
       setErrorMessage(null);
       const [projData, userData] = await Promise.all([
         projectsService.getProjects({ include_archived: true }),
@@ -103,26 +104,59 @@ export const ProjectsListPage = () => {
       setUsers(Array.isArray(userData) ? userData : []);
     } catch (err) {
       console.error('Failed to load projects from backend:', err);
-      if (!err.response || err.code === 'ERR_NETWORK' || err.message === 'Network Error') {
-        setErrorMessage('Cannot reach the server');
-      } else if (err.response?.status >= 500) {
-        setErrorMessage('Something went wrong');
-      } else {
-        setErrorMessage(err.response?.data?.detail || err.message || 'Something went wrong');
+      if (!silent) {
+        if (!err.response || err.code === 'ERR_NETWORK' || err.message === 'Network Error') {
+          setErrorMessage('Cannot reach the server');
+        } else if (err.response?.status >= 500) {
+          setErrorMessage('Something went wrong');
+        } else {
+          setErrorMessage(err.response?.data?.detail || err.message || 'Something went wrong');
+        }
       }
     } finally {
-      setIsLoading(false);
+      if (!silent) setIsLoading(false);
     }
   };
 
   useEffect(() => {
     fetchProjects();
 
+    let refreshTimer = null;
+    const scheduleSilentRefresh = () => {
+      if (refreshTimer) clearTimeout(refreshTimer);
+      refreshTimer = setTimeout(() => {
+        refreshTimer = null;
+        fetchProjects({ silent: true });
+      }, 100);
+    };
+
     const handleProjectCreatedEvent = () => {
       fetchProjects();
     };
     window.addEventListener('project-created', handleProjectCreatedEvent);
-    return () => window.removeEventListener('project-created', handleProjectCreatedEvent);
+    window.addEventListener('task-created', scheduleSilentRefresh);
+    window.addEventListener('task-updated', scheduleSilentRefresh);
+    window.addEventListener('task-deleted', scheduleSilentRefresh);
+
+    const ws = connectTasksWebSocket((payload) => {
+      if (
+        payload?.event === 'task_created' ||
+        payload?.event === 'task_updated' ||
+        payload?.event === 'task_status_changed' ||
+        payload?.event === 'task_deleted'
+      ) {
+        scheduleSilentRefresh();
+      }
+    });
+
+    return () => {
+      window.removeEventListener('project-created', handleProjectCreatedEvent);
+      window.removeEventListener('task-created', scheduleSilentRefresh);
+      window.removeEventListener('task-updated', scheduleSilentRefresh);
+      window.removeEventListener('task-deleted', scheduleSilentRefresh);
+      if (refreshTimer) clearTimeout(refreshTimer);
+      if (ws) safeCloseWebSocket(ws);
+    };
   }, []);
 
   // Real status options extracted dynamically from projects
@@ -274,7 +308,7 @@ export const ProjectsListPage = () => {
           </p>
           <button
             type="button"
-            onClick={fetchProjects}
+            onClick={() => fetchProjects()}
             className="px-4 py-2 rounded-lg bg-btn-primary hover:bg-primary-hover text-on-primary font-label-md text-label-md flex items-center gap-2 shadow-sm transition-colors cursor-pointer"
           >
             <span className="material-symbols-outlined text-[18px]">refresh</span>

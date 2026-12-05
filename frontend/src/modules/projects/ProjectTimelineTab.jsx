@@ -1,6 +1,8 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { useParams, useOutletContext } from 'react-router-dom';
 import projectsService from '../../services/projectsService';
+import { taskService } from '../tasks/services/taskService';
+import { TASK_STATUS } from '../tasks/constants/taskEnums';
 import CreateTaskModal from '../tasks/components/CreateTaskModal';
 
 /**
@@ -12,11 +14,15 @@ export const ProjectTimelineTab = () => {
   const { id } = useParams();
   const context = useOutletContext();
   const project = context?.project;
+  const onProjectUpdated = context?.onProjectUpdated;
+  const taskSyncVersion = context?.taskSyncVersion || 0;
+  const projectId = project?.id || id;
 
   const [viewMode, setViewMode] = useState('gantt'); // 'gantt' or 'list'
   const [tasks, setTasks] = useState([]);
   const [loading, setLoading] = useState(true);
   const [isCreateTaskOpen, setIsCreateTaskOpen] = useState(false);
+  const hasMountedSyncRef = useRef(false);
 
   // Filter states
   const [statusFilter, setStatusFilter] = useState('all');
@@ -34,21 +40,31 @@ export const ProjectTimelineTab = () => {
     return `${s} - ${e}`;
   }, [project?.start_date, project?.target_date]);
 
-  const fetchTasks = async () => {
+  const fetchTasks = useCallback(async ({ silent = false } = {}) => {
+    if (!projectId) return;
     try {
-      setLoading(true);
-      const data = await projectsService.getTasks(id);
+      if (!silent) setLoading(true);
+      const data = await projectsService.getTasks(projectId);
       setTasks(data || []);
     } catch (err) {
       console.error('Failed to load timeline tasks:', err);
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
-  };
+  }, [projectId]);
 
   useEffect(() => {
+    hasMountedSyncRef.current = false;
     fetchTasks();
-  }, [id]);
+  }, [fetchTasks]);
+
+  useEffect(() => {
+    if (!hasMountedSyncRef.current) {
+      hasMountedSyncRef.current = true;
+      return;
+    }
+    fetchTasks({ silent: true });
+  }, [taskSyncVersion, fetchTasks]);
 
   // Grouped Epics based on Screen 42
   const epics = [
@@ -323,13 +339,19 @@ export const ProjectTimelineTab = () => {
       <CreateTaskModal
         isOpen={isCreateTaskOpen}
         onClose={() => setIsCreateTaskOpen(false)}
+        project={project}
+        defaultProjectId={projectId}
+        defaultStatus={TASK_STATUS.TODO}
+        lockProject={true}
         onCreateTask={async (payload) => {
-          try {
-            await projectsService.createTask(id, { ...payload, project_id: id });
-            fetchTasks();
-          } catch (err) {
-            console.error('Failed to create task:', err);
-          }
+          const created = await taskService.create({
+            ...payload,
+            project_id: projectId,
+          });
+          window.dispatchEvent(new CustomEvent('task-created', { detail: created }));
+          await fetchTasks({ silent: true });
+          onProjectUpdated?.();
+          return created;
         }}
       />
     </div>

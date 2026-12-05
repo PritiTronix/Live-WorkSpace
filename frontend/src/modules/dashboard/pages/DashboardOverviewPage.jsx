@@ -89,6 +89,8 @@ export const DashboardOverviewPage = () => {
   const [isExportMenuOpen, setIsExportMenuOpen] = useState(false);
   const [exportToast, setExportToast] = useState(null);
   const exportMenuRef = React.useRef(null);
+  const fetchDashboardDataRef = React.useRef(null);
+  const syncRefreshTimerRef = React.useRef(null);
 
   // Close export menu on outside click
   useEffect(() => {
@@ -211,6 +213,18 @@ export const DashboardOverviewPage = () => {
     }
   }, [getFilterParams]);
 
+  fetchDashboardDataRef.current = fetchDashboardData;
+
+  const scheduleDashboardRefresh = useCallback(() => {
+    if (syncRefreshTimerRef.current) {
+      clearTimeout(syncRefreshTimerRef.current);
+    }
+    syncRefreshTimerRef.current = setTimeout(() => {
+      syncRefreshTimerRef.current = null;
+      fetchDashboardDataRef.current?.();
+    }, 100);
+  }, []);
+
   useEffect(() => {
     // Current user profile
     authService.getCurrentUser().then((userData) => {
@@ -239,6 +253,14 @@ export const DashboardOverviewPage = () => {
           setPriorityTickets(event.payload);
         } else if (event.type === 'TIMELINE_NEW_EVENT' && event.payload) {
           setTimeline((prev) => [event.payload, ...prev]);
+        } else if (
+          event.event === 'task_created' ||
+          event.event === 'task_updated' ||
+          event.event === 'task_status_changed' ||
+          event.event === 'task_deleted' ||
+          event.event === 'ticket_created'
+        ) {
+          scheduleDashboardRefresh();
         }
       },
       (err) => {
@@ -249,10 +271,34 @@ export const DashboardOverviewPage = () => {
       }
     );
 
+    const handleLocalSync = () => {
+      scheduleDashboardRefresh();
+    };
+    const handleProjectCreatedSync = () => {
+      dashboardService.getFilters().then((f) => {
+        if (f) setFilterOptions(f);
+      });
+      scheduleDashboardRefresh();
+    };
+    window.addEventListener('task-created', handleLocalSync);
+    window.addEventListener('task-updated', handleLocalSync);
+    window.addEventListener('task-deleted', handleLocalSync);
+    window.addEventListener('ticket-created', handleLocalSync);
+    window.addEventListener('project-created', handleProjectCreatedSync);
+
     return () => {
+      window.removeEventListener('task-created', handleLocalSync);
+      window.removeEventListener('task-updated', handleLocalSync);
+      window.removeEventListener('task-deleted', handleLocalSync);
+      window.removeEventListener('ticket-created', handleLocalSync);
+      window.removeEventListener('project-created', handleProjectCreatedSync);
+      if (syncRefreshTimerRef.current) {
+        clearTimeout(syncRefreshTimerRef.current);
+        syncRefreshTimerRef.current = null;
+      }
       if (ws) safeCloseWebSocket(ws);
     };
-  }, []);
+  }, [scheduleDashboardRefresh]);
 
   const handleDismissWelcomeModal = async () => {
     setShowWelcomeModal(false);

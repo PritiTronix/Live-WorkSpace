@@ -18,13 +18,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.app.database import get_db
 from backend.app.dependencies import get_current_active_user
-from backend.app.models import Notification, User, Membership, Ticket, Project
+from backend.app.models import Notification, User, Membership, Ticket, Project, Task
 from backend.app.core.websockets import ws_manager, authenticate_ws
 
 router = APIRouter()
 
 INBOX_NOTIFICATION_TYPES = (
     "ticket_assigned",
+    "task_assigned",
     "ticket_accepted",
     "ticket_declined",
     "ticket_ack_overdue",
@@ -172,6 +173,7 @@ def _format_notification_item(
     n: Notification,
     user_name_map: Optional[dict] = None,
     ticket_map: Optional[dict] = None,
+    task_map: Optional[dict] = None,
 ) -> NotificationItem:
     actor = None
     if n.actor:
@@ -182,6 +184,7 @@ def _format_notification_item(
         )
     user_name_map = user_name_map or {}
     ticket_map = ticket_map or {}
+    task_map = task_map or {}
 
     target_label = None
     if n.target_type == "user" or (n.target_id and n.target_id.startswith("usr_")):
@@ -194,6 +197,8 @@ def _format_notification_item(
             target_label = n.target_id
         else:
             target_label = ticket_map.get(n.target_id, "Ticket")
+    elif n.target_type == "task" and n.target_id:
+        target_label = task_map.get(n.target_id, "Task")
     elif n.target_type == "join_request":
         target_label = "Join Request"
     elif n.target_id and not n.target_id.startswith("usr_"):
@@ -284,6 +289,11 @@ async def list_notifications(
         for n in notifications
         if n.target_id and n.target_type == "ticket" and not n.target_id.startswith("TKT-")
     }
+    task_ids = {
+        n.target_id
+        for n in notifications
+        if n.target_id and n.target_type == "task"
+    }
 
     user_name_map = {}
     if user_ids:
@@ -313,7 +323,20 @@ async def list_notifications(
             if tnum:
                 ticket_map[tid] = tnum
 
-    items = [_format_notification_item(n, user_name_map, ticket_map) for n in notifications]
+    task_map = {}
+    if task_ids:
+        tk_res = await db.execute(
+            select(Task.id, Task.task_number)
+            .where(
+                Task.id.in_(task_ids),
+                Task.organization_id == user_org_id,
+            )
+        )
+        for tkid, tknum in tk_res.all():
+            if tknum:
+                task_map[tkid] = tknum
+
+    items = [_format_notification_item(n, user_name_map, ticket_map, task_map) for n in notifications]
 
     return NotificationListResponse(
         items=items,
