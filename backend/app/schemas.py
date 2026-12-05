@@ -588,6 +588,27 @@ class TaskRead(TaskBase):
     assigner: Optional[UserRead] = None
 
 
+class TicketProjectSummary(BaseSchema):
+    id: str
+    name: str
+    key: str = "PROJ"
+    color: Optional[str] = None
+    sla_tier: Optional[str] = None
+    organization_id: Optional[str] = None
+
+
+class TicketRCASummary(BaseSchema):
+    id: str
+    title: str
+    status: str
+    root_cause: str
+    immediate_mitigation: str
+    preventative_actions: List[str] = Field(default_factory=list)
+    impact_summary: Optional[str] = None
+    approved_at: Optional[datetime] = None
+    updated_at: Optional[datetime] = None
+
+
 class TaskSummary(BaseSchema):
     id: str
     key: str
@@ -595,6 +616,9 @@ class TaskSummary(BaseSchema):
     status: str
     assignee_name: Optional[str] = None
     due_date: Optional[datetime] = None
+    project_id: Optional[str] = None
+    project_name: Optional[str] = None
+    project: Optional[TicketProjectSummary] = None
 
     @model_validator(mode="before")
     @classmethod
@@ -605,6 +629,8 @@ class TaskSummary(BaseSchema):
             assignee_name = None
             if assignee:
                 assignee_name = (getattr(assignee, "display_name", None) or getattr(assignee, "full_name", None) or "").strip() or None
+            task_project = data.__dict__.get("project") if hasattr(data, "__dict__") else getattr(data, "project", None)
+            project_name = (getattr(task_project, "name", None) or "").strip() or None if task_project else None
             return {
                 "id": getattr(data, "id", ""),
                 "key": key,
@@ -612,6 +638,9 @@ class TaskSummary(BaseSchema):
                 "status": getattr(data, "status", ""),
                 "assignee_name": assignee_name,
                 "due_date": getattr(data, "due_date", None),
+                "project_id": getattr(data, "project_id", None),
+                "project_name": project_name,
+                "project": task_project,
             }
         return data
 
@@ -852,8 +881,10 @@ class TicketRead(TicketBase):
     id: str
     ticket_number: str
     project_id: str
+    project: Optional[TicketProjectSummary] = None
     task_id: Optional[str] = None
     task: Optional[TaskSummary] = None
+    rca_record: Optional[TicketRCASummary] = None
     version: Optional[int] = 0
     assignee_id: Optional[str] = None
     reporter_id: Optional[str] = None

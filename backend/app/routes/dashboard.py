@@ -35,7 +35,7 @@ from reportlab.pdfgen import canvas
 
 from backend.app.database import get_db
 from backend.app.dependencies import get_current_active_user
-from backend.app.models import Project, Task, Ticket, ProjectActivity, User, Organization, Membership
+from backend.app.models import Project, ProjectMember, Task, Ticket, ProjectActivity, User, Organization, Membership
 from backend.app.enums import OPEN_TICKET_STATUSES
 from backend.app.services.sla import is_active_sla_breach
 from backend.app.services.metrics import (
@@ -211,6 +211,15 @@ def calculate_team_capacity(active_items: int, member_count: int) -> dict:
     }
 
 
+def _normalize_filter_val(val: Optional[str]) -> Optional[str]:
+    if not val:
+        return None
+    cleaned = val.strip()
+    if cleaned.lower() in ("", "all", "all_time", "all-time"):
+        return None
+    return cleaned
+
+
 def _get_period_start(period: Optional[str], now: datetime) -> Optional[datetime]:
     if not period or period.lower().strip() in ("all", "all_time", "all-time", ""):
         return None
@@ -322,88 +331,26 @@ async def get_dashboard_metrics(
 ):
     """Aggregate total projects, tasks, user tasks, and ticket health from database."""
     org_id = current_user.organization_id
-    eff_project_id = project_id or project
-    eff_department = department or team
+    eff_project_id = _normalize_filter_val(project_id or project)
+    eff_department = _normalize_filter_val(department or team)
     now = datetime.now(timezone.utc)
     period_start = _get_period_start(period, now)
     month_start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
     today_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
     today_end = today_start + timedelta(days=1)
 
-    # Projects count
-    proj_q = select(func.count(Project.id)).where(Project.organization_id == org_id, Project.is_archived.is_(False))
+    # 1. Projects count & monthly growth in a single query
+    proj_q = select(
+        func.count(Project.id).label("total"),
+        func.count(case((Project.created_at >= month_start, 1))).label("this_month"),
+    ).where(Project.organization_id == org_id, Project.is_archived.is_(False))
     if eff_project_id:
         proj_q = proj_q.where(Project.id == eff_project_id)
-    proj_res = await db.execute(proj_q)
-    total_projects = proj_res.scalar() or 0
+    proj_row = (await db.execute(proj_q)).one()
+    total_projects = int(proj_row.total or 0)
+    projects_this_month = int(proj_row.this_month or 0)
 
-    # Projects created this month
-    proj_month_q = select(func.count(Project.id)).where(
-        Project.organization_id == org_id,
-        Project.is_archived.is_(False),
-        Project.created_at >= month_start
-    )
-    if eff_project_id:
-        proj_month_q = proj_month_q.where(Project.id == eff_project_id)
-    p_month_res = await db.execute(proj_month_q)
-    projects_this_month = p_month_res.scalar() or 0
-
-    # Core operational metrics calculated via shared service functions
-    total_tasks = await get_total_tasks_count(db, org_id, eff_project_id, period_start, eff_department)
-    tasks_completion_rate = await get_tasks_completion_percentage(db, org_id, eff_project_id, period_start, eff_department)
-    my_tasks_stats = await get_my_tasks_stats(db, current_user.id, org_id, eff_project_id, period_start, eff_department)
-    my_tasks = my_tasks_stats["total"]
-    my_tasks_due_today = my_tasks_stats["due_today"]
-    open_tickets = await get_open_tickets_count(db, org_id, eff_project_id, period_start, eff_department)
-    work_in_progress = await get_work_in_progress_count(db, org_id, eff_project_id, period_start, eff_department)
-
-    # Aggregate 'My Tickets' stats scoped strictly to caller & organization:
-    # active (not resolved/closed), breached (deadline < now), and due today
-    my_tickets_conditions = [
-        Project.organization_id == org_id,
-        Ticket.assignee_id == current_user.id,
-        ~func.lower(Ticket.status).in_(["resolved", "closed"]),
-    ]
-    if eff_project_id:
-        my_tickets_conditions.append(Ticket.project_id == eff_project_id)
-    if period_start:
-        my_tickets_conditions.append(Ticket.created_at >= period_start)
-
-    my_tickets_stmt = (
-        select(
-            func.count(Ticket.id).label("total"),
-            func.count(
-                case((and_(Ticket.deadline.isnot(None), Ticket.deadline < now), 1))
-            ).label("breached"),
-            func.count(
-                case((
-                    and_(
-                        Ticket.deadline.isnot(None),
-                        Ticket.deadline >= today_start,
-                        Ticket.deadline < today_end,
-                    ),
-                    1,
-                ))
-            ).label("due_today"),
-            func.count(
-                case((func.lower(Ticket.ack_status) == "pending", 1))
-            ).label("pending_ack"),
-        )
-        .join(Ticket.project)
-        .where(*my_tickets_conditions)
-    )
-    if eff_department:
-        my_tickets_stmt = my_tickets_stmt.join(User, Ticket.assignee_id == User.id).where(
-            User.organization_id == org_id,
-            User.department.ilike(eff_department.strip()),
-        )
-    my_tkt_row = (await db.execute(my_tickets_stmt)).one()
-    my_tickets = int(my_tkt_row.total or 0)
-    my_tickets_breached = int(my_tkt_row.breached or 0)
-    my_tickets_due_today = int(my_tkt_row.due_today or 0)
-    my_tickets_pending_ack = int(my_tkt_row.pending_ack or 0)
-
-    # Load tasks and tickets collections for secondary calculations (active teams, SLA breaches)
+    # 2. Load filtered tasks for the organization in one query
     tasks_q = select(Task).where(Task.organization_id == org_id)
     if eff_project_id:
         tasks_q = tasks_q.where(Task.project_id == eff_project_id)
@@ -412,12 +359,25 @@ async def get_dashboard_metrics(
     if eff_department:
         tasks_q = tasks_q.join(User, Task.assignee_id == User.id).where(
             User.organization_id == org_id,
-            User.department.ilike(eff_department.strip())
+            User.department.ilike(eff_department),
         )
     task_res = await db.execute(tasks_q)
     tasks = task_res.scalars().all()
 
-    # Tickets scoped to organization
+    total_tasks = len(tasks)
+    done_tasks_count = sum(1 for tk in tasks if (tk.status or "").lower() == "done")
+    tasks_completion_rate = round((done_tasks_count / total_tasks) * 100.0, 1) if total_tasks > 0 else None
+
+    my_tasks_list = [tk for tk in tasks if tk.assignee_id == current_user.id]
+    my_tasks = len(my_tasks_list)
+    my_tasks_due_today = 0
+    for tk in my_tasks_list:
+        if tk.due_date:
+            due_dt = tk.due_date if tk.due_date.tzinfo else tk.due_date.replace(tzinfo=timezone.utc)
+            if today_start <= due_dt <= today_end:
+                my_tasks_due_today += 1
+
+    # 3. Load filtered tickets scoped to organization in one query
     tickets_q = select(Ticket).join(Ticket.project).where(Project.organization_id == org_id)
     if eff_project_id:
         tickets_q = tickets_q.where(Ticket.project_id == eff_project_id)
@@ -426,16 +386,34 @@ async def get_dashboard_metrics(
     if eff_department:
         tickets_q = tickets_q.join(User, Ticket.assignee_id == User.id).where(
             User.organization_id == org_id,
-            User.department.ilike(eff_department.strip())
+            User.department.ilike(eff_department),
         )
 
     t_res = await db.execute(tickets_q)
     tickets = t_res.scalars().all()
 
+    open_tickets = sum(1 for t in tickets if (t.status or "").lower() in OPEN_TICKET_STATUSES)
+    work_in_progress = sum(1 for t in tickets if (t.status or "").lower() in ("wip", "in_progress"))
     on_hold_count = sum(1 for t in tickets if (t.status or "").lower() == "on_hold")
-
-    # Triage count: tickets that are Open and unassigned
     triage_count = sum(1 for t in tickets if (t.status or "").lower() == "open" and not t.assignee_id)
+
+    # Aggregate 'My Tickets' stats scoped strictly to caller & organization
+    my_tickets = 0
+    my_tickets_breached = 0
+    my_tickets_due_today = 0
+    my_tickets_pending_ack = 0
+    for t in tickets:
+        t_status = (t.status or "").lower()
+        if t.assignee_id == current_user.id and t_status not in ("resolved", "closed"):
+            my_tickets += 1
+            if t.deadline is not None:
+                dl = t.deadline if t.deadline.tzinfo else t.deadline.replace(tzinfo=timezone.utc)
+                if dl < now:
+                    my_tickets_breached += 1
+                if today_start <= dl < today_end:
+                    my_tickets_due_today += 1
+            if (getattr(t, "ack_status", None) or "").lower() == "pending":
+                my_tickets_pending_ack += 1
 
     # Active teams count: distinct active projects with WIP items
     active_project_ids = set()
@@ -490,8 +468,8 @@ async def get_tasks_breakdown(
     db: AsyncSession = Depends(get_db),
 ):
     """Breakdown tasks by status and calculate real completion rate."""
-    eff_project_id = project_id or project
-    eff_department = department or team
+    eff_project_id = _normalize_filter_val(project_id or project)
+    eff_department = _normalize_filter_val(department or team)
     now = datetime.now(timezone.utc)
     period_start = _get_period_start(period, now)
     org_id = current_user.organization_id
@@ -539,8 +517,8 @@ async def get_tickets_severity(
     db: AsyncSession = Depends(get_db),
 ):
     """Active tickets grouped by severity with recent breach violations."""
-    eff_project_id = project_id or project
-    eff_department = department or team
+    eff_project_id = _normalize_filter_val(project_id or project)
+    eff_department = _normalize_filter_val(department or team)
     now = datetime.now(timezone.utc)
     period_start = _get_period_start(period, now)
     twenty_four_hours_ago = now - timedelta(hours=24)
@@ -603,8 +581,8 @@ async def get_sla_performance(
     db: AsyncSession = Depends(get_db),
 ):
     """Calculate SLA adherence rate and real rolling resolution volume."""
-    eff_project_id = project_id or project
-    eff_department = department or team
+    eff_project_id = _normalize_filter_val(project_id or project)
+    eff_department = _normalize_filter_val(department or team)
     now = datetime.now(timezone.utc)
     period_start = _get_period_start(period, now)
     org_id = current_user.organization_id
@@ -736,8 +714,8 @@ async def get_project_progress(
 ):
     """Get active projects with real calculated task completion progress strictly matching Tasks page."""
     org_id = current_user.organization_id
-    eff_project_id = project_id or project
-    eff_department = department or team
+    eff_project_id = _normalize_filter_val(project_id or project)
+    eff_department = _normalize_filter_val(department or team)
     now = datetime.now(timezone.utc)
     today = now.date()
 
@@ -749,9 +727,14 @@ async def get_project_progress(
     if eff_project_id:
         query = query.where(Project.id == eff_project_id)
     if eff_department:
-        query = query.join(Project.members).where(
-            User.organization_id == org_id,
-            User.department.ilike(eff_department.strip())
+        query = (
+            query.join(Project.members)
+            .join(ProjectMember.user)
+            .where(
+                User.organization_id == org_id,
+                User.department.ilike(eff_department),
+            )
+            .distinct()
         )
     query = query.order_by(Project.created_at.asc()).limit(6)
 
@@ -812,8 +795,8 @@ async def get_team_workload(
     if not org_id:
         return []
 
-    eff_project_id = project_id or project
-    eff_department = department or team
+    eff_project_id = _normalize_filter_val(project_id or project)
+    eff_department = _normalize_filter_val(department or team)
     now = datetime.now(timezone.utc)
     period_start = _get_period_start(period, now)
 
@@ -858,8 +841,8 @@ async def get_priority_tickets(
     db: AsyncSession = Depends(get_db),
 ):
     """Top active blocker and critical tickets scoped to organization."""
-    eff_project_id = project_id or project
-    eff_department = department or team
+    eff_project_id = _normalize_filter_val(project_id or project)
+    eff_department = _normalize_filter_val(department or team)
     now = datetime.now(timezone.utc)
     period_start = _get_period_start(period, now)
     org_id = current_user.organization_id
@@ -956,8 +939,8 @@ async def get_activity_timeline(
 ):
     """Recent project and ticket activities within current tenant."""
     org_id = current_user.organization_id
-    eff_project_id = project_id or project
-    eff_department = department or team
+    eff_project_id = _normalize_filter_val(project_id or project)
+    eff_department = _normalize_filter_val(department or team)
     now = datetime.now(timezone.utc)
     period_start = _get_period_start(period, now)
 
@@ -1104,8 +1087,8 @@ async def export_workspace_summary(
     workspace_name = org.name if org and org.name else "Live Workspace"
     generator_name = current_user.full_name or current_user.email or "Workspace User"
 
-    eff_project_id = project_id or project
-    eff_department = department or team
+    eff_project_id = _normalize_filter_val(project_id or project)
+    eff_department = _normalize_filter_val(department or team)
     period_start = _get_period_start(period, now_utc)
 
     filter_desc = []

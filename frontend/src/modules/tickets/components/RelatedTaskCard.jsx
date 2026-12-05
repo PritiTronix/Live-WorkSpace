@@ -28,6 +28,13 @@ export const RelatedTaskCard = ({
   const task = ticket?.task;
   const taskId = task?.id || ticket?.task_id;
   const projectId = ticket?.project_id || ticket?.project?.id;
+  const taskProjectId = task?.project?.id || task?.project_id || null;
+  const taskProjectName =
+    task?.project?.name ||
+    task?.project?.title ||
+    task?.project_name ||
+    (taskProjectId && ticket?.project?.id === taskProjectId ? ticket?.project?.name || ticket?.project?.title : null) ||
+    null;
 
   // Fetch sibling tickets belonging to the same task
   useEffect(() => {
@@ -259,11 +266,26 @@ export const RelatedTaskCard = ({
             </div>
 
             {/* Project */}
-            <div className="flex items-center justify-between pt-2">
+            <div className="flex items-center justify-between pt-2 gap-2">
               <span className="text-text-secondary">Project</span>
-              <span className="font-semibold text-primary truncate max-w-[180px]">
-                {ticket.project?.title || ticket.project?.name || 'Workspace Project'}
-              </span>
+              {taskProjectName && taskProjectId ? (
+                <Link
+                  to={`/workspace/projects/${taskProjectId}/overview`}
+                  title={taskProjectName}
+                  className="font-semibold text-primary hover:underline truncate max-w-[180px] text-right"
+                >
+                  {taskProjectName}
+                </Link>
+              ) : taskProjectName ? (
+                <span
+                  title={taskProjectName}
+                  className="font-semibold text-primary truncate max-w-[180px] text-right"
+                >
+                  {taskProjectName}
+                </span>
+              ) : (
+                <span className="text-text-muted italic">No project associated</span>
+              )}
             </div>
           </div>
 

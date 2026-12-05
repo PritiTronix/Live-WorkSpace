@@ -1,5 +1,5 @@
 from datetime import datetime, timezone
-from typing import List, Optional, Callable, Dict
+from typing import List, Optional, Callable, Dict, Set
 from fastapi import Depends, HTTPException, status, Request
 from fastapi.security import OAuth2PasswordBearer
 from jose import JWTError, jwt
@@ -15,6 +15,8 @@ oauth2_scheme = OAuth2PasswordBearer(
     tokenUrl=f"{settings.API_V1_PREFIX}/auth/login",
     auto_error=False
 )
+
+_last_active_updating_users: Set[str] = set()
 
 # Standardized Enterprise RBAC Hierarchy
 ROLE_HIERARCHY: Dict[str, int] = {
@@ -107,25 +109,9 @@ async def get_current_active_user(
             detail="Inactive user account. Contact your workspace administrator.",
         )
 
-    # Throttled update of last_active_at on authenticated activity (at most once per minute)
-    now = datetime.now(timezone.utc)
-    ws_manager.touch_user_activity(user.id, now)
-    should_update_dt = False
-    if not user.last_active_at:
-        should_update_dt = True
-    else:
-        dt_val = user.last_active_at if user.last_active_at.tzinfo else user.last_active_at.replace(tzinfo=timezone.utc)
-        if (now - dt_val).total_seconds() >= 60:
-            should_update_dt = True
-
-    if should_update_dt:
-        user.last_active_at = now
-        try:
-            await db.commit()
-        except Exception:
-            await db.rollback()
-
     # Server-side authorization: users without active organization can only call onboarding, profile, and auth
+    resolved_org_id = user.organization_id
+    resolved_role = user.role
     if request is not None and not is_onboarding_or_profile_path(request.url.path, request.method):
         # Verify active membership in memberships table using loaded relationships (zero extra queries)
         active_memberships = [m for m in (user.memberships or []) if m.status == "active"]
@@ -137,8 +123,10 @@ async def get_current_active_user(
             membership = active_memberships[0]
 
         if membership:
-            user.organization_id = membership.organization_id
-            user.role = membership.role
+            resolved_org_id = membership.organization_id
+            resolved_role = membership.role
+            user.organization_id = resolved_org_id
+            user.role = resolved_role
         elif user.organization_id:
             # User has legacy organization_id not yet migrated into memberships table
             pass
@@ -147,6 +135,41 @@ async def get_current_active_user(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail={"code": "organization_required", "message": "User has no active organization membership. Please complete organization onboarding."},
             )
+
+    # Throttled update of last_active_at on authenticated activity (at most once per minute)
+    now = datetime.now(timezone.utc)
+    ws_manager.touch_user_activity(user.id, now)
+    should_update_dt = False
+    if not user.last_active_at:
+        should_update_dt = True
+    else:
+        dt_val = user.last_active_at if user.last_active_at.tzinfo else user.last_active_at.replace(tzinfo=timezone.utc)
+        if (now - dt_val).total_seconds() >= 60:
+            should_update_dt = True
+
+    if should_update_dt and user.id not in _last_active_updating_users:
+        _last_active_updating_users.add(user.id)
+        try:
+            user.last_active_at = now
+            await db.commit()
+        except Exception:
+            await db.rollback()
+            # Re-fetch user with relationships so rollback never leaves expired ORM attributes
+            refetched = await db.execute(
+                select(User)
+                .options(
+                    joinedload(User.organization),
+                    joinedload(User.memberships).joinedload(Membership.organization),
+                )
+                .where(User.id == user_id)
+            )
+            user = refetched.unique().scalars().first()
+            if not user:
+                raise credentials_exception
+            user.organization_id = resolved_org_id
+            user.role = resolved_role
+        finally:
+            _last_active_updating_users.discard(user.id)
 
     return user
 

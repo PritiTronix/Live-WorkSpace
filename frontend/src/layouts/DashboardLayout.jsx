@@ -62,6 +62,9 @@ export const DashboardLayout = () => {
   const [taskToast, setTaskToast] = useState(null);
   const lastToastedTaskIdRef = useRef(null);
   const taskToastTimerRef = useRef(null);
+  const badgeRefreshTimerRef = useRef(null);
+  const badgeRequestSeqRef = useRef(0);
+  const badgeAbortRef = useRef(null);
 
   // Responsive Breakpoint Handler: automatically adapt sidebar on tablet vs desktop
   useEffect(() => {
@@ -87,37 +90,76 @@ export const DashboardLayout = () => {
     return () => window.removeEventListener('resize', handleResize);
   }, []);
 
-  // Fetch workspace and live badges
+  // Fetch workspace and live badges without overwriting valid values on transient errors
   const refreshBadges = async () => {
+    if (badgeAbortRef.current) {
+      badgeAbortRef.current.abort();
+    }
+    const controller = new AbortController();
+    badgeAbortRef.current = controller;
+    badgeRequestSeqRef.current += 1;
+    const reqSeq = badgeRequestSeqRef.current;
+
     try {
-      const [uRes, iCount, metrics, priorityTkts] = await Promise.all([
+      const [uRes, iCount, metricsRes, priorityTktsRes] = await Promise.allSettled([
         notificationService.getUnreadCount(),
         notificationService.getInboxCount(),
-        dashboardService.getMetrics(),
-        dashboardService.getPriorityTickets(),
+        dashboardService.getMetrics({}, { signal: controller.signal }),
+        dashboardService.getPriorityTickets({}, { signal: controller.signal }),
       ]);
-      const payload = uRes?.data || uRes;
-      const totalUnread = typeof payload === 'object' && payload !== null
-        ? (payload.unread_count ?? 0)
-        : (Number(payload) || 0);
-      const notifBreachCount = typeof payload === 'object' && payload !== null
-        ? (payload.sla_breach_count ?? 0)
-        : 0;
 
-      setUnreadCount(totalUnread);
-      setInboxCount(iCount || 0);
-      if (metrics) {
-        setSlaBreachCount(metrics.sla_breached ?? notifBreachCount ?? 0);
-        setOpenTicketsCount(metrics.open_tickets || 0);
-      } else {
-        setSlaBreachCount(notifBreachCount || 0);
+      if (controller.signal.aborted || reqSeq !== badgeRequestSeqRef.current) {
+        return;
       }
-      if (priorityTkts) {
-        setPriorityIssuesCount(priorityTkts.length || 0);
+
+      let notifBreachCount = null;
+      if (uRes.status === 'fulfilled') {
+        const payload = uRes.value?.data || uRes.value;
+        const totalUnread = typeof payload === 'object' && payload !== null
+          ? (payload.unread_count ?? 0)
+          : (Number(payload) || 0);
+        notifBreachCount = typeof payload === 'object' && payload !== null
+          ? (payload.sla_breach_count ?? null)
+          : null;
+        setUnreadCount(totalUnread);
+      }
+
+      if (iCount.status === 'fulfilled') {
+        setInboxCount(iCount.value || 0);
+      }
+
+      if (metricsRes.status === 'fulfilled' && metricsRes.value && typeof metricsRes.value === 'object') {
+        const m = metricsRes.value;
+        if (typeof m.sla_breached === 'number' && Number.isFinite(m.sla_breached)) {
+          setSlaBreachCount(m.sla_breached);
+        } else if (typeof notifBreachCount === 'number') {
+          setSlaBreachCount(notifBreachCount);
+        }
+        if (typeof m.open_tickets === 'number' && Number.isFinite(m.open_tickets)) {
+          setOpenTicketsCount(m.open_tickets);
+        }
+      } else if (typeof notifBreachCount === 'number') {
+        setSlaBreachCount(notifBreachCount);
+      }
+
+      if (priorityTktsRes.status === 'fulfilled' && Array.isArray(priorityTktsRes.value)) {
+        setPriorityIssuesCount(priorityTktsRes.value.length || 0);
       }
     } catch (err) {
-      console.warn('Failed to refresh badges:', err);
+      if (err?.name !== 'CanceledError' && err?.code !== 'ERR_CANCELED') {
+        console.warn('Failed to refresh badges:', err);
+      }
     }
+  };
+
+  const scheduleRefreshBadges = () => {
+    if (badgeRefreshTimerRef.current) {
+      clearTimeout(badgeRefreshTimerRef.current);
+    }
+    badgeRefreshTimerRef.current = setTimeout(() => {
+      badgeRefreshTimerRef.current = null;
+      refreshBadges();
+    }, 150);
   };
 
   useEffect(() => {
@@ -125,19 +167,27 @@ export const DashboardLayout = () => {
       const orgName = u?.memberships?.[0]?.organization_name || u?.organization_summary?.name || u?.organization?.name;
       if (orgName) setWorkspaceName(orgName);
     });
-    refreshBadges();
 
     const ws = connectDashboardWebSocket((event) => {
+      const evName = (event?.event || event?.type || '').toLowerCase();
       if (
-        event.type === 'METRICS_UPDATE' ||
-        event.type === 'PRIORITY_TICKETS_UPDATE' ||
-        event.type === 'NOTIFICATION_NEW' ||
-        event.event === 'task_created' ||
-        event.event === 'task_updated' ||
-        event.event === 'task_status_changed' ||
-        event.event === 'task_deleted'
+        evName === 'metrics_update' ||
+        evName === 'priority_tickets_update' ||
+        evName === 'notification_new' ||
+        evName === 'task_created' ||
+        evName === 'task_updated' ||
+        evName === 'task_status_changed' ||
+        evName === 'task_deleted' ||
+        evName === 'ticket_created' ||
+        evName === 'ticket_updated' ||
+        evName === 'ticket_deleted' ||
+        evName === 'ticket_status_changed' ||
+        evName === 'ticket_severity_changed' ||
+        evName === 'project_created' ||
+        evName === 'project_updated' ||
+        evName === 'project_deleted'
       ) {
-        refreshBadges();
+        scheduleRefreshBadges();
       }
     });
 
@@ -148,15 +198,15 @@ export const DashboardLayout = () => {
         event?.event === 'notification_read' ||
         event?.event === 'all_notifications_read'
       ) {
-        refreshBadges();
+        scheduleRefreshBadges();
       }
     });
 
     const handleNotifUpdate = () => {
-      refreshBadges();
+      scheduleRefreshBadges();
     };
     const handleTaskCreatedToast = (e) => {
-      refreshBadges();
+      scheduleRefreshBadges();
       const created = e?.detail;
       if (!created) return;
       if (created.id && lastToastedTaskIdRef.current === created.id) return;
@@ -171,16 +221,28 @@ export const DashboardLayout = () => {
     window.addEventListener('task-created', handleTaskCreatedToast);
     window.addEventListener('task-updated', handleNotifUpdate);
     window.addEventListener('task-deleted', handleNotifUpdate);
+    window.addEventListener('ticket-created', handleNotifUpdate);
+    window.addEventListener('ticket-updated', handleNotifUpdate);
+    window.addEventListener('ticket-deleted', handleNotifUpdate);
 
     return () => {
       window.removeEventListener('notifications-updated', handleNotifUpdate);
       window.removeEventListener('task-created', handleTaskCreatedToast);
       window.removeEventListener('task-updated', handleNotifUpdate);
       window.removeEventListener('task-deleted', handleNotifUpdate);
+      window.removeEventListener('ticket-created', handleNotifUpdate);
+      window.removeEventListener('ticket-updated', handleNotifUpdate);
+      window.removeEventListener('ticket-deleted', handleNotifUpdate);
       if (taskToastTimerRef.current) clearTimeout(taskToastTimerRef.current);
+      if (badgeRefreshTimerRef.current) clearTimeout(badgeRefreshTimerRef.current);
+      if (badgeAbortRef.current) badgeAbortRef.current.abort();
       if (ws) safeCloseWebSocket(ws);
       if (notifWs) safeCloseWebSocket(notifWs);
     };
+  }, []);
+
+  useEffect(() => {
+    scheduleRefreshBadges();
   }, [location.pathname]);
 
   // Dynamic breadcrumbs based on active route and verified tenant data

@@ -7,6 +7,7 @@ from sqlalchemy.orm import selectinload, joinedload, noload
 from sqlalchemy.ext.asyncio import AsyncSession
 from backend.app.database import get_db
 from backend.app.dependencies import get_current_active_user, get_current_user_id, require_roles
+from backend.app.core.websockets import ws_manager
 from backend.app.models import (
     Project,
     ProjectMember,
@@ -342,6 +343,10 @@ async def create_project(
     metrics = await calculate_project_metrics(saved_project.id, db, current_user.organization_id)
     out = ProjectRead.model_validate(saved_project)
     out.metrics = metrics
+    await ws_manager.broadcast_to_workspace(
+        org_id,
+        {"event": "project_created", "project_id": saved_project.id},
+    )
     return out
 
 
@@ -712,6 +717,10 @@ async def update_project(
     metrics = await calculate_project_metrics(updated_project.id, db, current_user.organization_id)
     out = ProjectRead.model_validate(updated_project)
     out.metrics = metrics
+    await ws_manager.broadcast_to_workspace(
+        current_user.organization_id,
+        {"event": "project_updated", "project_id": updated_project.id},
+    )
     return out
 
 
@@ -749,6 +758,10 @@ async def archive_project(
     metrics = await calculate_project_metrics(updated_project.id, db, current_user.organization_id)
     out = ProjectRead.model_validate(updated_project)
     out.metrics = metrics
+    await ws_manager.broadcast_to_workspace(
+        current_user.organization_id,
+        {"event": "project_updated", "project_id": updated_project.id},
+    )
     return out
 
 
@@ -786,6 +799,10 @@ async def unarchive_project(
     metrics = await calculate_project_metrics(updated_project.id, db, current_user.organization_id)
     out = ProjectRead.model_validate(updated_project)
     out.metrics = metrics
+    await ws_manager.broadcast_to_workspace(
+        current_user.organization_id,
+        {"event": "project_updated", "project_id": updated_project.id},
+    )
     return out
 
 
@@ -811,6 +828,11 @@ async def delete_project(
 
     await db.delete(project)
     await db.commit()
+
+    await ws_manager.broadcast_to_workspace(
+        current_user.organization_id,
+        {"event": "project_deleted", "project_id": project_id},
+    )
 
     return {
         "success": True,

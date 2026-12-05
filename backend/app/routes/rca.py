@@ -17,6 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from backend.app.database import get_db
 from backend.app.dependencies import get_current_active_user, require_roles
 from backend.app.models import Ticket, Project, RCARecord, User
+from backend.app.core.websockets import ws_manager
 
 router = APIRouter()
 
@@ -197,6 +198,10 @@ async def create_rca_record(
 
     await db.commit()
     await db.refresh(rca)
+    await ws_manager.broadcast_to_workspace(
+        current_user.organization_id,
+        {"event": "rca_updated", "ticket_id": payload.ticket_id, "rca_id": rca.id},
+    )
     return _format_rca_record(rca, ticket_number=ticket.ticket_number)
 
 
@@ -221,6 +226,10 @@ async def approve_rca_record(
     rca.approved_at = datetime.now(timezone.utc)
     rca.updated_at = rca.approved_at
     await db.commit()
+    await ws_manager.broadcast_to_workspace(
+        current_user.organization_id,
+        {"event": "rca_updated", "ticket_id": rca.ticket_id, "rca_id": rca.id},
+    )
     return _format_rca_record(rca)
 
 
@@ -280,6 +289,10 @@ async def submit_ticket_rca(
 
     await db.commit()
     await db.refresh(ticket)
+    await ws_manager.broadcast_to_workspace(
+        current_user.organization_id,
+        {"event": "rca_updated", "ticket_id": ticket.id},
+    )
 
     return RCAResponse(
         ticket_id=ticket.id,

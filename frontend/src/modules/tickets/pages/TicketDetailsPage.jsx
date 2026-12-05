@@ -56,6 +56,8 @@ export const TicketDetailsPage = () => {
   const actionMenuRef = useRef(null);
   const severityMenuRef = useRef(null);
   const isAcceptingRef = useRef(false);
+  const ticketRef = useRef(null);
+  ticketRef.current = ticket;
 
   // Fetch Ticket Data
   const fetchTicket = useCallback(async (isInitial = false) => {
@@ -103,7 +105,7 @@ export const TicketDetailsPage = () => {
     };
   }, []);
 
-  // WebSocket Live Updates
+  // WebSocket & Local Event Live Updates (Ticket, Linked Task, Project Rename, RCA)
   useEffect(() => {
     const wsFn = createTicketsWebSocket || ticketsService?.createTicketsWebSocket;
     let cleanup = null;
@@ -111,16 +113,29 @@ export const TicketDetailsPage = () => {
       const user = authService.getCurrentUserSync();
       const orgId = user?.organization_id || localStorage.getItem('organization_id') || localStorage.getItem('active_workspace_id') || '';
       cleanup = wsFn(orgId, (event) => {
-        const eventType = event?.type || event?.event;
+        const eventType = (event?.type || event?.event || '').toLowerCase();
         const eventTicketId =
           event?.ticket_id ||
           event?.ticket?.id ||
           event?.data?.ticket_id ||
           event?.data?.ticket?.id ||
           event?.data?.id;
-        const relevantEvents = [
+        const eventTaskId =
+          event?.task_id ||
+          event?.task?.id ||
+          event?.data?.task_id ||
+          event?.data?.task?.id;
+        const eventProjectId =
+          event?.project_id ||
+          event?.project?.id ||
+          event?.data?.project_id ||
+          event?.data?.project?.id;
+
+        const currentTicket = ticketRef.current;
+        const relevantTicketEvents = [
           'ticket_updated',
           'ticket_status_changed',
+          'ticket_severity_changed',
           'ticket_attachment_changed',
           'attachment_added',
           'attachment_deleted',
@@ -131,16 +146,47 @@ export const TicketDetailsPage = () => {
           'ticket_ack_overdue',
           'ticket_comment_added',
           'comment_added',
+          'rca_updated',
         ];
-        if (relevantEvents.includes(eventType) && eventTicketId === id) {
+        if (relevantTicketEvents.includes(eventType) && eventTicketId === id) {
           if (event?.data?.ticket && event.data.ticket.id === id) {
             setTicket(event.data.ticket);
           }
           fetchTicket();
+          return;
+        }
+
+        if (
+          ['task_updated', 'task_status_changed', 'task_deleted'].includes(eventType) &&
+          currentTicket?.task_id &&
+          eventTaskId === currentTicket.task_id
+        ) {
+          fetchTicket();
+          return;
+        }
+
+        if (
+          eventType === 'project_updated' &&
+          eventProjectId &&
+          (eventProjectId === currentTicket?.project_id || eventProjectId === currentTicket?.task?.project_id)
+        ) {
+          fetchTicket();
         }
       });
     }
+
+    const handleLocalTaskUpdate = (e) => {
+      const changedTaskId = e?.detail?.id || e?.detail?.task_id;
+      if (ticketRef.current?.task_id && (!changedTaskId || changedTaskId === ticketRef.current.task_id)) {
+        fetchTicket();
+      }
+    };
+    window.addEventListener('task-updated', handleLocalTaskUpdate);
+    window.addEventListener('task-deleted', handleLocalTaskUpdate);
+
     return () => {
+      window.removeEventListener('task-updated', handleLocalTaskUpdate);
+      window.removeEventListener('task-deleted', handleLocalTaskUpdate);
       if (typeof cleanup === 'function') cleanup();
       else if (cleanup && typeof cleanup.close === 'function') cleanup.close();
     };
@@ -595,6 +641,24 @@ export const TicketDetailsPage = () => {
     ? `Passed to ${ticket.assignee?.full_name || ticket.assignee?.email || 'colleague'}`
     : (statusInfo.label || ticket.status);
 
+  const ticketProjectId = ticket.project?.id || ticket.project_id || null;
+  const ticketProjectName = ticket.project?.name || ticket.project?.title || null;
+  const rcaRecord = ticket.rca_record || null;
+  const rcaTrigger = rcaRecord?.root_cause || ticket.rca_trigger || null;
+  const rcaMitigation = rcaRecord?.immediate_mitigation || ticket.rca_mitigation || null;
+  const rcaActionItems =
+    (Array.isArray(rcaRecord?.preventative_actions) && rcaRecord.preventative_actions.length > 0
+      ? rcaRecord.preventative_actions.join('; ')
+      : null) ||
+    ticket.rca_action_items ||
+    null;
+  const hasRcaData = Boolean(rcaRecord || rcaTrigger || rcaMitigation || rcaActionItems);
+  const rcaStatusLabel = rcaRecord?.status
+    ? rcaRecord.status.replace(/_/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase())
+    : hasRcaData
+    ? 'Recorded'
+    : 'Not Recorded';
+
   return (
     <div className="flex flex-col w-full min-h-screen bg-canvas-main pb-space-2xl">
       {/* SLA Breach Ambient Warning Banner */}
@@ -791,10 +855,19 @@ export const TicketDetailsPage = () => {
                 <span>{displayStatusLabel}</span>
               </div>
 
-              {ticket.project && (
-                <span className="px-2 py-0.5 rounded-md bg-canvas-lavender text-text-secondary font-label-sm text-label-sm font-medium">
-                  {ticket.project.title || ticket.project.name}
-                </span>
+              {ticketProjectName && (
+                ticketProjectId ? (
+                  <Link
+                    to={`/workspace/projects/${ticketProjectId}/overview`}
+                    className="px-2 py-0.5 rounded-md bg-canvas-lavender text-text-secondary hover:text-primary font-label-sm text-label-sm font-medium transition-colors"
+                  >
+                    {ticketProjectName}
+                  </Link>
+                ) : (
+                  <span className="px-2 py-0.5 rounded-md bg-canvas-lavender text-text-secondary font-label-sm text-label-sm font-medium">
+                    {ticketProjectName}
+                  </span>
+                )
               )}
             </div>
 
@@ -1042,7 +1115,7 @@ export const TicketDetailsPage = () => {
                 </div>
                 <div className="flex items-center gap-3">
                   <span className="font-label-sm text-label-sm text-text-muted uppercase tracking-wider hidden sm:inline">
-                    {ticket.severity === 'blocker' ? 'Tier-1 P0 Agreement' : 'Standard Service Level'}
+                    {ticket.deadline ? 'SLA Target Active' : 'No SLA Target'}
                   </span>
                   <Link
                     to="/workspace/sla"
@@ -1072,17 +1145,17 @@ export const TicketDetailsPage = () => {
                   </div>
 
                   {/* Step 2: First Response Met */}
-                  <div className="flex flex-col space-y-1.5 p-3 rounded-lg bg-status-resolved/10">
+                  <div className={`flex flex-col space-y-1.5 p-3 rounded-lg ${ticket.first_response_at ? 'bg-status-resolved/10' : 'bg-canvas-lavender/80'}`}>
                     <div className="flex items-center justify-between">
-                      <span className="w-6 h-6 rounded-full bg-status-resolved text-white flex items-center justify-center font-label-sm text-label-sm">
-                        <span className="material-symbols-outlined text-sm">task_alt</span>
+                      <span className={`w-6 h-6 rounded-full ${ticket.first_response_at ? 'bg-status-resolved' : 'bg-outline'} text-white flex items-center justify-center font-label-sm text-label-sm`}>
+                        <span className="material-symbols-outlined text-sm">{ticket.first_response_at ? 'task_alt' : 'hourglass_empty'}</span>
                       </span>
-                      <span className="font-mono text-body-sm font-semibold text-status-resolved">
+                      <span className={`font-mono text-body-sm font-semibold ${ticket.first_response_at ? 'text-status-resolved' : 'text-text-secondary'}`}>
                         {ticket.first_response_at ? new Date(ticket.first_response_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : 'Pending'}
                       </span>
                     </div>
                     <p className="font-label-md text-label-md text-text-primary pt-1">First Response</p>
-                    <p className="font-body-sm text-body-sm text-status-resolved font-medium">
+                    <p className={`font-body-sm text-body-sm font-medium ${ticket.first_response_at ? 'text-status-resolved' : 'text-text-secondary'}`}>
                       {ticket.first_response_at ? 'Target Met' : 'Awaiting Triage'}
                     </p>
                   </div>
@@ -1094,12 +1167,12 @@ export const TicketDetailsPage = () => {
                         <span className="material-symbols-outlined text-sm">{isBreached ? 'alarm_off' : 'schedule'}</span>
                       </span>
                       <span className="font-mono text-body-sm font-semibold text-text-primary">
-                        {ticket.deadline ? new Date(ticket.deadline).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : 'Flexible'}
+                        {ticket.deadline ? new Date(ticket.deadline).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : 'Not set'}
                       </span>
                     </div>
                     <p className="font-label-md text-label-md text-text-primary pt-1">Resolution Target</p>
                     <p className="font-body-sm text-body-sm text-text-secondary">
-                      {ticket.deadline ? new Date(ticket.deadline).toLocaleDateString([], { month: 'short', day: 'numeric', year: 'numeric' }) : 'Expected cutoff'}
+                      {ticket.deadline ? new Date(ticket.deadline).toLocaleDateString([], { month: 'short', day: 'numeric', year: 'numeric' }) : 'No deadline set'}
                     </p>
                   </div>
 
@@ -1136,30 +1209,50 @@ export const TicketDetailsPage = () => {
                     <span className="font-body-sm text-body-sm text-text-muted">Distinct from informal triage chatter</span>
                   </div>
                 </div>
-                <span className="px-2 py-0.5 rounded-full bg-status-on-hold/15 text-status-on-hold font-label-sm text-label-sm font-semibold">
-                  Triage Active
+                <span
+                  className={`px-2 py-0.5 rounded-full font-label-sm text-label-sm font-semibold ${
+                    hasRcaData
+                      ? 'bg-status-on-hold/15 text-status-on-hold'
+                      : 'bg-canvas-lavender text-text-secondary'
+                  }`}
+                >
+                  {rcaStatusLabel}
                 </span>
               </div>
-              <div className="p-space-md rounded-xl bg-canvas-lavender/60 space-y-3 font-body-sm text-body-sm text-text-primary">
-                <div>
-                  <span className="font-label-md text-label-md text-text-primary font-bold">Trigger Event:</span>
-                  <p className="text-text-secondary mt-0.5">
-                    {ticket.rca_trigger || 'Awaiting initial technical investigation and root-cause verification.'}
-                  </p>
+              {hasRcaData ? (
+                <div className="p-space-md rounded-xl bg-canvas-lavender/60 space-y-3 font-body-sm text-body-sm text-text-primary">
+                  <div>
+                    <span className="font-label-md text-label-md text-text-primary font-bold">Trigger Event:</span>
+                    <p className="text-text-secondary mt-0.5">
+                      {rcaTrigger || 'Not recorded'}
+                    </p>
+                  </div>
+                  <div>
+                    <span className="font-label-md text-label-md text-text-primary font-bold">Mitigation in Flight:</span>
+                    <p className="text-text-secondary mt-0.5">
+                      {rcaMitigation || 'Not recorded'}
+                    </p>
+                  </div>
+                  <div>
+                    <span className="font-label-md text-label-md text-text-primary font-bold">Action Item Tracking:</span>
+                    <p className="text-text-secondary mt-0.5">
+                      {rcaActionItems || 'Not recorded'}
+                    </p>
+                  </div>
                 </div>
-                <div>
-                  <span className="font-label-md text-label-md text-text-primary font-bold">Mitigation in Flight:</span>
-                  <p className="text-text-secondary mt-0.5">
-                    {ticket.rca_mitigation || 'Standard remediation protocol in progress under current sprint.'}
+              ) : (
+                <div className="p-space-md rounded-xl bg-canvas-lavender/60 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 font-body-sm text-body-sm">
+                  <p className="text-text-secondary">
+                    No formal Root Cause Analysis (RCA) has been recorded for this ticket yet.
                   </p>
+                  <Link
+                    to="/workspace/rca"
+                    className="font-label-md text-label-md text-primary font-semibold hover:underline shrink-0"
+                  >
+                    Open RCA Workspace →
+                  </Link>
                 </div>
-                <div>
-                  <span className="font-label-md text-label-md text-text-primary font-bold">Action Item Tracking:</span>
-                  <p className="text-text-secondary mt-0.5">
-                    {ticket.rca_action_items || 'No linked corrective tasks registered yet.'}
-                  </p>
-                </div>
-              </div>
+              )}
             </div>
 
             {/* Handoff History Timeline */}
@@ -1230,10 +1323,10 @@ export const TicketDetailsPage = () => {
                   <span className="text-text-secondary">Reported By</span>
                   <div className="flex items-center gap-2">
                     <div className="w-6 h-6 rounded-full bg-secondary-container text-on-secondary-container flex items-center justify-center font-label-sm text-label-sm font-semibold">
-                      {ticket.reporter?.full_name ? ticket.reporter.full_name.slice(0, 2).toUpperCase() : 'RP'}
+                      {ticket.reporter?.full_name ? ticket.reporter.full_name.slice(0, 2).toUpperCase() : '?'}
                     </div>
                     <span className="font-label-md text-label-md text-text-primary">
-                      {ticket.reporter?.full_name || 'System Reporter'}
+                      {ticket.reporter?.full_name || 'Unknown'}
                     </span>
                   </div>
                 </div>
@@ -1252,11 +1345,20 @@ export const TicketDetailsPage = () => {
                 </div>
 
                 {/* Project */}
-                <div className="flex items-center justify-between">
-                  <span className="text-text-secondary">Project</span>
-                  <span className="font-label-md text-label-md text-primary font-semibold">
-                    {ticket.project?.title || ticket.project?.name || 'General Workspace'}
-                  </span>
+                <div className="flex items-center justify-between gap-3">
+                  <span className="text-text-secondary shrink-0">Project</span>
+                  {ticketProjectId && ticketProjectName ? (
+                    <Link
+                      to={`/workspace/projects/${ticketProjectId}/overview`}
+                      className="font-label-md text-label-md text-primary font-semibold hover:underline text-right truncate"
+                    >
+                      {ticketProjectName}
+                    </Link>
+                  ) : (
+                    <span className="font-label-md text-label-md text-text-muted italic text-right">
+                      {ticketProjectName || 'No project associated'}
+                    </span>
+                  )}
                 </div>
 
                 {/* Created Time */}
@@ -1271,7 +1373,11 @@ export const TicketDetailsPage = () => {
                 <div className="flex items-center justify-between">
                   <span className="text-text-secondary">Last Updated</span>
                   <span className="font-mono text-status-wip font-semibold">
-                    {ticket.updated_at ? new Date(ticket.updated_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : 'Just now'}
+                    {ticket.updated_at
+                      ? new Date(ticket.updated_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+                      : ticket.created_at
+                      ? new Date(ticket.created_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+                      : '—'}
                   </span>
                 </div>
 

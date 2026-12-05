@@ -52,6 +52,7 @@ from backend.app.models import (
     Task,
     TaskActivity,
     WorkspaceSetting,
+    RCARecord,
 )
 from backend.app.enums import TicketStatus
 from fastapi.responses import FileResponse
@@ -73,6 +74,7 @@ from backend.app.schemas import (
     TicketResumeRequest,
     TicketOwnerReassignRequest,
     TicketRead,
+    TicketRCASummary,
     TicketStats,
     CriticalIssuesResponse,
     CriticalIssuesKPI,
@@ -455,6 +457,7 @@ async def get_filtered_tickets_query(
             selectinload(Ticket.assigner),
             selectinload(Ticket.project),
             selectinload(Ticket.task).selectinload(Task.assignee),
+            selectinload(Ticket.task).selectinload(Task.project),
             selectinload(Ticket.comments).selectinload(TicketComment.author),
             selectinload(Ticket.comments).selectinload(TicketComment.attachments).selectinload(TicketAttachment.uploader),
             selectinload(Ticket.attachments).selectinload(TicketAttachment.uploader),
@@ -993,6 +996,7 @@ async def create_ticket(
             selectinload(Ticket.assigner),
             selectinload(Ticket.project),
             selectinload(Ticket.task).selectinload(Task.assignee),
+            selectinload(Ticket.task).selectinload(Task.project),
             selectinload(Ticket.comments).selectinload(TicketComment.author),
             selectinload(Ticket.comments).selectinload(TicketComment.attachments).selectinload(TicketAttachment.uploader),
             selectinload(Ticket.attachments).selectinload(TicketAttachment.uploader),
@@ -1044,6 +1048,7 @@ async def get_ticket_details(
             selectinload(Ticket.assigner),
             selectinload(Ticket.project),
             selectinload(Ticket.task).selectinload(Task.assignee),
+            selectinload(Ticket.task).selectinload(Task.project),
             selectinload(Ticket.comments).selectinload(TicketComment.author),
             selectinload(Ticket.comments).selectinload(TicketComment.attachments).selectinload(TicketAttachment.uploader),
             selectinload(Ticket.attachments).selectinload(TicketAttachment.uploader),
@@ -1056,7 +1061,35 @@ async def get_ticket_details(
     if not ticket or not ticket.project or ticket.project.organization_id != current_user.organization_id:
         raise HTTPException(status_code=404, detail="Ticket not found")
     await _enrich_and_notify_overdue_ack(db, [ticket], current_user.organization_id)
-    return ticket
+
+    rca_res = await db.execute(
+        select(RCARecord).where(
+            RCARecord.ticket_id == ticket.id,
+            RCARecord.organization_id == current_user.organization_id,
+        )
+    )
+    rca_rec = rca_res.scalars().first()
+    ticket_read = TicketRead.model_validate(ticket)
+    if rca_rec:
+        preventative: List[str] = []
+        try:
+            parsed_prev = json.loads(rca_rec.preventative_actions or "[]")
+            if isinstance(parsed_prev, list):
+                preventative = [str(item) for item in parsed_prev if item]
+        except Exception:
+            preventative = []
+        ticket_read.rca_record = TicketRCASummary(
+            id=rca_rec.id,
+            title=rca_rec.title,
+            status=rca_rec.status,
+            root_cause=rca_rec.root_cause,
+            immediate_mitigation=rca_rec.immediate_mitigation,
+            preventative_actions=preventative,
+            impact_summary=rca_rec.impact_summary,
+            approved_at=rca_rec.approved_at,
+            updated_at=rca_rec.updated_at,
+        )
+    return ticket_read
 
 
 @router.patch("/{ticket_id}", response_model=TicketRead)
@@ -1333,6 +1366,7 @@ async def update_ticket(
             selectinload(Ticket.assigner),
             selectinload(Ticket.project),
             selectinload(Ticket.task).selectinload(Task.assignee),
+            selectinload(Ticket.task).selectinload(Task.project),
             selectinload(Ticket.comments).selectinload(TicketComment.author),
             selectinload(Ticket.comments).selectinload(TicketComment.attachments).selectinload(TicketAttachment.uploader),
             selectinload(Ticket.attachments).selectinload(TicketAttachment.uploader),
@@ -2328,6 +2362,8 @@ async def change_ticket_status(
             selectinload(Ticket.reporter),
             selectinload(Ticket.assigner),
             selectinload(Ticket.project),
+            selectinload(Ticket.task).selectinload(Task.assignee),
+            selectinload(Ticket.task).selectinload(Task.project),
             selectinload(Ticket.comments).selectinload(TicketComment.author),
             selectinload(Ticket.comments).selectinload(TicketComment.attachments).selectinload(TicketAttachment.uploader),
             selectinload(Ticket.attachments).selectinload(TicketAttachment.uploader),
@@ -2408,6 +2444,8 @@ async def change_ticket_severity(
             selectinload(Ticket.reporter),
             selectinload(Ticket.assigner),
             selectinload(Ticket.project),
+            selectinload(Ticket.task).selectinload(Task.assignee),
+            selectinload(Ticket.task).selectinload(Task.project),
             selectinload(Ticket.comments).selectinload(TicketComment.author),
             selectinload(Ticket.comments).selectinload(TicketComment.attachments).selectinload(TicketAttachment.uploader),
             selectinload(Ticket.attachments).selectinload(TicketAttachment.uploader),
@@ -2509,6 +2547,8 @@ async def reassign_ticket(
             selectinload(Ticket.reporter),
             selectinload(Ticket.assigner),
             selectinload(Ticket.project),
+            selectinload(Ticket.task).selectinload(Task.assignee),
+            selectinload(Ticket.task).selectinload(Task.project),
             selectinload(Ticket.comments).selectinload(TicketComment.author),
             selectinload(Ticket.comments).selectinload(TicketComment.attachments).selectinload(TicketAttachment.uploader),
             selectinload(Ticket.attachments).selectinload(TicketAttachment.uploader),
@@ -2583,6 +2623,8 @@ async def change_ticket_deadline(
             selectinload(Ticket.reporter),
             selectinload(Ticket.assigner),
             selectinload(Ticket.project),
+            selectinload(Ticket.task).selectinload(Task.assignee),
+            selectinload(Ticket.task).selectinload(Task.project),
             selectinload(Ticket.comments).selectinload(TicketComment.author),
             selectinload(Ticket.comments).selectinload(TicketComment.attachments).selectinload(TicketAttachment.uploader),
             selectinload(Ticket.attachments).selectinload(TicketAttachment.uploader),
@@ -2778,6 +2820,8 @@ async def accept_ticket(
             selectinload(Ticket.reporter),
             selectinload(Ticket.assigner),
             selectinload(Ticket.project),
+            selectinload(Ticket.task).selectinload(Task.assignee),
+            selectinload(Ticket.task).selectinload(Task.project),
             selectinload(Ticket.comments).selectinload(TicketComment.author),
             selectinload(Ticket.comments).selectinload(TicketComment.attachments).selectinload(TicketAttachment.uploader),
             selectinload(Ticket.attachments).selectinload(TicketAttachment.uploader),
@@ -2956,6 +3000,8 @@ async def decline_ticket(
             selectinload(Ticket.reporter),
             selectinload(Ticket.assigner),
             selectinload(Ticket.project),
+            selectinload(Ticket.task).selectinload(Task.assignee),
+            selectinload(Ticket.task).selectinload(Task.project),
             selectinload(Ticket.comments).selectinload(TicketComment.author),
             selectinload(Ticket.comments).selectinload(TicketComment.attachments).selectinload(TicketAttachment.uploader),
             selectinload(Ticket.attachments).selectinload(TicketAttachment.uploader),
@@ -3204,6 +3250,8 @@ async def pass_ticket(
             selectinload(Ticket.reporter),
             selectinload(Ticket.assigner),
             selectinload(Ticket.project),
+            selectinload(Ticket.task).selectinload(Task.assignee),
+            selectinload(Ticket.task).selectinload(Task.project),
             selectinload(Ticket.comments).selectinload(TicketComment.author),
             selectinload(Ticket.comments).selectinload(TicketComment.attachments).selectinload(TicketAttachment.uploader),
             selectinload(Ticket.attachments).selectinload(TicketAttachment.uploader),
@@ -3343,6 +3391,8 @@ async def hold_ticket(
             selectinload(Ticket.reporter),
             selectinload(Ticket.assigner),
             selectinload(Ticket.project),
+            selectinload(Ticket.task).selectinload(Task.assignee),
+            selectinload(Ticket.task).selectinload(Task.project),
             selectinload(Ticket.comments).selectinload(TicketComment.author),
             selectinload(Ticket.comments).selectinload(TicketComment.attachments).selectinload(TicketAttachment.uploader),
             selectinload(Ticket.attachments).selectinload(TicketAttachment.uploader),
@@ -3465,6 +3515,8 @@ async def resume_ticket(
             selectinload(Ticket.reporter),
             selectinload(Ticket.assigner),
             selectinload(Ticket.project),
+            selectinload(Ticket.task).selectinload(Task.assignee),
+            selectinload(Ticket.task).selectinload(Task.project),
             selectinload(Ticket.comments).selectinload(TicketComment.author),
             selectinload(Ticket.comments).selectinload(TicketComment.attachments).selectinload(TicketAttachment.uploader),
             selectinload(Ticket.attachments).selectinload(TicketAttachment.uploader),
@@ -3623,6 +3675,8 @@ async def close_ticket(
             selectinload(Ticket.reporter),
             selectinload(Ticket.assigner),
             selectinload(Ticket.project),
+            selectinload(Ticket.task).selectinload(Task.assignee),
+            selectinload(Ticket.task).selectinload(Task.project),
             selectinload(Ticket.comments).selectinload(TicketComment.author),
             selectinload(Ticket.comments).selectinload(TicketComment.attachments).selectinload(TicketAttachment.uploader),
             selectinload(Ticket.attachments).selectinload(TicketAttachment.uploader),
@@ -3742,6 +3796,8 @@ async def reopen_ticket(
             selectinload(Ticket.reporter),
             selectinload(Ticket.assigner),
             selectinload(Ticket.project),
+            selectinload(Ticket.task).selectinload(Task.assignee),
+            selectinload(Ticket.task).selectinload(Task.project),
             selectinload(Ticket.comments).selectinload(TicketComment.author),
             selectinload(Ticket.comments).selectinload(TicketComment.attachments).selectinload(TicketAttachment.uploader),
             selectinload(Ticket.attachments).selectinload(TicketAttachment.uploader),
@@ -3975,6 +4031,8 @@ async def reassign_ticket_endpoint(
             selectinload(Ticket.reporter),
             selectinload(Ticket.assigner),
             selectinload(Ticket.project),
+            selectinload(Ticket.task).selectinload(Task.assignee),
+            selectinload(Ticket.task).selectinload(Task.project),
             selectinload(Ticket.comments).selectinload(TicketComment.author),
             selectinload(Ticket.comments).selectinload(TicketComment.attachments).selectinload(TicketAttachment.uploader),
             selectinload(Ticket.attachments).selectinload(TicketAttachment.uploader),
