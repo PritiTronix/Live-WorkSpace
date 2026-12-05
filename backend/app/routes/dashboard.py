@@ -16,7 +16,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fastapi import APIRouter, Depends, Query, WebSocket, WebSocketDisconnect, status, Response, HTTPException
 from pydantic import BaseModel
-from sqlalchemy import select, func, desc, or_, and_, distinct
+from sqlalchemy import select, func, desc, or_, and_, distinct, case
 from sqlalchemy.orm import selectinload
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -63,6 +63,9 @@ class DashboardMetrics(BaseModel):
     tasks_completion_rate: Optional[float] = None
     my_tasks: int = 0
     my_tasks_due_today: Optional[int] = None
+    my_tickets: int = 0
+    my_tickets_breached: int = 0
+    my_tickets_due_today: int = 0
     open_tickets: int = 0
     triage_count: Optional[int] = None
     work_in_progress: int = 0
@@ -353,6 +356,48 @@ async def get_dashboard_metrics(
     open_tickets = await get_open_tickets_count(db, org_id, eff_project_id, period_start, eff_department)
     work_in_progress = await get_work_in_progress_count(db, org_id, eff_project_id, period_start, eff_department)
 
+    # Aggregate 'My Tickets' stats scoped strictly to caller & organization:
+    # active (not resolved/closed), breached (deadline < now), and due today
+    my_tickets_conditions = [
+        Project.organization_id == org_id,
+        Ticket.assignee_id == current_user.id,
+        ~func.lower(Ticket.status).in_(["resolved", "closed"]),
+    ]
+    if eff_project_id:
+        my_tickets_conditions.append(Ticket.project_id == eff_project_id)
+    if period_start:
+        my_tickets_conditions.append(Ticket.created_at >= period_start)
+
+    my_tickets_stmt = (
+        select(
+            func.count(Ticket.id).label("total"),
+            func.count(
+                case((and_(Ticket.deadline.isnot(None), Ticket.deadline < now), 1))
+            ).label("breached"),
+            func.count(
+                case((
+                    and_(
+                        Ticket.deadline.isnot(None),
+                        Ticket.deadline >= today_start,
+                        Ticket.deadline < today_end,
+                    ),
+                    1,
+                ))
+            ).label("due_today"),
+        )
+        .join(Ticket.project)
+        .where(*my_tickets_conditions)
+    )
+    if eff_department:
+        my_tickets_stmt = my_tickets_stmt.join(User, Ticket.assignee_id == User.id).where(
+            User.organization_id == org_id,
+            User.department.ilike(eff_department.strip()),
+        )
+    my_tkt_row = (await db.execute(my_tickets_stmt)).one()
+    my_tickets = int(my_tkt_row.total or 0)
+    my_tickets_breached = int(my_tkt_row.breached or 0)
+    my_tickets_due_today = int(my_tkt_row.due_today or 0)
+
     # Load tasks and tickets collections for secondary calculations (active teams, SLA breaches)
     tasks_q = select(Task).where(Task.organization_id == org_id)
     if eff_project_id:
@@ -413,6 +458,9 @@ async def get_dashboard_metrics(
         tasks_completion_rate=tasks_completion_rate,
         my_tasks=my_tasks,
         my_tasks_due_today=my_tasks_due_today if my_tasks_due_today > 0 else None,
+        my_tickets=my_tickets,
+        my_tickets_breached=my_tickets_breached,
+        my_tickets_due_today=my_tickets_due_today,
         open_tickets=open_tickets,
         triage_count=triage_count if triage_count > 0 else None,
         work_in_progress=work_in_progress,

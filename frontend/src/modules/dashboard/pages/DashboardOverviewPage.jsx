@@ -36,6 +36,9 @@ export const DashboardOverviewPage = () => {
     tasks_completion_rate: null,
     my_tasks: 0,
     my_tasks_due_today: null,
+    my_tickets: 0,
+    my_tickets_breached: 0,
+    my_tickets_due_today: 0,
     open_tickets: 0,
     triage_count: null,
     work_in_progress: 0,
@@ -480,13 +483,13 @@ export const DashboardOverviewPage = () => {
         </div>
       </div>
 
-      {/* Row 1: Primary 4 Metric Stat Cards */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+      {/* Row 1: Primary 5 Metric Stat Cards */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-5 gap-4">
         {/* Total Projects */}
         <Link
           to={DASHBOARD_ROUTES.PROJECTS}
           aria-label={`Show ${metrics.total_projects} total ${metrics.total_projects === 1 ? 'project' : 'projects'}`}
-          className="flex flex-col gap-2 rounded-xl p-5 bg-surface-card border border-[#d5d0e6] shadow-sm hover:border-primary/50 hover:shadow-md transition-all cursor-pointer group focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+          className="min-w-0 flex flex-col gap-2 rounded-xl p-5 bg-surface-card border border-[#d5d0e6] shadow-sm hover:border-primary/50 hover:shadow-md transition-all cursor-pointer group focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
         >
           <span className="text-[#110e1b] text-sm font-medium leading-normal group-hover:text-primary transition-colors flex items-center justify-between">
             <span>Total Projects</span>
@@ -508,7 +511,7 @@ export const DashboardOverviewPage = () => {
         <Link
           to={DASHBOARD_ROUTES.TASKS}
           aria-label={`Show ${metrics.total_tasks} total ${metrics.total_tasks === 1 ? 'task' : 'tasks'}`}
-          className="flex flex-col gap-2 rounded-xl p-5 bg-surface-card border border-[#d5d0e6] shadow-sm hover:border-primary/50 hover:shadow-md transition-all cursor-pointer group focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+          className="min-w-0 flex flex-col gap-2 rounded-xl p-5 bg-surface-card border border-[#d5d0e6] shadow-sm hover:border-primary/50 hover:shadow-md transition-all cursor-pointer group focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
         >
           <span className="text-[#110e1b] text-sm font-medium leading-normal group-hover:text-primary transition-colors flex items-center justify-between">
             <span>Total Tasks</span>
@@ -530,7 +533,7 @@ export const DashboardOverviewPage = () => {
         <Link
           to={DASHBOARD_ROUTES.TASKS_MY}
           aria-label={`Show ${metrics.my_tasks} my ${metrics.my_tasks === 1 ? 'task' : 'tasks'}`}
-          className="flex flex-col gap-2 rounded-xl p-5 bg-surface-card border border-[#d5d0e6] shadow-sm hover:border-primary/50 hover:shadow-md transition-all cursor-pointer group focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+          className="min-w-0 flex flex-col gap-2 rounded-xl p-5 bg-surface-card border border-[#d5d0e6] shadow-sm hover:border-primary/50 hover:shadow-md transition-all cursor-pointer group focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
         >
           <span className="text-[#110e1b] text-sm font-medium leading-normal group-hover:text-primary transition-colors flex items-center justify-between">
             <span>My Tasks</span>
@@ -548,11 +551,37 @@ export const DashboardOverviewPage = () => {
           )}
         </Link>
 
+        {/* My Tickets */}
+        <Link
+          to={`${DASHBOARD_ROUTES.TICKETS}?assignee=me`}
+          aria-label={`Show ${metrics.my_tickets ?? 0} my ${(metrics.my_tickets ?? 0) === 1 ? 'ticket' : 'tickets'}`}
+          className="min-w-0 flex flex-col gap-2 rounded-xl p-5 bg-surface-card border border-[#d5d0e6] shadow-sm hover:border-primary/50 hover:shadow-md transition-all cursor-pointer group focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+        >
+          <span className="text-[#110e1b] text-sm font-medium leading-normal group-hover:text-primary transition-colors flex items-center justify-between">
+            <span>My Tickets</span>
+            <span className="material-symbols-outlined text-sm opacity-0 group-hover:opacity-100 transition-opacity">arrow_forward</span>
+          </span>
+          <span className="text-[#110e1b] tracking-tight text-3xl font-extrabold leading-tight font-['Plus_Jakarta_Sans']">
+            {metrics.my_tickets ?? 0}
+          </span>
+          {(metrics.my_tickets_breached ?? 0) > 0 ? (
+            <span className="text-severity-blocker text-xs font-semibold leading-normal">
+              {metrics.my_tickets_breached} breached
+            </span>
+          ) : (metrics.my_tickets_due_today ?? 0) > 0 ? (
+            <span className="text-[#5d4f96] text-xs font-medium leading-normal">
+              {metrics.my_tickets_due_today} due today
+            </span>
+          ) : (
+            <span className="text-xs text-transparent select-none">•</span>
+          )}
+        </Link>
+
         {/* Open Tickets */}
         <Link
           to={DASHBOARD_ROUTES.TICKETS_BY_STATUS(TICKET_STATUS_FILTER.OPEN)}
           aria-label={`Show ${metrics.open_tickets} open ${metrics.open_tickets === 1 ? 'ticket' : 'tickets'}`}
-          className="flex flex-col gap-2 rounded-xl p-5 bg-surface-card border border-[#d5d0e6] shadow-sm hover:border-primary/50 hover:shadow-md transition-all cursor-pointer group focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+          className="min-w-0 flex flex-col gap-2 rounded-xl p-5 bg-surface-card border border-[#d5d0e6] shadow-sm hover:border-primary/50 hover:shadow-md transition-all cursor-pointer group focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
         >
           <span className="text-[#110e1b] text-sm font-medium leading-normal group-hover:text-primary transition-colors flex items-center justify-between">
             <span>Open Tickets</span>

@@ -316,7 +316,7 @@ async def get_filtered_tickets_query(
 
     norm_status = normalize_ticket_status(status)
     if norm_status == "active":
-        query = query.where(Ticket.status.notin_(["resolved", "closed"]))
+        query = query.where(~func.lower(Ticket.status).in_(["resolved", "closed"]))
     elif norm_status in ("wip", "in_progress"):
         query = query.where(Ticket.status.in_(["wip", "in_progress", "inprogress", "in-progress"]))
     elif norm_status in ("on_hold",):
@@ -442,6 +442,7 @@ async def list_tickets(
     task_id: Optional[str] = Query(None, description="Filter by task ID"),
     severity: Optional[str] = Query(None, description="Filter by severity (blocker, critical, major, minor)"),
     status: Optional[str] = Query(None, description="Filter by status (open, wip, on_hold, resolved, closed)"),
+    assignee: Optional[str] = Query(None, description="Filter by assignee ('me' or user ID)"),
     assignee_id: Optional[str] = Query(None, description="Filter by assignee ID"),
     search: Optional[str] = Query(None, description="Search in title or ticket number"),
     sla: Optional[str] = Query(None, description="Filter by SLA status: breached"),
@@ -450,6 +451,56 @@ async def list_tickets(
     db: AsyncSession = Depends(get_db)
 ):
     """Screen 61: List tickets for dashboard table with filtering."""
+    resolved_assignee_id: Optional[str] = None
+    assignee_param = (assignee or "").strip()
+    assignee_id_param = (assignee_id or "").strip()
+
+    if assignee_param.lower() == "me" or assignee_id_param.lower() == "me":
+        # Never accept a client-supplied user ID to override 'me'
+        if (
+            assignee_id_param
+            and assignee_id_param.lower() not in ("all", "me")
+            and assignee_id_param != current_user.id
+        ):
+            raise HTTPException(
+                status_code=403,
+                detail="Cannot override 'me' assignee filter with another user ID",
+            )
+        if (
+            assignee_param
+            and assignee_param.lower() not in ("all", "me")
+            and assignee_param != current_user.id
+        ):
+            raise HTTPException(
+                status_code=403,
+                detail="Cannot override 'me' assignee filter with another user ID",
+            )
+        resolved_assignee_id = current_user.id
+    else:
+        explicit_assignee = assignee_param or assignee_id_param
+        if explicit_assignee and explicit_assignee.lower() != "all":
+            if explicit_assignee != current_user.id:
+                u_res = await db.execute(
+                    select(User)
+                    .outerjoin(Membership, Membership.user_id == User.id)
+                    .where(
+                        User.id == explicit_assignee,
+                        or_(
+                            User.organization_id == current_user.organization_id,
+                            and_(
+                                Membership.organization_id == current_user.organization_id,
+                                Membership.status == "active",
+                            ),
+                        ),
+                    )
+                )
+                if not u_res.scalars().first():
+                    raise HTTPException(
+                        status_code=403,
+                        detail="Assignee filter user does not belong to your organization",
+                    )
+            resolved_assignee_id = explicit_assignee
+
     return await get_filtered_tickets_query(
         db=db,
         organization_id=current_user.organization_id,
@@ -457,7 +508,7 @@ async def list_tickets(
         task_id=task_id,
         severity=severity,
         status=status,
-        assignee_id=assignee_id,
+        assignee_id=resolved_assignee_id,
         search=search,
         sla=sla,
         sla_status=sla_status,
