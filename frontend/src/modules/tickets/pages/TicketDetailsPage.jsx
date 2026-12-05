@@ -12,6 +12,17 @@ import { HoldTicketModal } from '../components/HoldTicketModal';
 import { CloseTicketModal } from '../components/CloseTicketModal';
 import { ReopenTicketModal } from '../components/ReopenTicketModal';
 import { RelatedTaskCard } from '../components/RelatedTaskCard';
+import { Modal } from '../../../components/common/Modal';
+
+const formatAwaitingDuration = (totalSeconds) => {
+  const secs = Math.max(0, Math.floor(Number(totalSeconds) || 0));
+  const hrs = Math.floor(secs / 3600);
+  const mins = Math.floor((secs % 3600) / 60);
+  const remSecs = secs % 60;
+  if (hrs > 0) return `${hrs}h ${String(mins).padStart(2, '0')}m`;
+  if (mins > 0) return `${mins}m ${String(remSecs).padStart(2, '0')}s`;
+  return `${remSecs}s`;
+};
 
 export const TicketDetailsPage = () => {
   const { id } = useParams();
@@ -34,6 +45,11 @@ export const TicketDetailsPage = () => {
   const [isCloseModalOpen, setIsCloseModalOpen] = useState(false);
   const [isVerifyCloseModalOpen, setIsVerifyCloseModalOpen] = useState(false);
   const [isReopenModalOpen, setIsReopenModalOpen] = useState(false);
+  const [isDeclineModalOpen, setIsDeclineModalOpen] = useState(false);
+  const [declineReason, setDeclineReason] = useState('');
+  const [declineSubmitting, setDeclineSubmitting] = useState(false);
+  const [declineError, setDeclineError] = useState(null);
+  const [nowTick, setNowTick] = useState(() => Date.now());
   const [actionError, setActionError] = useState(null);
   const [isAccepting, setIsAccepting] = useState(false);
 
@@ -109,6 +125,10 @@ export const TicketDetailsPage = () => {
           'attachment_added',
           'attachment_deleted',
           'ticket_handoff',
+          'ticket_assigned',
+          'ticket_accepted',
+          'ticket_declined',
+          'ticket_ack_overdue',
           'ticket_comment_added',
           'comment_added',
         ];
@@ -125,6 +145,16 @@ export const TicketDetailsPage = () => {
       else if (cleanup && typeof cleanup.close === 'function') cleanup.close();
     };
   }, [id, fetchTicket]);
+
+  // Running clock for pending acknowledgment banner
+  useEffect(() => {
+    if ((ticket?.ack_status || '').toLowerCase() !== 'pending') return undefined;
+    setNowTick(Date.now());
+    const timer = setInterval(() => {
+      setNowTick(Date.now());
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [ticket?.ack_status, ticket?.assigned_at]);
 
   // Action: Accept Ticket
   const handleAcceptTicket = async () => {
@@ -160,6 +190,47 @@ export const TicketDetailsPage = () => {
     } finally {
       isAcceptingRef.current = false;
       setIsAccepting(false);
+    }
+  };
+
+  // Action: Decline Pending Handover / Assignment
+  const handleOpenDeclineModal = () => {
+    setDeclineReason('');
+    setDeclineError(null);
+    setIsDeclineModalOpen(true);
+  };
+
+  const handleDeclineSubmit = async (e) => {
+    e.preventDefault();
+    const trimmed = declineReason.trim();
+    if (trimmed.length < 3 || trimmed.length > 300) {
+      setDeclineError('Decline reason must be between 3 and 300 characters.');
+      return;
+    }
+    setDeclineSubmitting(true);
+    setDeclineError(null);
+    setActionError(null);
+    try {
+      const updated = await ticketsService.declineTicket(id, {
+        reason: trimmed,
+        version: ticket?.version ?? 0,
+      });
+      setTicket(updated);
+      setIsDeclineModalOpen(false);
+      setDeclineReason('');
+      await fetchTicket();
+    } catch (err) {
+      console.error('Decline ticket error:', err);
+      const errMsg =
+        err.response?.data?.error?.message ||
+        err.response?.data?.detail?.message ||
+        err.response?.data?.detail ||
+        err.message ||
+        'Failed to decline ticket.';
+      setDeclineError(typeof errMsg === 'string' ? errMsg : 'Failed to decline ticket.');
+      await fetchTicket();
+    } finally {
+      setDeclineSubmitting(false);
     }
   };
 
@@ -236,6 +307,38 @@ export const TicketDetailsPage = () => {
   const currentStatus = (ticket?.status || 'open').toLowerCase();
   const isAssignee = ticket?.assignee_id === currentUserId;
   const isUnassigned = !ticket?.assignee_id;
+  const ackStatus = (ticket?.ack_status || 'accepted').toLowerCase();
+  const ackIsPending =
+    ackStatus === 'pending' &&
+    Boolean(ticket?.assignee_id) &&
+    !['resolved', 'closed'].includes(currentStatus);
+
+  const awaitingSecondsLive = useMemo(() => {
+    if (!ackIsPending) return 0;
+    if (ticket?.assigned_at) {
+      const startedMs = new Date(ticket.assigned_at).getTime();
+      if (!Number.isNaN(startedMs)) {
+        return Math.max(0, Math.floor((nowTick - startedMs) / 1000));
+      }
+    }
+    return ticket?.awaiting_seconds ?? 0;
+  }, [ackIsPending, ticket?.assigned_at, ticket?.awaiting_seconds, nowTick]);
+
+  const ackIsOverdue = Boolean(
+    ackIsPending &&
+      (ticket?.is_overdue ||
+        (ticket?.ack_limit_minutes != null && awaitingSecondsLive >= ticket.ack_limit_minutes * 60))
+  );
+
+  const assignedSinceLabel = useMemo(() => {
+    if (!ticket?.assigned_at) return '';
+    return new Date(ticket.assigned_at).toLocaleString([], {
+      month: 'short',
+      day: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+  }, [ticket?.assigned_at]);
   const canEditTicket = Boolean(
     currentUser && (
       isOwner ||
@@ -278,9 +381,17 @@ export const TicketDetailsPage = () => {
       acceptDisabledReason = `Passed to ${ticket?.assignee?.full_name || 'another colleague'}. Only the recipient can accept this ticket.`;
     }
   } else if (currentStatus === 'in_progress' || currentStatus === 'wip') {
-    acceptDisabledReason = 'Ticket is already in progress.';
+    if (ackIsPending && isAssignee) {
+      acceptEnabled = true;
+    } else {
+      acceptDisabledReason = 'Ticket is already in progress.';
+    }
   } else if (currentStatus === 'on_hold') {
-    acceptDisabledReason = 'Ticket is currently on hold. Resume work to proceed.';
+    if (ackIsPending && isAssignee) {
+      acceptEnabled = true;
+    } else {
+      acceptDisabledReason = 'Ticket is currently on hold. Resume work to proceed.';
+    }
   } else if (currentStatus === 'closed') {
     acceptDisabledReason = 'Closed tickets cannot be accepted.';
   } else if (currentStatus === 'resolved') {
@@ -531,6 +642,102 @@ export const TicketDetailsPage = () => {
 
       {/* Primary Workspace Content */}
       <div className="p-space-lg max-w-7xl w-full mx-auto space-y-space-lg">
+        {/* Pending Acknowledgment Banner */}
+        {ackIsPending && (
+          <div
+            role="status"
+            aria-live="polite"
+            className={`p-4 rounded-xl shadow-sm border flex flex-col sm:flex-row sm:items-center justify-between gap-4 ${
+              ackIsOverdue
+                ? 'bg-severity-blocker/10 border-severity-blocker/30'
+                : 'bg-amber-500/10 border-amber-500/30'
+            }`}
+          >
+            <div className="flex items-start gap-3 min-w-0">
+              <div
+                className={`w-9 h-9 rounded-lg flex items-center justify-center shrink-0 ${
+                  ackIsOverdue
+                    ? 'bg-severity-blocker text-on-error'
+                    : 'bg-amber-500/20 text-amber-700 dark:text-amber-300'
+                }`}
+              >
+                <span className="material-symbols-outlined text-lg">
+                  {ackIsOverdue ? 'schedule' : 'hourglass_top'}
+                </span>
+              </div>
+              <div className="min-w-0">
+                {isAssignee ? (
+                  <>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <p className="font-label-lg text-label-lg font-bold text-text-primary">
+                        Acknowledgment Required
+                      </p>
+                      {ackIsOverdue && (
+                        <span className="px-2 py-0.5 rounded-full bg-severity-blocker text-on-error font-label-sm text-label-sm font-bold uppercase">
+                          Overdue
+                        </span>
+                      )}
+                    </div>
+                    <p className="font-body-sm text-body-sm text-text-secondary mt-0.5">
+                      {ticket.assigner?.full_name || ticket.assigner?.email
+                        ? `Assigned by ${ticket.assigner.full_name || ticket.assigner.email} · `
+                        : ''}
+                      Awaiting for{' '}
+                      <span className="font-mono font-semibold text-text-primary">
+                        {formatAwaitingDuration(awaitingSecondsLive)}
+                      </span>
+                      {ticket.ack_limit_minutes != null ? ` (limit: ${ticket.ack_limit_minutes}m)` : ''}
+                    </p>
+                  </>
+                ) : (
+                  <>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <p className="font-label-lg text-label-lg font-bold text-text-primary">
+                        {assignedSinceLabel
+                          ? `Awaiting acknowledgment since ${assignedSinceLabel}`
+                          : 'Awaiting acknowledgment'}
+                      </p>
+                      {ackIsOverdue && (
+                        <span className="px-2 py-0.5 rounded-full bg-severity-blocker text-on-error font-label-sm text-label-sm font-bold uppercase">
+                          Overdue
+                        </span>
+                      )}
+                    </div>
+                    <p className="font-body-sm text-body-sm text-text-secondary mt-0.5">
+                      Assigned to {ticket.assignee?.full_name || ticket.assignee?.email || 'assignee'} · Elapsed:{' '}
+                      <span className="font-mono font-semibold text-text-primary">
+                        {formatAwaitingDuration(awaitingSecondsLive)}
+                      </span>
+                    </p>
+                  </>
+                )}
+              </div>
+            </div>
+
+            {isAssignee && (
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={handleOpenDeclineModal}
+                  disabled={isAccepting}
+                  className="h-9 px-3.5 rounded-lg border border-severity-blocker/40 bg-surface-card hover:bg-severity-blocker/10 text-severity-blocker font-label-md text-label-md font-semibold transition-colors disabled:opacity-50"
+                >
+                  Decline
+                </button>
+                <button
+                  type="button"
+                  onClick={handleAcceptTicket}
+                  disabled={isAccepting}
+                  className="h-9 px-4 rounded-lg bg-btn-primary hover:bg-btn-primary-hover text-on-primary font-label-md text-label-md font-semibold shadow-sm transition-colors flex items-center gap-1.5 disabled:opacity-60"
+                >
+                  <span className="material-symbols-outlined text-base">check_circle</span>
+                  <span>{isAccepting ? 'Accepting...' : 'Accept'}</span>
+                </button>
+              </div>
+            )}
+          </div>
+        )}
+
         {/* Error Notification Banner (Handles 403 & 409) */}
         {actionError && (
           <div
@@ -1229,6 +1436,86 @@ export const TicketDetailsPage = () => {
           fetchTicket();
         }}
       />
+
+      {/* Decline Ticket Handover Modal */}
+      <Modal
+        isOpen={isDeclineModalOpen}
+        onClose={() => {
+          if (!declineSubmitting) {
+            setIsDeclineModalOpen(false);
+            setDeclineError(null);
+          }
+        }}
+        title="Decline Ticket Handover"
+        size="md"
+      >
+        <form onSubmit={handleDeclineSubmit} className="space-y-4">
+          <p className="font-body-sm text-body-sm text-text-secondary">
+            Declining returns this ticket to{' '}
+            <span className="font-semibold text-text-primary">
+              {ticket.assigner?.full_name || ticket.assigner?.email || 'unassigned'}
+            </span>{' '}
+            and logs your reason in the ticket history.
+          </p>
+
+          {declineError && (
+            <div
+              role="alert"
+              className="p-3 rounded-lg bg-error-container text-on-error-container text-xs border border-severity-blocker/30"
+            >
+              {declineError}
+            </div>
+          )}
+
+          <div>
+            <div className="flex items-center justify-between mb-1.5">
+              <label
+                htmlFor="decline-reason-input"
+                className="font-label-md text-label-md text-text-primary font-semibold"
+              >
+                Reason for declining <span className="text-severity-blocker">*</span>
+              </label>
+              <span className="font-mono text-xs text-text-muted">
+                {declineReason.trim().length}/300
+              </span>
+            </div>
+            <textarea
+              id="decline-reason-input"
+              rows={4}
+              maxLength={300}
+              required
+              value={declineReason}
+              onChange={(e) => {
+                setDeclineReason(e.target.value);
+                if (declineError) setDeclineError(null);
+              }}
+              placeholder="Explain why you cannot take ownership of this ticket (3 to 300 characters)..."
+              className="w-full rounded-lg border border-border-subtle bg-canvas-main p-3 font-body-sm text-body-sm text-text-primary placeholder:text-text-muted outline-none focus:border-primary"
+            />
+          </div>
+
+          <div className="flex items-center justify-end gap-2 pt-2">
+            <button
+              type="button"
+              disabled={declineSubmitting}
+              onClick={() => {
+                setIsDeclineModalOpen(false);
+                setDeclineError(null);
+              }}
+              className="h-9 px-4 rounded-lg border border-border-subtle bg-surface-card hover:bg-canvas-lavender text-text-primary font-label-md text-label-md transition-colors disabled:opacity-50"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={declineSubmitting || declineReason.trim().length < 3}
+              className="h-9 px-4 rounded-lg bg-severity-blocker hover:opacity-90 text-on-error font-label-md text-label-md font-semibold transition-opacity disabled:opacity-50"
+            >
+              {declineSubmitting ? 'Declining...' : 'Confirm Decline'}
+            </button>
+          </div>
+        </form>
+      </Modal>
     </div>
   );
 };

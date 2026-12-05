@@ -157,6 +157,11 @@ export const ticketsService = {
     return res.data;
   },
 
+  declineTicket: async (ticketId, data) => {
+    const res = await apiClient.post(`/tickets/${ticketId}/decline`, data);
+    return res.data;
+  },
+
   passTicket: async (ticketId, data) => {
     const res = await apiClient.post(`/tickets/${ticketId}/pass`, data);
     return res.data;

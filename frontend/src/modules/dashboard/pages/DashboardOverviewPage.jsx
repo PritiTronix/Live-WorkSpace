@@ -39,6 +39,7 @@ export const DashboardOverviewPage = () => {
     my_tickets: 0,
     my_tickets_breached: 0,
     my_tickets_due_today: 0,
+    my_tickets_pending_ack: 0,
     open_tickets: 0,
     triage_count: null,
     work_in_progress: 0,
@@ -564,14 +565,24 @@ export const DashboardOverviewPage = () => {
           <span className="text-[#110e1b] tracking-tight text-3xl font-extrabold leading-tight font-['Plus_Jakarta_Sans']">
             {metrics.my_tickets ?? 0}
           </span>
-          {(metrics.my_tickets_breached ?? 0) > 0 ? (
-            <span className="text-severity-blocker text-xs font-semibold leading-normal">
-              {metrics.my_tickets_breached} breached
-            </span>
-          ) : (metrics.my_tickets_due_today ?? 0) > 0 ? (
-            <span className="text-[#5d4f96] text-xs font-medium leading-normal">
-              {metrics.my_tickets_due_today} due today
-            </span>
+          {(metrics.my_tickets_pending_ack ?? 0) > 0 || (metrics.my_tickets_breached ?? 0) > 0 || (metrics.my_tickets_due_today ?? 0) > 0 ? (
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs leading-normal">
+              {(metrics.my_tickets_pending_ack ?? 0) > 0 && (
+                <span className="text-severity-critical font-semibold">
+                  {metrics.my_tickets_pending_ack} awaiting acknowledgment
+                </span>
+              )}
+              {(metrics.my_tickets_breached ?? 0) > 0 && (
+                <span className="text-severity-blocker font-semibold">
+                  {metrics.my_tickets_breached} breached
+                </span>
+              )}
+              {(metrics.my_tickets_due_today ?? 0) > 0 && (
+                <span className="text-[#5d4f96] font-medium">
+                  {metrics.my_tickets_due_today} due today
+                </span>
+              )}
+            </div>
           ) : (
             <span className="text-xs text-transparent select-none">•</span>
           )}

@@ -16,6 +16,7 @@ export const useTickets = ({
   initialStatus = 'all',
   initialSla = 'all',
   initialTaskId = 'all',
+  initialAck = 'all',
   autoConnectWs = true,
 } = {}) => {
   const [search, setSearch] = useState(initialSearch);
@@ -23,6 +24,7 @@ export const useTickets = ({
   const [statusFilter, setStatusFilter] = useState(initialStatus);
   const [slaFilter, setSlaFilter] = useState(initialSla);
   const [taskFilter, setTaskFilter] = useState(initialTaskId);
+  const [ackFilter, setAckFilter] = useState(initialAck);
 
   const [tickets, setTickets] = useState([]);
   const [stats, setStats] = useState(null);
@@ -50,6 +52,7 @@ export const useTickets = ({
       if (statusFilter !== 'all') params.status = statusFilter.toLowerCase();
       if (slaFilter !== 'all') params.sla = slaFilter.toLowerCase();
       if (taskFilter && taskFilter !== 'all') params.task_id = taskFilter;
+      if (ackFilter && ackFilter !== 'all') params.ack = ackFilter.toLowerCase();
 
       const [statsData, ticketsData] = await Promise.all([
         ticketsService.getStats().catch((err) => {
@@ -85,7 +88,7 @@ export const useTickets = ({
       setLoading(false);
       setIsRetrying(false);
     }
-  }, [search, severityFilter, statusFilter, slaFilter, taskFilter]);
+  }, [search, severityFilter, statusFilter, slaFilter, taskFilter, ackFilter]);
 
   useEffect(() => {
     fetchTicketsData();
@@ -277,6 +280,7 @@ export const useTickets = ({
     setStatusFilter('all');
     setSlaFilter('all');
     setTaskFilter('all');
+    setAckFilter('all');
   }, []);
 
   return {
@@ -300,6 +304,8 @@ export const useTickets = ({
     setSlaFilter,
     taskFilter,
     setTaskFilter,
+    ackFilter,
+    setAckFilter,
     hasResolvedTickets,
     updateTicketStatus,
     fetchTicketsData,

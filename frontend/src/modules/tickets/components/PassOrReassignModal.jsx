@@ -50,42 +50,42 @@ export const PassOrReassignModal = ({
   const fetchMembers = useCallback(async () => {
     setLoadingMembers(true);
     setLocalError(null);
+    const projectId = latestTicketRef.current?.project_id || ticket?.project_id;
     try {
-      let data = await membersService.listMembers();
-      let list = Array.isArray(data) ? data : (data?.users || data?.items || data?.members || data?.data || []);
-      if (!list || list.length === 0) {
-        try {
-          const fallbackData = await projectsService.getUsers();
-          const fallbackList = Array.isArray(fallbackData)
-            ? fallbackData
-            : (fallbackData?.users || fallbackData?.items || fallbackData?.members || fallbackData?.data || []);
-          if (fallbackList && fallbackList.length > 0) {
-            list = fallbackList;
-          }
-        } catch {
-          // keep original list
+      let rawList = [];
+      if (projectId) {
+        const data = await projectsService.getProjectMembers(projectId);
+        const membersArray = Array.isArray(data) ? data : (data?.members || data?.items || data?.users || data?.data || []);
+        rawList = membersArray
+          .map((m) => {
+            const u = m?.user || m;
+            if (!u || !u.id) return null;
+            return {
+              ...u,
+              role: u.role || m.role,
+            };
+          })
+          .filter(Boolean);
+      } else {
+        const data = await membersService.listMembers();
+        rawList = Array.isArray(data) ? data : (data?.users || data?.items || data?.members || data?.data || []);
+      }
+
+      const uniqueMap = new Map();
+      for (const member of rawList) {
+        if (member?.id && !uniqueMap.has(member.id)) {
+          uniqueMap.set(member.id, member);
         }
       }
-      setMembers(list);
+      setMembers(Array.from(uniqueMap.values()));
     } catch (err) {
-      console.error('Failed to load members via membersService, trying fallback:', err);
-      try {
-        const fallbackData = await projectsService.getUsers();
-        const fallbackList = Array.isArray(fallbackData)
-          ? fallbackData
-          : (fallbackData?.users || fallbackData?.items || fallbackData?.members || fallbackData?.data || []);
-        if (fallbackList && fallbackList.length > 0) {
-          setMembers(fallbackList);
-          return;
-        }
-      } catch (fbErr) {
-        console.error('Fallback member fetch also failed:', fbErr);
-      }
-      setLocalError('Failed to load active organization members.');
+      console.error('Failed to load project members:', err);
+      setLocalError(projectId ? 'Failed to load members of this ticket project.' : 'Failed to load active organization members.');
+      setMembers([]);
     } finally {
       setLoadingMembers(false);
     }
-  }, []);
+  }, [ticket?.project_id]);
 
   // Reset modal state only when opening from closed state or when ticket ID changes
   useEffect(() => {

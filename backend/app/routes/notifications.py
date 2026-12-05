@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import json
 from datetime import datetime, timezone
-from typing import List, Optional
+from typing import List, Optional, Sequence, Tuple
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Query, WebSocket, WebSocketDisconnect, status
@@ -22,6 +22,89 @@ from backend.app.models import Notification, User, Membership, Ticket, Project
 from backend.app.core.websockets import ws_manager, authenticate_ws
 
 router = APIRouter()
+
+INBOX_NOTIFICATION_TYPES = (
+    "ticket_assigned",
+    "ticket_accepted",
+    "ticket_declined",
+    "ticket_ack_overdue",
+    "mention",
+    "comment",
+)
+
+
+def create_in_app_notifications(
+    db: AsyncSession,
+    *,
+    organization_id: str,
+    recipient_ids: Sequence[Optional[str]],
+    notif_type: str,
+    title: str,
+    body: str,
+    actor_id: Optional[str] = None,
+    target_id: Optional[str] = None,
+    target_type: Optional[str] = "ticket",
+    target_route: Optional[str] = None,
+    exclude_actor: bool = True,
+) -> List[Tuple[str, dict]]:
+    """
+    Create persistent in-app Notification rows and return (user_id, ws_payload) tuples
+    for live WebSocket delivery after the caller commits.
+    """
+    now = datetime.now(timezone.utc)
+    clean_type = (notif_type or "system").strip().lower()
+    seen = set()
+    ws_events: List[Tuple[str, dict]] = []
+
+    for uid in recipient_ids:
+        if not uid or uid in seen:
+            continue
+        if exclude_actor and actor_id and uid == actor_id:
+            continue
+        seen.add(uid)
+        notif_id = str(uuid4())
+        notif = Notification(
+            id=notif_id,
+            user_id=uid,
+            organization_id=organization_id,
+            type=clean_type,
+            title=title,
+            body=body,
+            actor_id=actor_id,
+            target_id=target_id,
+            target_type=target_type,
+            target_route=target_route,
+            created_at=now,
+        )
+        db.add(notif)
+        ws_events.append((
+            uid,
+            {
+                "event": "new_notification",
+                "notification": {
+                    "id": notif_id,
+                    "type": clean_type,
+                    "title": title,
+                    "body": body,
+                    "is_read": False,
+                    "created_at": now.isoformat(),
+                    "target_id": target_id,
+                    "target_type": target_type,
+                    "target_route": target_route,
+                },
+            },
+        ))
+
+    return ws_events
+
+
+async def broadcast_notification_events(ws_events: Sequence[Tuple[str, dict]]) -> None:
+    """Broadcast prepared notification payloads over active per-user WebSocket connections."""
+    for uid, payload in ws_events:
+        try:
+            await ws_manager.broadcast_to_user(uid, payload)
+        except Exception:
+            pass
 
 
 def _get_user_org_id(user: User) -> Optional[str]:
@@ -155,7 +238,7 @@ async def list_notifications(
     if unread_only:
         base_filter.append(Notification.is_read.is_(False))
     if inbox_only:
-        base_filter.append(Notification.type.in_(["ticket_assigned", "mention", "comment"]))
+        base_filter.append(Notification.type.in_(INBOX_NOTIFICATION_TYPES))
     if type and type.lower() != "all":
         base_filter.append(Notification.type == type.lower())
 
@@ -171,7 +254,7 @@ async def list_notifications(
         Notification.is_read.is_(False),
     ]
     if inbox_only:
-        unread_filter.append(Notification.type.in_(["ticket_assigned", "mention", "comment"]))
+        unread_filter.append(Notification.type.in_(INBOX_NOTIFICATION_TYPES))
     if type and type.lower() != "all":
         unread_filter.append(Notification.type == type.lower())
 
@@ -279,7 +362,7 @@ async def get_inbox_count(
         Notification.user_id == current_user.id,
         Notification.organization_id == user_org_id,
         Notification.is_read.is_(False),
-        Notification.type.in_(["ticket_assigned", "mention", "comment"])
+        Notification.type.in_(INBOX_NOTIFICATION_TYPES)
     )
     res = await db.execute(inbox_q)
     count = res.scalar() or 0

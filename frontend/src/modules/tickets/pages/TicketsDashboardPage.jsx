@@ -25,6 +25,7 @@ export const TicketsDashboardPage = () => {
   const urlStatus = searchParams.get('status') || 'all';
   const urlSeverity = searchParams.get('severity') || 'all';
   const urlTaskId = searchParams.get('task_id') || 'all';
+  const urlAck = (searchParams.get('ack') || 'all').toLowerCase();
   const urlSearch = searchParams.get('search') || '';
 
   const [assigneeFilter, setAssigneeFilter] = useState(urlAssignee);
@@ -49,6 +50,8 @@ export const TicketsDashboardPage = () => {
     setSlaFilter,
     taskFilter,
     setTaskFilter,
+    ackFilter,
+    setAckFilter,
     hasResolvedTickets,
     refetch,
   } = useTickets({
@@ -57,6 +60,7 @@ export const TicketsDashboardPage = () => {
     initialStatus: urlStatus,
     initialSla: urlSla,
     initialTaskId: urlTaskId,
+    initialAck: urlAck,
   });
 
   // Modal & Workspace Tasks for filter
@@ -100,6 +104,8 @@ export const TicketsDashboardPage = () => {
     if (sev !== severityFilter) setSeverityFilter(sev);
     const tk = searchParams.get('task_id') || 'all';
     if (tk !== taskFilter) setTaskFilter(tk);
+    const ak = (searchParams.get('ack') || 'all').toLowerCase();
+    if (ak !== ackFilter) setAckFilter(ak);
     const q = searchParams.get('search') || '';
     if (q !== search) setSearch(q);
   }, [searchParams]);
@@ -119,6 +125,7 @@ export const TicketsDashboardPage = () => {
       if (severityFilter !== 'all') params.severity = severityFilter.toLowerCase();
       if (slaFilter !== 'all') params.sla = slaFilter.toLowerCase();
       if (taskFilter && taskFilter !== 'all') params.task_id = taskFilter;
+      if (ackFilter && ackFilter !== 'all') params.ack = ackFilter.toLowerCase();
 
       const data = await ticketsService.getTickets(params);
       const items = Array.isArray(data) ? data : (data?.items || []);
@@ -130,7 +137,7 @@ export const TicketsDashboardPage = () => {
     } finally {
       setMyAssignedLoading(false);
     }
-  }, [isMyTicketsFilter, search, severityFilter, statusFilter, slaFilter, taskFilter]);
+  }, [isMyTicketsFilter, search, severityFilter, statusFilter, slaFilter, taskFilter, ackFilter]);
 
   useEffect(() => {
     if (isMyTicketsFilter) {
@@ -178,6 +185,11 @@ export const TicketsDashboardPage = () => {
     updateUrlParams({ task_id: val });
   };
 
+  const handleAckChange = (val) => {
+    setAckFilter(val);
+    updateUrlParams({ ack: val });
+  };
+
   return (
     <div className="p-space-lg max-w-7xl mx-auto w-full space-y-space-lg">
       {/* View Switcher Header & Toolbar */}
@@ -190,6 +202,8 @@ export const TicketsDashboardPage = () => {
         onStatusChange={handleStatusChange}
         taskFilter={taskFilter}
         onTaskChange={handleTaskChange}
+        ackFilter={ackFilter}
+        onAckChange={handleAckChange}
         tasks={tasks}
         onOpenCreateModal={() => setShowCreateModal(true)}
         isWsConnected={isWsConnected}
@@ -449,7 +463,7 @@ export const TicketsDashboardPage = () => {
       </div>
 
       {/* Active Filter Chips Bar */}
-      {(isMyTicketsFilter || slaFilter === 'breached' || statusFilter !== 'all' || severityFilter !== 'all' || taskFilter !== 'all' || search.trim() !== '') && (
+      {(isMyTicketsFilter || ackFilter !== 'all' || slaFilter === 'breached' || statusFilter !== 'all' || severityFilter !== 'all' || taskFilter !== 'all' || search.trim() !== '') && (
         <div className="flex flex-wrap items-center gap-2 pt-1" role="region" aria-label="Active Filters">
           <span className="font-label-sm text-label-sm text-text-muted">Active Filters:</span>
 
@@ -465,6 +479,28 @@ export const TicketsDashboardPage = () => {
                 }}
                 className="hover:bg-primary/20 rounded-full p-0.5 ml-0.5 transition-colors flex items-center justify-center cursor-pointer"
                 aria-label="Remove Assigned to me filter"
+              >
+                <span className="material-symbols-outlined text-xs">close</span>
+              </button>
+            </span>
+          )}
+
+          {ackFilter !== 'all' && (
+            <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/30 shadow-xs">
+              <span className="material-symbols-outlined text-sm">hourglass_top</span>
+              <span>
+                {ackFilter === 'pending'
+                  ? 'Awaiting acknowledgment'
+                  : `Acknowledgment: ${ackFilter}`}
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  setAckFilter('all');
+                  updateUrlParams({ ack: 'all' });
+                }}
+                className="hover:bg-amber-500/20 rounded-full p-0.5 ml-0.5 transition-colors flex items-center justify-center cursor-pointer"
+                aria-label="Remove Awaiting acknowledgment filter"
               >
                 <span className="material-symbols-outlined text-xs">close</span>
               </button>
@@ -564,12 +600,13 @@ export const TicketsDashboardPage = () => {
             type="button"
             onClick={() => {
               setAssigneeFilter('all');
+              setAckFilter('all');
               setSlaFilter('all');
               setStatusFilter('all');
               setSeverityFilter('all');
               setTaskFilter('all');
               setSearch('');
-              updateUrlParams({ assignee: 'all', sla: 'all', status: 'all', severity: 'all', task_id: 'all', search: '' });
+              updateUrlParams({ assignee: 'all', ack: 'all', sla: 'all', status: 'all', severity: 'all', task_id: 'all', search: '' });
             }}
             className="text-xs text-text-muted hover:text-text-primary underline ml-1 cursor-pointer"
           >
@@ -683,13 +720,29 @@ export const TicketsDashboardPage = () => {
 
                       {/* Status Badge */}
                       <td className="py-3 px-4">
-                        <span className={`inline-flex items-center px-2.5 py-0.5 rounded-full font-label-sm text-label-sm font-semibold ${stConfig.badge}`}>
-                          {stKey === 'passed'
-                            ? (t.assignee?.full_name ? `Passed to ${t.assignee.full_name}` : 'Passed')
-                            : stKey === 'resolved'
-                            ? 'Legacy: resolved'
-                            : stConfig.label}
-                        </span>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className={`inline-flex items-center px-2.5 py-0.5 rounded-full font-label-sm text-label-sm font-semibold ${stConfig.badge}`}>
+                            {stKey === 'passed'
+                              ? (t.assignee?.full_name ? `Passed to ${t.assignee.full_name}` : 'Passed')
+                              : stKey === 'resolved'
+                              ? 'Legacy: resolved'
+                              : stConfig.label}
+                          </span>
+                          {(t.ack_status || '').toLowerCase() === 'pending' && (
+                            <span
+                              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full font-label-sm text-label-sm font-semibold ${
+                                t.is_overdue
+                                  ? 'bg-severity-blocker/15 text-severity-blocker border border-severity-blocker/30'
+                                  : 'bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/30'
+                              }`}
+                              title={t.assigned_at ? `Awaiting acknowledgment since ${new Date(t.assigned_at).toLocaleString()}` : 'Awaiting acknowledgment'}
+                            >
+                              <span className="material-symbols-outlined text-[13px]">{t.is_overdue ? 'schedule' : 'hourglass_top'}</span>
+                              <span>Awaiting acknowledgment</span>
+                              {t.is_overdue && <span className="uppercase text-[10px]">· Overdue</span>}
+                            </span>
+                          )}
+                        </div>
                       </td>
 
                       {/* Assignee Avatar */}

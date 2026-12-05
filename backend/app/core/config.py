@@ -51,6 +51,9 @@ class Settings(BaseSettings):
     ATTACHMENT_RATE_LIMIT_PER_MINUTE: int = 30              # rate limit uploads per user/min
     ATTACHMENT_UPLOAD_DIR: str = "./uploads/ticket_attachments"
 
+    # Ticket Acknowledgment
+    TICKET_ACK_DEFAULT_MINUTES: Optional[int] = None
+
     # Realtime / Subscriptions
     NEON_REALTIME_URL: Optional[str] = None
     NEON_REALTIME_SECRET: Optional[str] = None

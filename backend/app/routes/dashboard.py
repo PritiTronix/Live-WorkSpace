@@ -66,6 +66,7 @@ class DashboardMetrics(BaseModel):
     my_tickets: int = 0
     my_tickets_breached: int = 0
     my_tickets_due_today: int = 0
+    my_tickets_pending_ack: int = 0
     open_tickets: int = 0
     triage_count: Optional[int] = None
     work_in_progress: int = 0
@@ -384,6 +385,9 @@ async def get_dashboard_metrics(
                     1,
                 ))
             ).label("due_today"),
+            func.count(
+                case((func.lower(Ticket.ack_status) == "pending", 1))
+            ).label("pending_ack"),
         )
         .join(Ticket.project)
         .where(*my_tickets_conditions)
@@ -397,6 +401,7 @@ async def get_dashboard_metrics(
     my_tickets = int(my_tkt_row.total or 0)
     my_tickets_breached = int(my_tkt_row.breached or 0)
     my_tickets_due_today = int(my_tkt_row.due_today or 0)
+    my_tickets_pending_ack = int(my_tkt_row.pending_ack or 0)
 
     # Load tasks and tickets collections for secondary calculations (active teams, SLA breaches)
     tasks_q = select(Task).where(Task.organization_id == org_id)
@@ -461,6 +466,7 @@ async def get_dashboard_metrics(
         my_tickets=my_tickets,
         my_tickets_breached=my_tickets_breached,
         my_tickets_due_today=my_tickets_due_today,
+        my_tickets_pending_ack=my_tickets_pending_ack,
         open_tickets=open_tickets,
         triage_count=triage_count if triage_count > 0 else None,
         work_in_progress=work_in_progress,

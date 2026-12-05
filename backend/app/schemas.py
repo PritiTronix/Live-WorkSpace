@@ -713,6 +713,19 @@ class TicketAcceptRequest(BaseSchema):
     version: Optional[int] = None
 
 
+class TicketDeclineRequest(BaseSchema):
+    reason: str = Field(..., min_length=3, max_length=300)
+    version: Optional[int] = None
+
+    @field_validator("reason")
+    @classmethod
+    def validate_and_escape_reason(cls, v: str) -> str:
+        cleaned = (v or "").strip()
+        if len(cleaned) < 3 or len(cleaned) > 300:
+            raise ValueError("Decline reason must be between 3 and 300 characters.")
+        return html.escape(cleaned)
+
+
 class TicketPassRequest(BaseSchema):
     to_user_id: str
     message: str = Field(..., min_length=10, max_length=1000)
@@ -856,6 +869,16 @@ class TicketRead(TicketBase):
     breached_at: Optional[datetime] = None
     overrun_duration: Optional[str] = None
     overrun_seconds: Optional[int] = None
+    ack_status: str = "accepted"
+    assigned_at: Optional[datetime] = None
+    assigned_by: Optional[str] = None
+    ack_at: Optional[datetime] = None
+    decline_reason: Optional[str] = None
+    ack_overdue_notified_at: Optional[datetime] = None
+    assigner: Optional[UserRead] = None
+    is_overdue: bool = False
+    awaiting_seconds: int = 0
+    ack_limit_minutes: Optional[int] = None
 
 
 class TicketStats(BaseSchema):

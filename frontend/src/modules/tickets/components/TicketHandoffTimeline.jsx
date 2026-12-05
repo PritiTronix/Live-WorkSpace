@@ -142,27 +142,31 @@ export const TicketHandoffTimeline = ({ ticketId, initialHandoffs = [], refreshT
       ) : (
         <div className="space-y-space-md relative before:absolute before:left-3 before:top-2 before:bottom-2 before:w-0.5 before:bg-canvas-lavender">
           {handoffs.map((h) => {
-            const isReassign = h.kind === 'reassign';
+            const kind = (h.kind || '').toLowerCase();
+            const isReassign = kind === 'reassign';
+            const isDecline = kind === 'decline';
             const fromName = h.from_user?.full_name || h.from_user?.email || 'Unknown User';
-            const toName = h.to_user?.full_name || h.to_user?.email || 'Unknown User';
+            const toName = h.to_user?.full_name || h.to_user?.email || (isDecline ? 'Unassigned' : 'Unknown User');
             const hasAttachments = h.attachments && h.attachments.length > 0;
 
             return (
               <article
                 key={h.id}
                 className="flex items-start gap-3 relative group"
-                aria-label={`Handoff from ${fromName} to ${toName}`}
+                aria-label={`${isDecline ? 'Declined handoff' : 'Handoff'} from ${fromName} to ${toName}`}
               >
                 {/* Timeline node icon */}
                 <div
                   className={`w-6 h-6 rounded-full flex items-center justify-center shrink-0 z-10 shadow-sm ${
-                    isReassign
+                    isDecline
+                      ? 'bg-severity-blocker text-on-error ring-2 ring-severity-blocker/25'
+                      : isReassign
                       ? 'bg-purple-600 text-white ring-2 ring-purple-200'
                       : 'bg-primary text-on-primary ring-2 ring-primary/20'
                   }`}
                 >
                   <span className="material-symbols-outlined text-xs">
-                    {isReassign ? 'admin_panel_settings' : 'forward'}
+                    {isDecline ? 'undo' : isReassign ? 'admin_panel_settings' : 'forward'}
                   </span>
                 </div>
 
@@ -171,7 +175,12 @@ export const TicketHandoffTimeline = ({ ticketId, initialHandoffs = [], refreshT
                   {/* Top Bar: Kind Badge & Timestamp */}
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex items-center gap-2">
-                      {isReassign ? (
+                      {isDecline ? (
+                        <span className="px-2 py-0.5 rounded-full bg-severity-blocker/15 text-severity-blocker border border-severity-blocker/30 font-label-sm text-xs font-bold uppercase tracking-wider flex items-center gap-1">
+                          <span className="material-symbols-outlined text-sm">undo</span>
+                          Declined handoff
+                        </span>
+                      ) : isReassign ? (
                         <span className="px-2 py-0.5 rounded-full bg-purple-500/15 text-purple-700 dark:text-purple-300 border border-purple-300/60 font-label-sm text-xs font-bold uppercase tracking-wider flex items-center gap-1">
                           <span className="material-symbols-outlined text-sm">admin_panel_settings</span>
                           Reassigned by owner

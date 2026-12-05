@@ -409,6 +409,12 @@ export const PriorityIssuesPage = () => {
                       <span className="px-2 py-0.5 rounded-full bg-status-wip/15 text-status-wip font-label-sm text-label-sm font-semibold capitalize">
                         {ticket.status}
                       </span>
+                      {ticket.ack_status === 'pending' && ticket.is_overdue && (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-severity-blocker text-on-error font-label-sm text-label-sm font-semibold">
+                          <span className="material-symbols-outlined text-[12px]">hourglass_disabled</span>
+                          <span>Ack Overdue</span>
+                        </span>
+                      )}
                     </div>
                     <h3 className="font-headline-sm text-headline-sm text-text-primary truncate">
                       {ticket.title}
@@ -536,6 +542,12 @@ export const PriorityIssuesPage = () => {
                       <span className="px-2 py-0.5 rounded-full bg-status-wip/15 text-status-wip font-label-sm text-label-sm font-semibold capitalize">
                         {ticket.status}
                       </span>
+                      {ticket.ack_status === 'pending' && ticket.is_overdue && (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-severity-blocker text-on-error font-label-sm text-label-sm font-semibold">
+                          <span className="material-symbols-outlined text-[12px]">hourglass_disabled</span>
+                          <span>Ack Overdue</span>
+                        </span>
+                      )}
                     </div>
                     <h3 className="font-headline-sm text-headline-sm text-text-primary truncate">
                       {ticket.title}

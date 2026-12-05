@@ -183,12 +183,19 @@ class Ticket(Base):
     rca_action_items: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     version: Mapped[Optional[int]] = mapped_column(Integer, nullable=True, default=0, server_default=text("0"))
     task_id: Mapped[Optional[str]] = mapped_column(String(36), ForeignKey("tasks.id", ondelete="SET NULL"), nullable=True, index=True)
+    ack_status: Mapped[str] = mapped_column(String(20), default="accepted", server_default=text("'accepted'"), nullable=False, index=True)
+    assigned_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    assigned_by: Mapped[Optional[str]] = mapped_column(String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    ack_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    decline_reason: Mapped[Optional[str]] = mapped_column(String(300), nullable=True)
+    ack_overdue_notified_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
     updated_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), default=utc_now, onupdate=utc_now)
 
     project: Mapped["Project"] = relationship(back_populates="tickets")
     assignee: Mapped[Optional["User"]] = relationship("User", foreign_keys=[assignee_id], lazy="selectin")
     reporter: Mapped[Optional["User"]] = relationship("User", foreign_keys=[reporter_id], lazy="selectin")
+    assigner: Mapped[Optional["User"]] = relationship("User", foreign_keys=[assigned_by], lazy="selectin")
     task: Mapped[Optional["Task"]] = relationship("Task", foreign_keys=[task_id], back_populates="tickets", lazy="selectin")
     comments: Mapped[list["TicketComment"]] = relationship(back_populates="ticket", cascade="all, delete-orphan", lazy="selectin")
     attachments: Mapped[list["TicketAttachment"]] = relationship(back_populates="ticket", cascade="all, delete-orphan", lazy="selectin")
@@ -214,6 +221,21 @@ class Ticket(Base):
     def overrun_seconds(self) -> Optional[int]:
         from backend.app.services.sla import check_ticket_sla_breach
         return check_ticket_sla_breach(self).overrun_seconds
+
+    @property
+    def is_overdue(self) -> bool:
+        from backend.app.services.sla import compute_ticket_ack_info
+        return compute_ticket_ack_info(self).is_overdue
+
+    @property
+    def awaiting_seconds(self) -> int:
+        from backend.app.services.sla import compute_ticket_ack_info
+        return compute_ticket_ack_info(self).awaiting_seconds
+
+    @property
+    def ack_limit_minutes(self) -> Optional[int]:
+        from backend.app.services.sla import compute_ticket_ack_info
+        return compute_ticket_ack_info(self).limit_minutes
 
 
 class TicketComment(Base):
