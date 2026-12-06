@@ -326,6 +326,9 @@ export const DashboardLayout = () => {
     if (path === '/workspace/settings/workspace') {
       return [workspaceName, 'Settings', 'Workspace Settings'];
     }
+    if (path === '/workspace/settings/roles') {
+      return [workspaceName, 'Settings', 'Roles & Permissions'];
+    }
     if (path === '/workspace/settings/sla') {
       return [workspaceName, 'Settings', 'SLA Config'];
     }

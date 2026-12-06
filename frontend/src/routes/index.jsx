@@ -237,6 +237,7 @@ export const AppRoutes = () => {
         {/* Workspace Settings, SLA, Notifications, Appearance & Profile (Screens 49 & 73) */}
         <Route path="settings" element={<Navigate to="/workspace/settings/sla" replace />} />
         <Route path="settings/workspace" element={<SlaConfigPage initialTab="workspace" />} />
+        <Route path="settings/roles" element={<SlaConfigPage initialTab="roles" />} />
         <Route path="settings/sla" element={<SlaConfigPage initialTab="sla" />} />
         <Route path="settings/notifications" element={<SlaConfigPage initialTab="notifications" />} />
         <Route path="settings/appearance" element={<SlaConfigPage initialTab="appearance" />} />

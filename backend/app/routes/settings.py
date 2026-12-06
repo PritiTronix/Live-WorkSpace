@@ -24,7 +24,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from backend.app.core.config import settings
 from backend.app.database import get_db
 from backend.app.dependencies import get_current_active_user, oauth2_scheme, require_roles
-from backend.app.models import AuditLog, Membership, Organization, User, WorkspaceSetting
+from backend.app.models import AuditLog, Membership, Organization, Project, ProjectMember, User, WorkspaceSetting
+from backend.app.services.rbac_metadata import build_rbac_metadata_payload
 from backend.app.utils.address_builder import (
     build_public_url,
     generate_org_logo_signed_url,
@@ -689,3 +690,90 @@ async def update_appearance_settings(
     setting.updated_at = datetime.now(timezone.utc)
     await db.commit()
     return {"status": "success", "config": cfg}
+
+
+@router.get("/rbac")
+async def get_rbac_metadata(
+    current_user: User = Depends(get_current_active_user),
+    db: AsyncSession = Depends(get_db),
+) -> Dict[str, Any]:
+    """
+    Read-only RBAC metadata endpoint for the caller's active organization.
+    Returns canonical organization/project role definitions, the verified 11-module permission matrix,
+    and real active member counts scoped strictly to the caller's organization.
+    """
+    org_id = _require_org_id(current_user)
+
+    # Verify active organization membership (never rely on stale User.role if suspended)
+    caller_mem_res = await db.execute(
+        select(Membership).where(
+            Membership.user_id == current_user.id,
+            Membership.organization_id == org_id,
+        )
+    )
+    caller_memberships = caller_mem_res.scalars().all()
+    if caller_memberships:
+        active_caller_mem = next((m for m in caller_memberships if m.status == "active"), None)
+        if not active_caller_mem:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail={
+                    "code": "membership_suspended",
+                    "message": "Your organization membership is suspended or inactive.",
+                },
+            )
+        caller_role = (active_caller_mem.role or "member").strip().lower()
+    else:
+        caller_role = (current_user.role or "member").strip().lower()
+
+    org_res = await db.execute(select(Organization).where(Organization.id == org_id))
+    org = org_res.scalars().first()
+    if not org:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Organization not found.")
+
+    # Aggregate real active member counts by role (excluding suspended memberships & inactive users)
+    mem_rows = await db.execute(
+        select(Membership.user_id, Membership.role, Membership.status, User.is_active)
+        .join(User, Membership.user_id == User.id)
+        .where(Membership.organization_id == org_id)
+    )
+    seen_user_ids = set()
+    raw_role_counts: Dict[str, int] = {}
+    for uid, m_role, m_status, user_active in mem_rows.all():
+        seen_user_ids.add(uid)
+        if m_status == "active" and user_active:
+            role_key = (m_role or "member").strip().lower()
+            raw_role_counts[role_key] = raw_role_counts.get(role_key, 0) + 1
+
+    # Include legacy users bound to org_id who have no Membership row yet
+    legacy_rows = await db.execute(
+        select(User.id, User.role).where(
+            User.organization_id == org_id,
+            User.is_active.is_(True),
+        )
+    )
+    for uid, u_role in legacy_rows.all():
+        if uid not in seen_user_ids:
+            seen_user_ids.add(uid)
+            role_key = (u_role or "member").strip().lower()
+            raw_role_counts[role_key] = raw_role_counts.get(role_key, 0) + 1
+
+    # Aggregate real project-level role assignment counts scoped strictly to org_id
+    pm_rows = await db.execute(
+        select(ProjectMember.role, func.count(ProjectMember.id))
+        .join(Project, ProjectMember.project_id == Project.id)
+        .where(Project.organization_id == org_id)
+        .group_by(ProjectMember.role)
+    )
+    project_role_counts: Dict[str, int] = {}
+    for p_role, cnt in pm_rows.all():
+        key = (p_role or "developer").strip().lower()
+        project_role_counts[key] = project_role_counts.get(key, 0) + int(cnt or 0)
+
+    return build_rbac_metadata_payload(
+        organization_id=org.id,
+        organization_name=org.name,
+        caller_role=caller_role,
+        raw_role_counts=raw_role_counts,
+        project_role_counts=project_role_counts,
+    )

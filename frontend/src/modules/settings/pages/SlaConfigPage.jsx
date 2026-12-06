@@ -36,6 +36,7 @@ import { settingsService } from '../../../services/settingsService';
 import { authService, getApiErrorMessage } from '../../../services/api';
 import AuthContext from '../../../context/AuthContext';
 import WorkspaceSettingsSection from '../components/WorkspaceSettingsSection';
+import { RolesPermissionsSection } from '../../roles-permissions';
 
 const TIMEZONE_OPTIONS = [
   'UTC',
@@ -219,6 +220,11 @@ export const SlaConfigPage = ({ initialTab = 'sla' }) => {
   const [workspaceSaveError, setWorkspaceSaveError] = useState(null);
   const [logoUploading, setLogoUploading] = useState(false);
 
+  // Roles & Permissions (RBAC) state
+  const [rbacData, setRbacData] = useState(null);
+  const [rbacLoading, setRbacLoading] = useState(true);
+  const [rbacLoadError, setRbacLoadError] = useState(null);
+
   // SLA state
   const [isConfigured, setIsConfigured] = useState(false);
   const [slaForm, setSlaForm] = useState(null);
@@ -292,6 +298,8 @@ export const SlaConfigPage = ({ initialTab = 'sla' }) => {
   useEffect(() => {
     if (location.pathname.includes('/settings/workspace')) {
       setActiveTab('workspace');
+    } else if (location.pathname.includes('/settings/roles')) {
+      setActiveTab('roles');
     } else if (location.pathname.includes('/notifications')) {
       setActiveTab('notifications');
     } else if (location.pathname.includes('/appearance')) {
@@ -324,6 +332,25 @@ export const SlaConfigPage = ({ initialTab = 'sla' }) => {
   useEffect(() => {
     fetchWorkspaceSettings();
   }, [fetchWorkspaceSettings, currentUser?.organization_id]);
+
+  const fetchRbacMetadata = useCallback(async () => {
+    try {
+      setRbacLoading(true);
+      setRbacLoadError(null);
+      const data = await settingsService.getRbacMetadata();
+      setRbacData(data);
+    } catch (err) {
+      console.error('Failed to load RBAC metadata:', err);
+      setRbacData(null);
+      setRbacLoadError(getApiErrorMessage(err, 'Failed to load roles and permissions metadata.'));
+    } finally {
+      setRbacLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    fetchRbacMetadata();
+  }, [fetchRbacMetadata, currentUser?.organization_id]);
 
   useEffect(() => {
     const fetchData = async () => {
@@ -790,10 +817,10 @@ export const SlaConfigPage = ({ initialTab = 'sla' }) => {
               <span>Workspace Settings</span>
             </button>
             <button
-              onClick={() => handleTabSwitch('roles')}
+              onClick={() => handleTabSwitch('roles', '/workspace/settings/roles')}
               className={`px-4 py-2.5 min-h-[44px] rounded-lg text-sm font-medium transition-all flex items-center gap-2 cursor-pointer ${
                 activeTab === 'roles'
-                  ? 'bg-[#eeecff] dark:bg-[#2e2f41] text-[#6040F0] font-bold'
+                  ? 'bg-[#eeecff] dark:bg-[#2e2f41] text-[#6040F0] font-bold shadow-xs'
                   : 'text-[#5C5C70] dark:text-[#a0a0b8] hover:bg-[#F5F4FC] dark:hover:bg-[#23243d]'
               }`}
             >
@@ -869,6 +896,15 @@ export const SlaConfigPage = ({ initialTab = 'sla' }) => {
           onDiscard={handleDiscardWorkspaceChanges}
           onUploadLogo={handleUploadWorkspaceLogo}
           onDeleteLogo={handleDeleteWorkspaceLogo}
+        />
+
+        {/* SECTION 0B: Roles & Permissions */}
+        <RolesPermissionsSection
+          isActive={activeTab === 'roles' || activeTab === 'all'}
+          rbacData={rbacData}
+          loading={rbacLoading}
+          loadError={rbacLoadError}
+          onRetryLoad={fetchRbacMetadata}
         />
 
         {/* SECTION 1: SLA Configuration Settings */}

@@ -33,6 +33,11 @@ export const settingsService = {
     return response.data;
   },
 
+  getRbacMetadata: async () => {
+    const response = await apiClient.get('/settings/rbac');
+    return response.data;
+  },
+
   getSlaConfig: async () => {
     const response = await apiClient.get('/settings/sla');
     return response.data;
