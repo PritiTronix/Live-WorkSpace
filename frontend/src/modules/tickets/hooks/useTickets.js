@@ -231,9 +231,9 @@ export const useTickets = ({
       return false;
     }
 
-    // Direct transition to closed requires owner verification
+    // Direct transition to closed requires verification by Owner, Manager, or Team Lead
     if (normalizedTarget === 'closed') {
-      setActionError("Closing a ticket requires owner verification. Open the ticket to verify & close.");
+      setActionError("Closing a ticket requires verification by an Owner, Manager, or Team Lead. Open the ticket to verify & close.");
       return false;
     }
 
@@ -242,7 +242,7 @@ export const useTickets = ({
       if (['wip', 'in_progress'].includes(currentStatus)) {
         setActionError("Tickets in progress cannot be moved back to open. Pass it on with a message instead.");
       } else {
-        setActionError("Reopening a ticket requires owner authorization and a message. Open the ticket to reopen.");
+        setActionError("Reopening a ticket requires authorization from an Owner or creator Manager/Team Lead and a message. Open the ticket to reopen.");
       }
       return false;
     }

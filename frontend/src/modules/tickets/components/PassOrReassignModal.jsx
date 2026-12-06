@@ -5,6 +5,7 @@ import { projectsService } from '../../../services/projectsService';
 import { ticketsService } from '../../../services/ticketsService';
 import { authService } from '../../../services/api';
 import { PRESENCE_CONFIG, PRESENCE_STATUS } from '../../../constants/presence';
+import { getReviewerRoleLabel, isOrganizationOwner } from '../utils/ticketPermissions';
 
 const formatBytes = (bytes, decimals = 1) => {
   if (!bytes || bytes === 0) return '0 B';
@@ -281,7 +282,14 @@ export const PassOrReassignModal = ({
   };
 
   const isReassign = mode === 'reassign';
-  const modalTitle = isReassign ? 'Reassign Ticket (Owner)' : 'Pass to Colleague';
+  const isOwnerActor = isOrganizationOwner(currentUser, ticket);
+  const actorRoleLabel = getReviewerRoleLabel(currentUser, ticket);
+  const shortRoleLabel = isOwnerActor
+    ? 'Owner'
+    : actorRoleLabel === 'Authorized Reviewer'
+    ? 'Governance'
+    : actorRoleLabel;
+  const modalTitle = isReassign ? `Reassign Ticket (${shortRoleLabel})` : 'Pass to Colleague';
   const modalSubtitle = isReassign
     ? 'Transfer ticket ownership directly to another active member. The current holder will be notified.'
     : 'Pass operational ownership and context to an active team member.';
@@ -375,7 +383,7 @@ export const PassOrReassignModal = ({
           <div className="p-3 rounded-lg bg-status-wip/10 border border-status-wip/30 flex items-start gap-2.5">
             <span className="material-symbols-outlined text-status-wip text-lg mt-0.5 shrink-0">info</span>
             <div className="text-body-sm text-text-secondary">
-              <strong className="text-text-primary">Owner Reassignment Notice:</strong> Current holder{' '}
+              <strong className="text-text-primary">{shortRoleLabel} Reassignment Notice:</strong> Current holder{' '}
               <strong className="text-text-primary">
                 {ticket?.assignee?.full_name || ticket?.assignee?.email || 'unassigned'}
               </strong>{' '}

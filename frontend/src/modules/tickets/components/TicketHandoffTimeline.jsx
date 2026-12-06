@@ -145,6 +145,13 @@ export const TicketHandoffTimeline = ({ ticketId, initialHandoffs = [], refreshT
             const kind = (h.kind || '').toLowerCase();
             const isReassign = kind === 'reassign';
             const isDecline = kind === 'decline';
+            const fromRole = String(h.from_user?.role || '').trim().toLowerCase();
+            const reassignBadgeLabel =
+              fromRole === 'manager' || fromRole === 'project_manager'
+                ? 'Reassigned by manager'
+                : fromRole === 'lead'
+                ? 'Reassigned by team lead'
+                : 'Reassigned by owner';
             const fromName = h.from_user?.full_name || h.from_user?.email || 'Unknown User';
             const toName = h.to_user?.full_name || h.to_user?.email || (isDecline ? 'Unassigned' : 'Unknown User');
             const hasAttachments = h.attachments && h.attachments.length > 0;
@@ -183,7 +190,7 @@ export const TicketHandoffTimeline = ({ ticketId, initialHandoffs = [], refreshT
                       ) : isReassign ? (
                         <span className="px-2 py-0.5 rounded-full bg-purple-500/15 text-purple-700 dark:text-purple-300 border border-purple-300/60 font-label-sm text-xs font-bold uppercase tracking-wider flex items-center gap-1">
                           <span className="material-symbols-outlined text-sm">admin_panel_settings</span>
-                          Reassigned by owner
+                          {reassignBadgeLabel}
                         </span>
                       ) : (
                         <span className="px-2 py-0.5 rounded-full bg-primary/10 text-primary border border-primary/20 font-label-sm text-xs font-bold uppercase tracking-wider flex items-center gap-1">

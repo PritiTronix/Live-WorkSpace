@@ -7,6 +7,10 @@ import SeverityChangeModal from '../components/SeverityChangeModal';
 import ChangeDeadlineModal from '../components/ChangeDeadlineModal';
 import ReopenTicketModal from '../components/ReopenTicketModal';
 import CloseTicketModal from '../components/CloseTicketModal';
+import {
+  canUserVerifyOrCloseTicket,
+  canUserGovernTicket,
+} from '../utils/ticketPermissions';
 
 export const PriorityIssuesPage = () => {
   const [data, setData] = useState({
@@ -36,6 +40,7 @@ export const PriorityIssuesPage = () => {
   // Active contextual modal states
   const [activeModal, setActiveModal] = useState(null);
   const [modalTicket, setModalTicket] = useState(null);
+  const [currentUser, setCurrentUser] = useState(() => authService.getCurrentUserSync());
 
   const fetchIssues = async () => {
     try {
@@ -91,6 +96,7 @@ export const PriorityIssuesPage = () => {
       .getCurrentUser()
       .then((user) => {
         if (!isMounted) return;
+        setCurrentUser(user || authService.getCurrentUserSync());
         const workspaceId =
           user?.organization_id ||
           localStorage.getItem('organization_id') ||
@@ -465,23 +471,25 @@ export const PriorityIssuesPage = () => {
                     >
                       Deadline
                     </button>
-                    {ticket.status === 'closed' || ticket.status === 'resolved' ? (
-                      <button
-                        type="button"
-                        onClick={() => openModal('reopen', ticket)}
-                        className="h-8 px-2.5 bg-canvas-main hover:bg-surface-container rounded font-label-sm text-label-sm text-primary"
-                      >
-                        Reopen
-                      </button>
-                    ) : (
-                      <button
-                        type="button"
-                        onClick={() => openModal('close', ticket)}
-                        className="h-8 px-2.5 bg-canvas-main hover:bg-surface-container rounded font-label-sm text-label-sm text-text-muted hover:text-severity-blocker"
-                      >
-                        Close
-                      </button>
-                    )}
+                    {ticket.status === 'closed' || ticket.status === 'resolved'
+                      ? canUserGovernTicket(currentUser, ticket) && (
+                          <button
+                            type="button"
+                            onClick={() => openModal('reopen', ticket)}
+                            className="h-8 px-2.5 bg-canvas-main hover:bg-surface-container rounded font-label-sm text-label-sm text-primary"
+                          >
+                            Reopen
+                          </button>
+                        )
+                      : canUserVerifyOrCloseTicket(currentUser, ticket) && (
+                          <button
+                            type="button"
+                            onClick={() => openModal('close', ticket)}
+                            className="h-8 px-2.5 bg-canvas-main hover:bg-surface-container rounded font-label-sm text-label-sm text-text-muted hover:text-severity-blocker"
+                          >
+                            Close
+                          </button>
+                        )}
                   </div>
                 </div>
               </div>
@@ -597,23 +605,25 @@ export const PriorityIssuesPage = () => {
                     >
                       Deadline
                     </button>
-                    {ticket.status === 'closed' || ticket.status === 'resolved' ? (
-                      <button
-                        type="button"
-                        onClick={() => openModal('reopen', ticket)}
-                        className="h-8 px-2.5 bg-canvas-main hover:bg-surface-container rounded font-label-sm text-label-sm text-primary"
-                      >
-                        Reopen
-                      </button>
-                    ) : (
-                      <button
-                        type="button"
-                        onClick={() => openModal('close', ticket)}
-                        className="h-8 px-2.5 bg-canvas-main hover:bg-surface-container rounded font-label-sm text-label-sm text-text-muted hover:text-severity-blocker"
-                      >
-                        Close
-                      </button>
-                    )}
+                    {ticket.status === 'closed' || ticket.status === 'resolved'
+                      ? canUserGovernTicket(currentUser, ticket) && (
+                          <button
+                            type="button"
+                            onClick={() => openModal('reopen', ticket)}
+                            className="h-8 px-2.5 bg-canvas-main hover:bg-surface-container rounded font-label-sm text-label-sm text-primary"
+                          >
+                            Reopen
+                          </button>
+                        )
+                      : canUserVerifyOrCloseTicket(currentUser, ticket) && (
+                          <button
+                            type="button"
+                            onClick={() => openModal('close', ticket)}
+                            className="h-8 px-2.5 bg-canvas-main hover:bg-surface-container rounded font-label-sm text-label-sm text-text-muted hover:text-severity-blocker"
+                          >
+                            Close
+                          </button>
+                        )}
                   </div>
                 </div>
               </div>

@@ -595,6 +595,8 @@ class TicketProjectSummary(BaseSchema):
     color: Optional[str] = None
     sla_tier: Optional[str] = None
     organization_id: Optional[str] = None
+    lead_id: Optional[str] = None
+    visibility: Optional[str] = None
 
 
 class TicketRCASummary(BaseSchema):
@@ -910,6 +912,8 @@ class TicketRead(TicketBase):
     is_overdue: bool = False
     awaiting_seconds: int = 0
     ack_limit_minutes: Optional[int] = None
+    can_verify_close: Optional[bool] = None
+    can_manage_ticket: Optional[bool] = None
 
 
 class TicketStats(BaseSchema):

@@ -1,7 +1,11 @@
 import React, { useState, useEffect } from 'react';
 import { ticketsService } from '../../../services/ticketsService';
+import { authService } from '../../../services/api';
+import { getReviewerRoleLabel } from '../utils/ticketPermissions';
 
 export const ReopenTicketModal = ({ isOpen, onClose, ticket, onUpdated, onError }) => {
+  const currentUser = authService.getCurrentUserSync();
+  const actorRoleLabel = getReviewerRoleLabel(currentUser, ticket);
   const [reopenReason, setReopenReason] = useState('');
   const [telemetryNotes, setTelemetryNotes] = useState('');
   const [submitting, setSubmitting] = useState(false);
@@ -69,7 +73,7 @@ export const ReopenTicketModal = ({ isOpen, onClose, ticket, onUpdated, onError 
             <div className="flex items-center gap-space-xs">
               <span className="w-2 h-2 rounded-full bg-status-wip" />
               <span className="font-label-sm text-label-sm text-text-muted uppercase tracking-wider">
-                Owner Action
+                {actorRoleLabel === 'Authorized Reviewer' ? 'Governance Action' : `${actorRoleLabel} Action`}
               </span>
             </div>
             <h2 className="font-headline-md text-headline-md text-text-primary tracking-tight">

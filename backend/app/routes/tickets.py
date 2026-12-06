@@ -1026,7 +1026,10 @@ async def create_ticket(
             f"Skipping ticket_created broadcast for ticket {new_ticket.id}: missing project.organization_id"
         )
 
-    return out_obj
+    out_read = TicketRead.model_validate(out_obj)
+    out_read.can_verify_close = await can_verify_close_ticket(db, current_user, out_obj)
+    out_read.can_manage_ticket = await can_manage_ticket(db, current_user, out_obj)
+    return out_read
 
 
 
@@ -1089,6 +1092,8 @@ async def get_ticket_details(
             approved_at=rca_rec.approved_at,
             updated_at=rca_rec.updated_at,
         )
+    ticket_read.can_verify_close = await can_verify_close_ticket(db, current_user, ticket)
+    ticket_read.can_manage_ticket = await can_manage_ticket(db, current_user, ticket)
     return ticket_read
 
 
@@ -1104,8 +1109,21 @@ async def update_ticket(
         select(Ticket).options(selectinload(Ticket.project)).where(or_(Ticket.id == ticket_id, Ticket.ticket_number == ticket_id))
     )
     ticket = res.scalars().first()
-    if not ticket or not ticket.project or ticket.project.organization_id != current_user.organization_id:
+    active_org_ids = {m.organization_id for m in (current_user.memberships or []) if m.status == "active"}
+    if current_user.organization_id:
+        active_org_ids.add(current_user.organization_id)
+    if not ticket or not ticket.project or ticket.project.organization_id not in active_org_ids:
         raise HTTPException(status_code=404, detail="Ticket not found")
+
+    gov_ctx = await _resolve_ticket_governance_context(db, current_user, ticket)
+    if gov_ctx["is_restricted_denied"]:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "code": "restricted_project_access_denied",
+                "message": "You do not have permission to edit tickets in this restricted project.",
+            },
+        )
 
     update_data = ticket_in.model_dump(exclude_unset=True)
     now = datetime.now(timezone.utc)
@@ -1142,6 +1160,14 @@ async def update_ticket(
     if "assignee_id" in update_data:
         new_assignee = update_data["assignee_id"] or None
         if new_assignee != ticket.assignee_id:
+            allowed, denial_detail, _ = await check_ticket_creator_governance_permission(
+                db, current_user, ticket, action_label="assign or reassign"
+            )
+            if not allowed:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail=denial_detail,
+                )
             if (ticket.status or "").lower() not in ("open",):
                 raise HTTPException(
                     status_code=status.HTTP_409_CONFLICT,
@@ -1385,7 +1411,10 @@ async def update_ticket(
         data={"ticket": TicketRead.model_validate(out_obj).model_dump(mode="json")},
     )
 
-    return out_obj
+    out_read = TicketRead.model_validate(out_obj)
+    out_read.can_verify_close = await can_verify_close_ticket(db, current_user, out_obj)
+    out_read.can_manage_ticket = await can_manage_ticket(db, current_user, out_obj)
+    return out_read
 
 
 
@@ -1656,15 +1685,228 @@ async def _get_authorized_ticket(ticket_id: str, current_user: User, db: AsyncSe
     return ticket
 
 
+VERIFY_CLOSE_ORG_ROLES = {"owner", "manager", "project_manager", "lead"}
+VERIFY_CLOSE_PROJECT_ROLES = {"owner", "lead", "manager", "project_manager"}
+
+
+def get_user_org_role(user: User, organization_id: str) -> str:
+    """Resolve user's active role inside the target organization."""
+    if user.memberships:
+        org_memberships = [m for m in user.memberships if m.organization_id == organization_id]
+        if org_memberships:
+            for m in org_memberships:
+                if m.status == "active":
+                    return (m.role or "").strip().lower()
+            # Explicit non-active (e.g. suspended) membership in this org must not fall back to stale User.role
+            return ""
+    if user.organization_id == organization_id:
+        return (user.role or "").strip().lower()
+    return ""
+
+
 def is_org_owner(user: User, organization_id: str) -> bool:
     """Check if the user has owner privileges in the organization."""
-    if user.role == "owner" and user.organization_id == organization_id:
-        return True
     if user.memberships:
-        for m in user.memberships:
-            if m.organization_id == organization_id and m.role == "owner" and m.status == "active":
-                return True
+        org_memberships = [m for m in user.memberships if m.organization_id == organization_id]
+        if org_memberships:
+            return any(
+                (m.role or "").strip().lower() == "owner" and m.status == "active"
+                for m in org_memberships
+            )
+    if (user.role or "").strip().lower() == "owner" and user.organization_id == organization_id:
+        return True
     return False
+
+
+async def _resolve_ticket_governance_context(
+    db: AsyncSession,
+    user: User,
+    ticket: Ticket,
+) -> dict:
+    """
+    Resolve organization, project-membership, and role context for ticket governance checks.
+    Enforces organization isolation and restricted project membership boundaries.
+    """
+    if not ticket or not ticket.project:
+        return {
+            "in_org": False,
+            "org_id": None,
+            "org_role": "member",
+            "role_label": "member",
+            "is_owner": False,
+            "has_manager_or_lead_role": False,
+            "is_restricted_denied": True,
+            "is_creator": False,
+        }
+
+    org_id = ticket.project.organization_id
+    org_memberships = [m for m in (user.memberships or []) if m.organization_id == org_id]
+    if org_memberships:
+        in_org = any(m.status == "active" for m in org_memberships)
+    else:
+        in_org = bool(user.organization_id == org_id)
+
+    if not user.is_active or not in_org:
+        return {
+            "in_org": False,
+            "org_id": org_id,
+            "org_role": "member",
+            "role_label": "member",
+            "is_owner": False,
+            "has_manager_or_lead_role": False,
+            "is_restricted_denied": True,
+            "is_creator": False,
+        }
+
+    if is_org_owner(user, org_id):
+        return {
+            "in_org": True,
+            "org_id": org_id,
+            "org_role": "owner",
+            "role_label": "organization owner",
+            "is_owner": True,
+            "has_manager_or_lead_role": True,
+            "is_restricted_denied": False,
+            "is_creator": bool(ticket.reporter_id and ticket.reporter_id == user.id),
+        }
+
+    org_role = get_user_org_role(user, org_id)
+    is_project_lead = ticket.project.lead_id == user.id
+
+    pm_res = await db.execute(
+        select(ProjectMember).where(
+            ProjectMember.project_id == ticket.project.id,
+            ProjectMember.user_id == user.id,
+        )
+    )
+    pm = pm_res.scalars().first()
+    pm_role = (pm.role or "").strip().lower() if pm else ""
+
+    is_restricted = (ticket.project.visibility or "organization").strip().lower() == "restricted"
+    is_restricted_denied = bool(is_restricted and not (is_project_lead or pm is not None))
+
+    has_manager_or_lead_role = (
+        org_role in VERIFY_CLOSE_ORG_ROLES
+        or is_project_lead
+        or pm_role in VERIFY_CLOSE_PROJECT_ROLES
+    )
+
+    if is_project_lead or pm_role == "lead" or org_role == "lead":
+        role_label = "team lead"
+    elif org_role in ("manager", "project_manager") or pm_role in ("manager", "project_manager"):
+        role_label = "manager"
+    elif pm_role == "owner":
+        role_label = "project owner"
+    else:
+        role_label = org_role or "member"
+
+    return {
+        "in_org": True,
+        "org_id": org_id,
+        "org_role": org_role or "member",
+        "role_label": role_label,
+        "is_owner": False,
+        "has_manager_or_lead_role": has_manager_or_lead_role,
+        "is_restricted_denied": is_restricted_denied,
+        "is_creator": bool(ticket.reporter_id and ticket.reporter_id == user.id),
+    }
+
+
+async def check_verify_close_permission(
+    db: AsyncSession,
+    user: User,
+    ticket: Ticket,
+) -> tuple[bool, Optional[dict], str]:
+    """
+    Verify whether user is authorized to verify & close / close the ticket.
+    Allowed roles: Owner, Manager ('manager', 'project_manager'), Team Lead ('lead' or project lead).
+    Enforces organization isolation and restricted project membership boundaries.
+    Returns (allowed, error_detail_or_none, role_label).
+    """
+    ctx = await _resolve_ticket_governance_context(db, user, ticket)
+    if not ctx["in_org"]:
+        return False, {"code": "not_found", "message": "Ticket not found"}, "member"
+
+    if ctx["is_owner"]:
+        return True, None, ctx["role_label"]
+
+    if ctx["is_restricted_denied"]:
+        return (
+            False,
+            {
+                "code": "restricted_project_access_denied",
+                "message": "You do not have permission to verify or close tickets in this restricted project.",
+            },
+            ctx["org_role"],
+        )
+
+    if ctx["has_manager_or_lead_role"]:
+        return True, None, ctx["role_label"]
+
+    return (
+        False,
+        {
+            "code": "owner_required",
+            "message": "Only the organization owner, managers, or team leads can verify and close tickets.",
+        },
+        ctx["org_role"],
+    )
+
+
+async def can_verify_close_ticket(db: AsyncSession, user: User, ticket: Ticket) -> bool:
+    """Boolean convenience wrapper around check_verify_close_permission."""
+    allowed, _, _ = await check_verify_close_permission(db, user, ticket)
+    return allowed
+
+
+async def check_ticket_creator_governance_permission(
+    db: AsyncSession,
+    user: User,
+    ticket: Ticket,
+    action_label: str = "manage",
+) -> tuple[bool, Optional[dict], str]:
+    """
+    Authorize ticket-level governance actions (reopen, assign/reassign, etc.).
+    Allowed for:
+    - Organization Owner on any ticket in the organization.
+    - Manager or Team Lead specifically for tickets they created (ticket.reporter_id == user.id)
+      within their authorized organization and project visibility scope.
+    Ordinary members, employees, developers, viewers, and non-creator managers/leads are denied.
+    """
+    ctx = await _resolve_ticket_governance_context(db, user, ticket)
+    if not ctx["in_org"]:
+        return False, {"code": "not_found", "message": "Ticket not found"}, "member"
+
+    if ctx["is_owner"]:
+        return True, None, ctx["role_label"]
+
+    if ctx["is_restricted_denied"]:
+        return (
+            False,
+            {
+                "code": "restricted_project_access_denied",
+                "message": "You do not have permission to manage tickets in this restricted project.",
+            },
+            ctx["org_role"],
+        )
+
+    if ctx["has_manager_or_lead_role"] and ctx["is_creator"]:
+        return True, None, ctx["role_label"]
+
+    return (
+        False,
+        {
+            "code": "owner_required",
+            "message": f"Only the organization owner, or the manager or team lead who created this ticket, can {action_label} tickets.",
+        },
+        ctx["role_label"],
+    )
+
+
+async def can_manage_ticket(db: AsyncSession, user: User, ticket: Ticket) -> bool:
+    """Boolean convenience wrapper around check_ticket_creator_governance_permission."""
+    allowed, _, _ = await check_ticket_creator_governance_permission(db, user, ticket)
+    return allowed
 
 
 _user_handoff_timestamps: Dict[str, List[float]] = {}
@@ -2282,25 +2524,29 @@ async def change_ticket_status(
 
         org_id = ticket.project.organization_id
         if new_status == "closed":
-            if not is_org_owner(current_user, org_id):
+            allowed, denial_detail, _ = await check_verify_close_permission(db, current_user, ticket)
+            if not allowed:
                 raise HTTPException(
                     status_code=status.HTTP_403_FORBIDDEN,
-                    detail={"code": "owner_required", "message": "Only the organization owner can close tickets."}
+                    detail=denial_detail,
                 )
-            is_passed_to_owner = (old_status == "passed" and ticket.assignee_id == current_user.id)
-            is_owner_in_progress = (old_status in ("in_progress", "wip") and ticket.assignee_id == current_user.id)
+            is_passed_to_verifier = (old_status == "passed" and ticket.assignee_id == current_user.id)
+            is_verifier_in_progress = (old_status in ("in_progress", "wip") and ticket.assignee_id == current_user.id)
             is_resolved = (old_status == "resolved")
-            if not (is_passed_to_owner or is_owner_in_progress or is_resolved):
+            if not (is_passed_to_verifier or is_verifier_in_progress or is_resolved):
                 raise HTTPException(
                     status_code=status.HTTP_409_CONFLICT,
-                    detail={"code": "invalid_closing_state", "message": "Ticket can only be closed by the owner when it is passed to the owner or when the owner is the active assignee in progress."}
+                    detail={"code": "invalid_closing_state", "message": "Ticket can only be closed when it is passed to you, in progress and assigned to you, or resolved."}
                 )
 
         if new_status == "open" and old_status in ("closed", "resolved"):
-            if not is_org_owner(current_user, org_id):
+            allowed, denial_detail, _ = await check_ticket_creator_governance_permission(
+                db, current_user, ticket, action_label="reopen"
+            )
+            if not allowed:
                 raise HTTPException(
                     status_code=status.HTTP_403_FORBIDDEN,
-                    detail={"code": "owner_required", "message": "Only the organization owner can reopen tickets."}
+                    detail=denial_detail,
                 )
 
         if new_status == "on_hold":
@@ -2380,7 +2626,10 @@ async def change_ticket_status(
         event_type="ticket_updated",
         data={"ticket": TicketRead.model_validate(out_obj).model_dump(mode="json")},
     )
-    return out_obj
+    out_read = TicketRead.model_validate(out_obj)
+    out_read.can_verify_close = await can_verify_close_ticket(db, current_user, out_obj)
+    out_read.can_manage_ticket = await can_manage_ticket(db, current_user, out_obj)
+    return out_read
 
 
 
@@ -2399,8 +2648,21 @@ async def change_ticket_severity(
         select(Ticket).options(selectinload(Ticket.project)).where(or_(Ticket.id == ticket_id, Ticket.ticket_number == ticket_id))
     )
     ticket = res.scalars().first()
-    if not ticket or not ticket.project or ticket.project.organization_id != current_user.organization_id:
+    active_org_ids = {m.organization_id for m in (current_user.memberships or []) if m.status == "active"}
+    if current_user.organization_id:
+        active_org_ids.add(current_user.organization_id)
+    if not ticket or not ticket.project or ticket.project.organization_id not in active_org_ids:
         raise HTTPException(status_code=404, detail="Ticket not found")
+
+    gov_ctx = await _resolve_ticket_governance_context(db, current_user, ticket)
+    if gov_ctx["is_restricted_denied"]:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "code": "restricted_project_access_denied",
+                "message": "You do not have permission to edit tickets in this restricted project.",
+            },
+        )
 
     new_sev = payload.severity.lower().strip()
     valid_severities = {"blocker", "critical", "major", "minor"}
@@ -2462,7 +2724,10 @@ async def change_ticket_severity(
         event_type="ticket_updated",
         data={"ticket": TicketRead.model_validate(out_obj).model_dump(mode="json")},
     )
-    return out_obj
+    out_read = TicketRead.model_validate(out_obj)
+    out_read.can_verify_close = await can_verify_close_ticket(db, current_user, out_obj)
+    out_read.can_manage_ticket = await can_manage_ticket(db, current_user, out_obj)
+    return out_read
 
 
 
@@ -2482,13 +2747,29 @@ async def reassign_ticket(
         select(Ticket).options(selectinload(Ticket.project)).where(or_(Ticket.id == ticket_id, Ticket.ticket_number == ticket_id))
     )
     ticket = res.scalars().first()
-    if not ticket or not ticket.project or ticket.project.organization_id != current_user.organization_id:
+    active_org_ids = {m.organization_id for m in (current_user.memberships or []) if m.status == "active"}
+    if current_user.organization_id:
+        active_org_ids.add(current_user.organization_id)
+    if not ticket or not ticket.project or ticket.project.organization_id not in active_org_ids:
         raise HTTPException(status_code=404, detail="Ticket not found")
 
-    if not is_org_owner(current_user, ticket.project.organization_id):
+    gov_ctx = await _resolve_ticket_governance_context(db, current_user, ticket)
+    if gov_ctx["is_restricted_denied"]:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail={"code": "owner_required", "message": "Only the organization owner can reassign tickets. Use the /pass endpoint for member handoffs."}
+            detail={
+                "code": "restricted_project_access_denied",
+                "message": "You do not have permission to edit tickets in this restricted project.",
+            },
+        )
+
+    allowed, denial_detail, _ = await check_ticket_creator_governance_permission(
+        db, current_user, ticket, action_label="reassign"
+    )
+    if not allowed:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=denial_detail,
         )
 
     raise HTTPException(
@@ -2565,7 +2846,10 @@ async def reassign_ticket(
         event_type="ticket_updated",
         data={"ticket": TicketRead.model_validate(out_obj).model_dump(mode="json")},
     )
-    return out_obj
+    out_read = TicketRead.model_validate(out_obj)
+    out_read.can_verify_close = await can_verify_close_ticket(db, current_user, out_obj)
+    out_read.can_manage_ticket = await can_manage_ticket(db, current_user, out_obj)
+    return out_read
 
 
 
@@ -2584,8 +2868,21 @@ async def change_ticket_deadline(
         select(Ticket).options(selectinload(Ticket.project)).where(or_(Ticket.id == ticket_id, Ticket.ticket_number == ticket_id))
     )
     ticket = res.scalars().first()
-    if not ticket or not ticket.project or ticket.project.organization_id != current_user.organization_id:
+    active_org_ids = {m.organization_id for m in (current_user.memberships or []) if m.status == "active"}
+    if current_user.organization_id:
+        active_org_ids.add(current_user.organization_id)
+    if not ticket or not ticket.project or ticket.project.organization_id not in active_org_ids:
         raise HTTPException(status_code=404, detail="Ticket not found")
+
+    gov_ctx = await _resolve_ticket_governance_context(db, current_user, ticket)
+    if gov_ctx["is_restricted_denied"]:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "code": "restricted_project_access_denied",
+                "message": "You do not have permission to edit tickets in this restricted project.",
+            },
+        )
 
     if not (payload.reason and payload.reason.strip()):
         raise HTTPException(
@@ -2641,7 +2938,10 @@ async def change_ticket_deadline(
         event_type="ticket_updated",
         data={"ticket": TicketRead.model_validate(out_obj).model_dump(mode="json")},
     )
-    return out_obj
+    out_read = TicketRead.model_validate(out_obj)
+    out_read.can_verify_close = await can_verify_close_ticket(db, current_user, out_obj)
+    out_read.can_manage_ticket = await can_manage_ticket(db, current_user, out_obj)
+    return out_read
 
 
 
@@ -2845,7 +3145,10 @@ async def accept_ticket(
         data={"ticket": TicketRead.model_validate(out_obj).model_dump(mode="json")},
     )
 
-    return out_obj
+    out_read = TicketRead.model_validate(out_obj)
+    out_read.can_verify_close = await can_verify_close_ticket(db, current_user, out_obj)
+    out_read.can_manage_ticket = await can_manage_ticket(db, current_user, out_obj)
+    return out_read
 
 
 @router.post("/{ticket_id}/decline", response_model=TicketRead)
@@ -3037,7 +3340,10 @@ async def decline_ticket(
             },
         )
 
-    return out_obj
+    out_read = TicketRead.model_validate(out_obj)
+    out_read.can_verify_close = await can_verify_close_ticket(db, current_user, out_obj)
+    out_read.can_manage_ticket = await can_manage_ticket(db, current_user, out_obj)
+    return out_read
 
 
 
@@ -3280,7 +3586,10 @@ async def pass_ticket(
         },
     )
 
-    return out_obj
+    out_read = TicketRead.model_validate(out_obj)
+    out_read.can_verify_close = await can_verify_close_ticket(db, current_user, out_obj)
+    out_read.can_manage_ticket = await can_manage_ticket(db, current_user, out_obj)
+    return out_read
 
 
 
@@ -3410,7 +3719,10 @@ async def hold_ticket(
         data={"ticket": TicketRead.model_validate(out_obj).model_dump(mode="json")},
     )
 
-    return out_obj
+    out_read = TicketRead.model_validate(out_obj)
+    out_read.can_verify_close = await can_verify_close_ticket(db, current_user, out_obj)
+    out_read.can_manage_ticket = await can_manage_ticket(db, current_user, out_obj)
+    return out_read
 
 
 
@@ -3534,7 +3846,10 @@ async def resume_ticket(
         data={"ticket": TicketRead.model_validate(out_obj).model_dump(mode="json")},
     )
 
-    return out_obj
+    out_read = TicketRead.model_validate(out_obj)
+    out_read.can_verify_close = await can_verify_close_ticket(db, current_user, out_obj)
+    out_read.can_manage_ticket = await can_manage_ticket(db, current_user, out_obj)
+    return out_read
 
 
 
@@ -3546,42 +3861,43 @@ async def close_ticket(
     db: AsyncSession = Depends(get_db)
 ):
     """
-    5. CLOSING:
-       Only the organization owner, and only when:
-       (a) ticket is currently passed to the owner (status passed and owner is assignee), or
-       (b) owner is the assignee in in_progress.
-       (7) If status is 'resolved', only owner can close or reopen.
-       Closing from any other state or by anyone else returns 409 or 403 with clear message.
+    5. CLOSING / VERIFY & CLOSE:
+       Authorized for organization Owner, Manager, and Team Lead within project scope, and only when:
+       (a) ticket is currently passed to the verifier (status passed and verifier is assignee), or
+       (b) verifier is the assignee in in_progress / wip.
+       (7) If status is 'resolved', authorized Owner, Manager, or Team Lead can close.
+       Closing from any other state or by unauthorized users returns 409 or 403 with clear message.
     """
     ticket = await _get_authorized_ticket(ticket_id, current_user, db)
     org_id = ticket.project.organization_id
 
-    if not is_org_owner(current_user, org_id):
+    allowed, denial_detail, reviewer_label = await check_verify_close_permission(db, current_user, ticket)
+    if not allowed:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail={"code": "owner_required", "message": "Only the organization owner can close tickets."}
+            detail=denial_detail,
         )
 
     old_status = ticket.status.lower()
-    is_passed_to_owner = (old_status == "passed" and ticket.assignee_id == current_user.id)
+    is_passed_to_verifier = (old_status == "passed" and ticket.assignee_id == current_user.id)
     is_active_in_progress = (old_status in ("in_progress", "wip") and ticket.assignee_id == current_user.id)
     is_resolved = (old_status == "resolved")
 
-    if not (is_passed_to_owner or is_active_in_progress or is_resolved):
+    if not (is_passed_to_verifier or is_active_in_progress or is_resolved):
         if old_status in ("in_progress", "wip") and ticket.assignee_id != current_user.id:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
-                detail={"code": "owner_not_assignee", "message": "Owner can only close in-progress tickets if assigned to owner."}
+                detail={"code": "owner_not_assignee", "message": "You can only close in-progress tickets if assigned to you."}
             )
         elif old_status == "open":
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
-                detail={"code": "invalid_closing_state", "message": "Cannot close an open ticket. Ticket must be in progress or passed to the owner before closing."}
+                detail={"code": "invalid_closing_state", "message": "Cannot close an open ticket. Ticket must be in progress or passed to an authorized reviewer before closing."}
             )
         elif old_status == "passed" and ticket.assignee_id != current_user.id:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
-                detail={"code": "not_passed_to_owner", "message": "Owner can only close a passed ticket if it is currently passed to the owner."}
+                detail={"code": "not_passed_to_owner", "message": "You can only close a passed ticket if it is currently passed to you."}
             )
         elif old_status == "closed":
             raise HTTPException(
@@ -3605,7 +3921,7 @@ async def close_ticket(
     if payload:
         close_msg = (payload.message or payload.resolution_summary or "").strip()
     if not close_msg:
-        close_msg = "Closed by organization owner"
+        close_msg = f"Closed by {reviewer_label}"
 
     new_v = current_v + 1
     now = datetime.now(timezone.utc)
@@ -3693,7 +4009,10 @@ async def close_ticket(
         data={"ticket": TicketRead.model_validate(out_obj).model_dump(mode="json")},
     )
 
-    return out_obj
+    out_read = TicketRead.model_validate(out_obj)
+    out_read.can_verify_close = True
+    out_read.can_manage_ticket = await can_manage_ticket(db, current_user, out_obj)
+    return out_read
 
 
 
@@ -3705,16 +4024,19 @@ async def reopen_ticket(
     db: AsyncSession = Depends(get_db)
 ):
     """
-    5. The owner may reopen (closed -> open) with a required message.
-    (7) If status is 'resolved', only owner can close or reopen.
+    5. The organization owner, or the manager or team lead who created this ticket,
+       may reopen (closed/resolved -> open) with a required message.
     """
     ticket = await _get_authorized_ticket(ticket_id, current_user, db)
     org_id = ticket.project.organization_id
 
-    if not is_org_owner(current_user, org_id):
+    allowed, denial_detail, actor_role_label = await check_ticket_creator_governance_permission(
+        db, current_user, ticket, action_label="reopen"
+    )
+    if not allowed:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail={"code": "owner_required", "message": "Only the organization owner can reopen tickets."}
+            detail=denial_detail,
         )
 
     old_status = ticket.status.lower()
@@ -3778,13 +4100,14 @@ async def reopen_ticket(
     )
     db.add(audit)
 
+    reopen_actor_role = "owner" if actor_role_label == "organization owner" else actor_role_label
     await _send_transition_notifications(
         db=db,
         ticket=ticket,
         actor=current_user,
         action="reopened",
         title="Ticket Reopened",
-        body=f"Ticket {ticket.ticket_number} was reopened by owner: {reopen_msg}",
+        body=f"Ticket {ticket.ticket_number} was reopened by {reopen_actor_role}: {reopen_msg}",
         recipient_ids=[ticket.reporter_id, ticket.assignee_id],
     )
 
@@ -3814,7 +4137,10 @@ async def reopen_ticket(
         data={"ticket": TicketRead.model_validate(out_obj).model_dump(mode="json")},
     )
 
-    return out_obj
+    out_read = TicketRead.model_validate(out_obj)
+    out_read.can_verify_close = await can_verify_close_ticket(db, current_user, out_obj)
+    out_read.can_manage_ticket = await can_manage_ticket(db, current_user, out_obj)
+    return out_read
 
 
 
@@ -3826,20 +4152,25 @@ async def reassign_ticket_endpoint(
     db: AsyncSession = Depends(get_db)
 ):
     """
-    6. OWNER REASSIGN:
-       The owner (not admins or members) can reassign any ticket that is not closed to another
-       active member, even if someone else holds it, with a REQUIRED message (10 to 1000 characters).
-       The new person becomes the assignee, status becomes passed, a handoff row with kind 'reassign'
-       is written, the message is posted as a comment, and previous holder and new assignee are notified.
+    6. GOVERNANCE REASSIGN:
+       The organization owner, or the manager or team lead who created this ticket,
+       can reassign any ticket that is not closed to another active member, even if someone else holds it,
+       with a REQUIRED message (10 to 1000 characters).
+       The new person becomes the assignee, status becomes passed (or in_progress if self-assigned),
+       a handoff row with kind 'reassign' is written, the message is posted as a comment,
+       and previous holder and new assignee are notified.
     """
     check_handoff_rate_limit(current_user.id)
     ticket = await _get_authorized_ticket(ticket_id, current_user, db)
     org_id = ticket.project.organization_id
 
-    if not is_org_owner(current_user, org_id):
+    allowed, denial_detail, actor_role_label = await check_ticket_creator_governance_permission(
+        db, current_user, ticket, action_label="reassign"
+    )
+    if not allowed:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail={"code": "owner_required", "message": "Only the organization owner can reassign tickets."}
+            detail=denial_detail,
         )
 
     old_status = ticket.status.lower()
@@ -4003,6 +4334,7 @@ async def reassign_ticket_endpoint(
             target_route=f"/workspace/tickets/{ticket.id}",
         )
 
+    reassign_actor_title = "Owner" if actor_role_label == "organization owner" else actor_role_label.title()
     other_recipients = [uid for uid in [prev_holder_id, ticket.reporter_id] if uid and uid not in (current_user.id, target_user.id)]
     if other_recipients:
         await _send_transition_notifications(
@@ -4011,14 +4343,14 @@ async def reassign_ticket_endpoint(
             actor=current_user,
             action="reassigned",
             title="Ticket Reassigned",
-            body=f"Owner reassigned ticket {ticket.ticket_number} to {target_user.full_name or target_user.email}: {msg[:100]}",
+            body=f"{reassign_actor_title} reassigned ticket {ticket.ticket_number} to {target_user.full_name or target_user.email}: {msg[:100]}",
             recipient_ids=other_recipients,
         )
 
     await _try_send_transition_email(
         to_email=target_user.email,
         subject=f"Ticket {ticket.ticket_number} Reassigned to You",
-        message=f"Owner reassigned ticket {ticket.ticket_number} to you.\n\nMessage: {msg}"
+        message=f"{reassign_actor_title} reassigned ticket {ticket.ticket_number} to you.\n\nMessage: {msg}"
     )
 
     await db.commit()
@@ -4061,7 +4393,10 @@ async def reassign_ticket_endpoint(
         },
     )
 
-    return out_obj
+    out_read = TicketRead.model_validate(out_obj)
+    out_read.can_verify_close = await can_verify_close_ticket(db, current_user, out_obj)
+    out_read.can_manage_ticket = await can_manage_ticket(db, current_user, out_obj)
+    return out_read
 
 
 @router.get("/{ticket_id}/handoffs", response_model=List[TicketHandoffRead])

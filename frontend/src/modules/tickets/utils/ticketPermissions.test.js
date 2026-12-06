@@ -1,0 +1,214 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  canUserVerifyOrCloseTicket,
+  canUserGovernTicket,
+  getVerifyCloseActionState,
+  getTicketGovernanceActionState,
+  getReviewerRoleLabel,
+} from './ticketPermissions.js';
+
+const baseProject = {
+  id: 'proj_1',
+  organization_id: 'org_1',
+  lead_id: 'usr_proj_lead',
+  visibility: 'organization',
+};
+
+test('canUserVerifyOrCloseTicket allows Owner, Manager, Project Manager, and Team Lead', () => {
+  const ticket = { id: 't_1', project: baseProject, status: 'passed' };
+
+  assert.equal(canUserVerifyOrCloseTicket({ id: 'u_own', role: 'owner' }, ticket), true);
+  assert.equal(canUserVerifyOrCloseTicket({ id: 'u_mgr', role: 'manager' }, ticket), true);
+  assert.equal(canUserVerifyOrCloseTicket({ id: 'u_pm', role: 'project_manager' }, ticket), true);
+  assert.equal(canUserVerifyOrCloseTicket({ id: 'u_lead', role: 'lead' }, ticket), true);
+  assert.equal(canUserVerifyOrCloseTicket({ id: 'usr_proj_lead', role: 'member' }, ticket), true);
+
+  assert.equal(canUserVerifyOrCloseTicket({ id: 'u_mem', role: 'member' }, ticket), false);
+  assert.equal(canUserVerifyOrCloseTicket({ id: 'u_adm', role: 'admin' }, ticket), false);
+  assert.equal(canUserVerifyOrCloseTicket({ id: 'u_emp', role: 'employee' }, ticket), false);
+  assert.equal(canUserVerifyOrCloseTicket({ id: 'u_vw', role: 'viewer' }, ticket), false);
+});
+
+test('canUserVerifyOrCloseTicket respects authoritative server flag and restricted projects', () => {
+  const restrictedTicket = {
+    id: 't_2',
+    project: { ...baseProject, visibility: 'restricted' },
+    status: 'passed',
+  };
+
+  assert.equal(canUserVerifyOrCloseTicket({ id: 'u_mgr', role: 'manager' }, restrictedTicket), false);
+  assert.equal(
+    canUserVerifyOrCloseTicket(
+      { id: 'u_mgr', role: 'manager' },
+      { ...restrictedTicket, can_verify_close: true }
+    ),
+    true
+  );
+  assert.equal(
+    canUserVerifyOrCloseTicket(
+      { id: 'u_own', role: 'owner' },
+      { ...restrictedTicket, can_verify_close: true }
+    ),
+    true
+  );
+});
+
+test('getVerifyCloseActionState aligns UI eligibility with backend workflow state', () => {
+  const manager = { id: 'u_mgr', role: 'manager' };
+
+  // Passed to manager -> Verify & close eligible
+  const passedToMgr = getVerifyCloseActionState(
+    manager,
+    { id: 't_1', status: 'passed', assignee_id: 'u_mgr', project: baseProject },
+    { isHandoffRecipient: true }
+  );
+  assert.equal(passedToMgr.canVerifyOrClose, true);
+  assert.equal(passedToMgr.isVerifyCloseEligible, true);
+  assert.equal(passedToMgr.closeEnabled, true);
+
+  // In progress assigned to someone else -> NOT eligible
+  const inpOther = getVerifyCloseActionState(
+    manager,
+    { id: 't_2', status: 'in_progress', assignee_id: 'u_other', project: baseProject }
+  );
+  assert.equal(inpOther.canVerifyOrClose, true);
+  assert.equal(inpOther.isVerifyCloseEligible, false);
+  assert.equal(inpOther.closeEnabled, false);
+
+  // Open ticket -> disabled
+  const openState = getVerifyCloseActionState(
+    manager,
+    { id: 't_3', status: 'open', assignee_id: 'u_mgr', project: baseProject }
+  );
+  assert.equal(openState.isVerifyCloseEligible, false);
+  assert.equal(openState.closeEnabled, false);
+
+  // Legacy resolved -> close enabled
+  const resolvedState = getVerifyCloseActionState(
+    manager,
+    { id: 't_4', status: 'resolved', assignee_id: 'u_other', project: baseProject }
+  );
+  assert.equal(resolvedState.isVerifyCloseEligible, false);
+  assert.equal(resolvedState.closeEnabled, true);
+
+  // Unauthorized member -> hidden
+  const memberState = getVerifyCloseActionState(
+    { id: 'u_mem', role: 'member' },
+    { id: 't_5', status: 'passed', assignee_id: 'u_mem', project: baseProject },
+    { isHandoffRecipient: true }
+  );
+  assert.equal(memberState.canVerifyOrClose, false);
+  assert.equal(memberState.isVerifyCloseEligible, false);
+  assert.equal(memberState.closeEnabled, false);
+});
+
+test('getReviewerRoleLabel formats Owner, Manager, and Team Lead accurately', () => {
+  const ticket = { id: 't_1', project: baseProject };
+  assert.equal(getReviewerRoleLabel({ id: 'u1', role: 'owner' }, ticket), 'Organization Owner');
+  assert.equal(getReviewerRoleLabel({ id: 'u2', role: 'manager' }, ticket), 'Manager');
+  assert.equal(getReviewerRoleLabel({ id: 'u3', role: 'project_manager' }, ticket), 'Manager');
+  assert.equal(getReviewerRoleLabel({ id: 'u4', role: 'lead' }, ticket), 'Team Lead');
+  assert.equal(getReviewerRoleLabel({ id: 'usr_proj_lead', role: 'member' }, ticket), 'Team Lead');
+});
+
+test('canUserGovernTicket allows Owner and creator Manager/Team Lead only', () => {
+  const createdByMgr = { id: 't_mgr', reporter_id: 'u_mgr', project: baseProject, status: 'closed' };
+  const createdByLead = { id: 't_lead', reporter_id: 'u_lead', project: baseProject, status: 'closed' };
+  const createdByProjLead = { id: 't_pl', reporter_id: 'usr_proj_lead', project: baseProject, status: 'closed' };
+  const createdByMember = { id: 't_mem', reporter_id: 'u_mem', project: baseProject, status: 'closed' };
+
+  // Owner always allowed
+  assert.equal(canUserGovernTicket({ id: 'u_own', role: 'owner' }, createdByMember), true);
+  assert.equal(canUserGovernTicket({ id: 'u_own', role: 'owner' }, createdByMgr), true);
+
+  // Manager / PM / Team Lead allowed when they created the ticket
+  assert.equal(canUserGovernTicket({ id: 'u_mgr', role: 'manager' }, createdByMgr), true);
+  assert.equal(
+    canUserGovernTicket({ id: 'u_pm', role: 'project_manager' }, { ...createdByMgr, reporter_id: 'u_pm' }),
+    true
+  );
+  assert.equal(canUserGovernTicket({ id: 'u_lead', role: 'lead' }, createdByLead), true);
+  assert.equal(canUserGovernTicket({ id: 'usr_proj_lead', role: 'member' }, createdByProjLead), true);
+
+  // Non-creator Manager / Team Lead denied governance (though Verify & Close still allowed)
+  assert.equal(canUserGovernTicket({ id: 'u_mgr', role: 'manager' }, createdByMember), false);
+  assert.equal(canUserGovernTicket({ id: 'u_lead', role: 'lead' }, createdByMgr), false);
+  assert.equal(canUserVerifyOrCloseTicket({ id: 'u_mgr', role: 'manager' }, createdByMember), true);
+
+  // Ordinary roles denied even if they created the ticket
+  assert.equal(canUserGovernTicket({ id: 'u_mem', role: 'member' }, createdByMember), false);
+  assert.equal(canUserGovernTicket({ id: 'u_emp', role: 'employee' }, { ...createdByMember, reporter_id: 'u_emp' }), false);
+  assert.equal(canUserGovernTicket({ id: 'u_dev', role: 'developer' }, { ...createdByMember, reporter_id: 'u_dev' }), false);
+  assert.equal(canUserGovernTicket({ id: 'u_vw', role: 'viewer' }, { ...createdByMember, reporter_id: 'u_vw' }), false);
+  assert.equal(canUserGovernTicket({ id: 'u_adm', role: 'admin' }, { ...createdByMember, reporter_id: 'u_adm' }), false);
+
+  // Restricted project requires membership / server flag
+  const restricted = {
+    id: 't_rest',
+    reporter_id: 'u_mgr',
+    project: { ...baseProject, visibility: 'restricted' },
+    status: 'closed',
+  };
+  assert.equal(canUserGovernTicket({ id: 'u_mgr', role: 'manager' }, restricted), false);
+  assert.equal(
+    canUserGovernTicket({ id: 'u_mgr', role: 'manager' }, { ...restricted, can_manage_ticket: true }),
+    true
+  );
+});
+
+test('getTicketGovernanceActionState enables Reopen and Reassign according to status and role', () => {
+  const mgr = { id: 'u_mgr', role: 'manager' };
+
+  const closedOwn = getTicketGovernanceActionState(mgr, {
+    id: 't1',
+    reporter_id: 'u_mgr',
+    status: 'closed',
+    project: baseProject,
+  });
+  assert.equal(closedOwn.canGovern, true);
+  assert.equal(closedOwn.reopenEnabled, true);
+  assert.equal(closedOwn.reassignEnabled, false);
+
+  const openOwn = getTicketGovernanceActionState(mgr, {
+    id: 't2',
+    reporter_id: 'u_mgr',
+    status: 'open',
+    project: baseProject,
+  });
+  assert.equal(openOwn.canGovern, true);
+  assert.equal(openOwn.reopenEnabled, false);
+  assert.equal(openOwn.reassignEnabled, true);
+
+  const closedOther = getTicketGovernanceActionState(mgr, {
+    id: 't3',
+    reporter_id: 'u_other',
+    status: 'closed',
+    project: baseProject,
+  });
+  assert.equal(closedOther.canGovern, false);
+  assert.equal(closedOther.reopenEnabled, false);
+  assert.equal(closedOther.reassignEnabled, false);
+});
+
+test('getUserRoleInTicketOrg & permission helpers revoke role when membership is downgraded or suspended', () => {
+  const createdByMgr = { id: 't_rev', reporter_id: 'u_mgr', project: baseProject, status: 'closed' };
+
+  const downgradedManager = {
+    id: 'u_mgr',
+    role: 'manager',
+    organization_id: 'org_1',
+    memberships: [{ organization_id: 'org_1', role: 'member', status: 'active' }],
+  };
+  assert.equal(canUserGovernTicket(downgradedManager, createdByMgr), false);
+  assert.equal(canUserVerifyOrCloseTicket(downgradedManager, createdByMgr), false);
+
+  const suspendedManager = {
+    id: 'u_mgr',
+    role: 'manager',
+    organization_id: 'org_1',
+    memberships: [{ organization_id: 'org_1', role: 'manager', status: 'suspended' }],
+  };
+  assert.equal(canUserGovernTicket(suspendedManager, createdByMgr), false);
+  assert.equal(canUserVerifyOrCloseTicket(suspendedManager, createdByMgr), false);
+});

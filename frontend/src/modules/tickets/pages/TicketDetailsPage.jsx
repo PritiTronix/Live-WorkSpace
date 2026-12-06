@@ -1,8 +1,14 @@
-import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
+import React, { useState, useEffect, useCallback, useMemo, useRef, useContext } from 'react';
 import { useParams, useNavigate, Link } from 'react-router-dom';
+import { AuthContext } from '../../../context/AuthContext';
 import { ticketsService, createTicketsWebSocket } from '../../../services/ticketsService';
 import { authService, resolveApiUrl } from '../../../services/api';
 import { STATUS_CONFIG, SEVERITY_CONFIG, TICKET_STATUSES, TICKET_SEVERITIES } from '../constants/ticketConstants';
+import {
+  isOrganizationOwner,
+  getVerifyCloseActionState,
+  getTicketGovernanceActionState,
+} from '../utils/ticketPermissions';
 import { TicketCommentBox } from '../components/TicketCommentBox';
 import { TicketCommentFeed } from '../components/TicketCommentFeed';
 import { TicketAttachmentsCard } from '../components/TicketAttachmentsCard';
@@ -150,7 +156,17 @@ export const TicketDetailsPage = () => {
         ];
         if (relevantTicketEvents.includes(eventType) && eventTicketId === id) {
           if (event?.data?.ticket && event.data.ticket.id === id) {
-            setTicket(event.data.ticket);
+            setTicket((prev) => ({
+              ...event.data.ticket,
+              can_verify_close:
+                typeof event.data.ticket.can_verify_close === 'boolean'
+                  ? event.data.ticket.can_verify_close
+                  : prev?.can_verify_close,
+              can_manage_ticket:
+                typeof event.data.ticket.can_manage_ticket === 'boolean'
+                  ? event.data.ticket.can_manage_ticket
+                  : prev?.can_manage_ticket,
+            }));
           }
           fetchTicket();
           return;
@@ -343,12 +359,10 @@ export const TicketDetailsPage = () => {
   }, [ticket]);
 
   // Current user context
-  const currentUser = authService.getCurrentUserSync();
+  const authContext = useContext(AuthContext);
+  const currentUser = authContext?.user || authService.getCurrentUserSync();
   const currentUserId = currentUser?.id;
-  const isOwner =
-    currentUser?.role?.toLowerCase() === 'owner' ||
-    currentUser?.is_owner === true ||
-    ticket?.project?.organization?.owner_id === currentUserId;
+  const isOwner = isOrganizationOwner(currentUser, ticket);
 
   const currentStatus = (ticket?.status || 'open').toLowerCase();
   const isAssignee = ticket?.assignee_id === currentUserId;
@@ -388,6 +402,7 @@ export const TicketDetailsPage = () => {
   const canEditTicket = Boolean(
     currentUser && (
       isOwner ||
+      canGovernTicket ||
       currentUser?.role?.toLowerCase() === 'admin' ||
       isAssignee ||
       ticket?.reporter_id === currentUserId
@@ -507,52 +522,22 @@ export const TicketDetailsPage = () => {
     resumeDisabledReason = 'Resolved tickets cannot be resumed.';
   }
 
-  // 5. Verify & close (Owner only, shown only when passed to owner or held by owner in progress)
-  const isVerifyCloseEligible =
-    isOwner &&
-    ((currentStatus === 'passed' && (isAssignee || isHandoffRecipient)) ||
-      (currentStatus === 'in_progress' || currentStatus === 'wip'));
+  // 5 & 6. Verify & close / Close ticket (Owner, Manager, and Team Lead within authorized scope)
+  const {
+    canVerifyOrClose,
+    isVerifyCloseEligible,
+    closeEnabled,
+    closeDisabledReason,
+  } = getVerifyCloseActionState(currentUser, ticket, { isHandoffRecipient });
 
-  // 6. Close ticket (Owner only, shown when not eligible for Verify & close)
-  let closeEnabled = false;
-  let closeDisabledReason = '';
-  if (!isOwner) {
-    closeDisabledReason = 'Only the organization owner can close tickets.';
-  } else if (currentStatus === 'closed') {
-    closeDisabledReason = 'Ticket is already closed.';
-  } else if (currentStatus === 'resolved') {
-    closeEnabled = true; // Legacy resolved tickets can be closed by owner
-  } else if (currentStatus === 'open') {
-    closeDisabledReason =
-      'Cannot close an open ticket. Ticket must be in progress or passed to the owner before closing.';
-  } else if (!isVerifyCloseEligible) {
-    closeDisabledReason =
-      'Owner can only close a ticket when it is passed to you or in progress.';
-  } else {
-    closeEnabled = true;
-  }
-
-  // 7. Reopen (Owner only)
-  let reopenEnabled = false;
-  let reopenDisabledReason = '';
-  if (!isOwner) {
-    reopenDisabledReason = 'Only the organization owner can reopen tickets.';
-  } else if (currentStatus === 'closed' || currentStatus === 'resolved') {
-    reopenEnabled = true;
-  } else {
-    reopenDisabledReason = 'Only closed or resolved tickets can be reopened.';
-  }
-
-  // 8. Reassign (Owner only, any ticket that is not closed)
-  let reassignEnabled = false;
-  let reassignDisabledReason = '';
-  if (!isOwner) {
-    reassignDisabledReason = 'Only organization owners can directly reassign tickets.';
-  } else if (currentStatus === 'closed') {
-    reassignDisabledReason = 'Cannot reassign a closed ticket. Reopen it first.';
-  } else {
-    reassignEnabled = true;
-  }
+  // 7 & 8. Ticket-level Governance (Owner, or Manager / Team Lead who created the ticket)
+  const {
+    canGovern: canGovernTicket,
+    reopenEnabled,
+    reopenDisabledReason,
+    reassignEnabled,
+    reassignDisabledReason,
+  } = getTicketGovernanceActionState(currentUser, ticket);
 
   // Helper to render action items with accessible tooltip
   const renderActionItem = ({
@@ -942,13 +927,15 @@ export const TicketDetailsPage = () => {
                       onClick: handleResumeTicket,
                     })}
 
-                    {/* Owner Governance Section */}
-                    <div className="px-2.5 pt-2 py-0.5 text-[11px] font-bold text-text-muted uppercase tracking-wider border-t border-border-subtle">
-                      Owner Governance
-                    </div>
+                    {/* Governance Actions Section */}
+                    {(canVerifyOrClose || canGovernTicket) && (
+                      <div className="px-2.5 pt-2 py-0.5 text-[11px] font-bold text-text-muted uppercase tracking-wider border-t border-border-subtle">
+                        Governance Actions
+                      </div>
+                    )}
 
-                    {/* Verify & close (Owner only, shown only when passed to owner or held by owner in progress) */}
-                    {isVerifyCloseEligible &&
+                    {/* Verify & close (Owner, Manager, and Team Lead when eligible) */}
+                    {canVerifyOrClose && isVerifyCloseEligible &&
                       renderActionItem({
                         label: 'Verify & close',
                         icon: 'verified',
@@ -961,8 +948,8 @@ export const TicketDetailsPage = () => {
                         },
                       })}
 
-                    {/* Close ticket (Owner only, shown when not in verify & close mode) */}
-                    {!isVerifyCloseEligible &&
+                    {/* Close ticket (Owner, Manager, and Team Lead when not in verify & close mode) */}
+                    {canVerifyOrClose && !isVerifyCloseEligible &&
                       renderActionItem({
                         label: 'Close ticket',
                         icon: 'close_fullscreen',
@@ -974,29 +961,31 @@ export const TicketDetailsPage = () => {
                         },
                       })}
 
-                    {/* Reopen ticket (Owner only) */}
-                    {renderActionItem({
-                      label: 'Reopen ticket',
-                      icon: 'restart_alt',
-                      enabled: reopenEnabled,
-                      disabledReason: reopenDisabledReason,
-                      onClick: () => {
-                        setIsActionMenuOpen(false);
-                        setIsReopenModalOpen(true);
-                      },
-                    })}
+                    {/* Reopen ticket (Owner, or Creator Manager / Team Lead) */}
+                    {canGovernTicket &&
+                      renderActionItem({
+                        label: 'Reopen ticket',
+                        icon: 'restart_alt',
+                        enabled: reopenEnabled,
+                        disabledReason: reopenDisabledReason,
+                        onClick: () => {
+                          setIsActionMenuOpen(false);
+                          setIsReopenModalOpen(true);
+                        },
+                      })}
 
-                    {/* Reassign (Owner only, any ticket that is not closed) */}
-                    {renderActionItem({
-                      label: 'Reassign (Owner)',
-                      icon: 'assignment_ind',
-                      enabled: reassignEnabled,
-                      disabledReason: reassignDisabledReason,
-                      onClick: () => {
-                        setIsActionMenuOpen(false);
-                        setIsReassignModalOpen(true);
-                      },
-                    })}
+                    {/* Reassign (Owner, or Creator Manager / Team Lead; any ticket that is not closed) */}
+                    {canGovernTicket &&
+                      renderActionItem({
+                        label: isOwner ? 'Reassign (Owner)' : 'Reassign ticket',
+                        icon: 'assignment_ind',
+                        enabled: reassignEnabled,
+                        disabledReason: reassignDisabledReason,
+                        onClick: () => {
+                          setIsActionMenuOpen(false);
+                          setIsReassignModalOpen(true);
+                        },
+                      })}
                   </div>
                 )}
               </div>
@@ -1073,13 +1062,15 @@ export const TicketDetailsPage = () => {
                   <h1 className="font-headline-lg text-headline-lg text-text-primary tracking-tight">
                     {ticket.title}
                   </h1>
-                  <button
-                    onClick={() => setIsEditingTitle(true)}
-                    className="p-1 text-text-muted hover:text-primary transition-colors opacity-80 group-hover:opacity-100"
-                    title="Edit title"
-                  >
-                    <span className="material-symbols-outlined text-lg">edit</span>
-                  </button>
+                  {canEditTicket && (
+                    <button
+                      onClick={() => setIsEditingTitle(true)}
+                      className="p-1 text-text-muted hover:text-primary transition-colors opacity-80 group-hover:opacity-100"
+                      title="Edit title"
+                    >
+                      <span className="material-symbols-outlined text-lg">edit</span>
+                    </button>
+                  )}
                 </>
               )}
             </div>
