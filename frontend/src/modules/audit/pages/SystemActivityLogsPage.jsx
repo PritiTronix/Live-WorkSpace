@@ -1,11 +1,16 @@
 import React, { useState, useEffect } from 'react';
 import { Link } from 'react-router-dom';
 import { auditLogsService } from '../../../services/auditLogsService';
+import { authService } from '../../../services/api';
 import LogDetailDrawer from '../components/LogDetailDrawer';
 import AuditExportDialog from '../components/AuditExportDialog';
 import { resolveApiUrl } from '../../../utils/apiUrl';
+import { canAccessOrgAuditLogs } from '../../roles-permissions/constants/roleDefinitions';
 
 export const SystemActivityLogsPage = () => {
+  const currentUser = authService.getCurrentUserSync();
+  const isAuthorizedForAuditLogs = canAccessOrgAuditLogs(currentUser);
+
   // Filters & Pagination State
   const [search, setSearch] = useState('');
   const [timeHorizon, setTimeHorizon] = useState('7d');
@@ -26,14 +31,22 @@ export const SystemActivityLogsPage = () => {
 
   // Load real organization actors for filter dropdown (F-12)
   useEffect(() => {
+    if (!isAuthorizedForAuditLogs) {
+      setIsLoading(false);
+      return;
+    }
     auditLogsService.getActors().then((data) => {
       setActorsList(Array.isArray(data) ? data : []);
     }).catch(() => {
       setActorsList([]);
     });
-  }, []);
+  }, [isAuthorizedForAuditLogs]);
 
   const fetchLogs = () => {
+    if (!isAuthorizedForAuditLogs) {
+      setIsLoading(false);
+      return;
+    }
     setIsLoading(true);
     auditLogsService
       .listLogs({
@@ -59,7 +72,37 @@ export const SystemActivityLogsPage = () => {
 
   useEffect(() => {
     fetchLogs();
-  }, [timeHorizon, eventType, severity, statusFilter, actorId, page, pageSize]);
+  }, [isAuthorizedForAuditLogs, timeHorizon, eventType, severity, statusFilter, actorId, page, pageSize]);
+
+  if (!isAuthorizedForAuditLogs) {
+    return (
+      <div className="p-space-lg max-w-3xl mx-auto">
+        <div
+          className="bg-surface-card border border-border-subtle rounded-2xl p-8 text-center space-y-4 shadow-sm"
+          role="alert"
+        >
+          <div className="w-12 h-12 rounded-2xl bg-error-container/30 text-severity-blocker flex items-center justify-center mx-auto">
+            <span className="material-symbols-outlined text-[24px]">lock</span>
+          </div>
+          <div className="space-y-1">
+            <h1 className="font-headline-md text-headline-md text-text-primary">
+              Organization Audit Logs Restricted
+            </h1>
+            <p className="font-body-md text-body-md text-text-secondary max-w-md mx-auto">
+              Organization-wide audit logs and exports are available only to Workspace Owners and Administrators. Project and ticket activity remains accessible within authorized workspaces.
+            </p>
+          </div>
+          <Link
+            to="/workspace/dashboard"
+            className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-btn-primary text-on-primary font-label-md text-label-md font-semibold hover:bg-primary-hover transition-colors"
+          >
+            <span className="material-symbols-outlined text-[18px]">arrow_back</span>
+            <span>Back to Workspace</span>
+          </Link>
+        </div>
+      </div>
+    );
+  }
 
   // Handle search with enter or button
   const handleSearchSubmit = (e) => {

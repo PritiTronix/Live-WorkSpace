@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { projectsService } from '../../services/projectsService';
 import { authService } from '../../services/api';
+import { getEffectiveOrgRole } from '../roles-permissions/constants/roleDefinitions';
 
 /**
  * ProjectOptionsMenu (Screen 36 - Stitch ID 859f7eb7e2094d4881827d3a5eda8205)
@@ -103,7 +104,7 @@ export const ProjectOptionsMenu = ({
   };
 
   const currentUser = authService.getCurrentUserSync();
-  const userRole = (currentUser?.role || '').toLowerCase();
+  const userRole = getEffectiveOrgRole(currentUser, project?.organization_id);
   const canEditProject = useMemo(() => {
     if (!currentUser || !project) return false;
     const isOrgAdmin = ['owner', 'admin'].includes(userRole);

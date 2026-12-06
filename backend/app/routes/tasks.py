@@ -24,12 +24,16 @@ from backend.app.models import (
 )
 from backend.app.enums import TaskStatus, TaskPriority, TaskType
 from backend.app.core.websockets import ws_manager, authenticate_ws, revalidate_ws_membership
+from backend.app.services.membership_auth import normalize_org_role
 from backend.app.services.project_auth import (
     accessible_project_filter,
     broadcast_project_ws,
+    CONTRIBUTOR_PROJECT_ROLES,
+    ensure_project_write_access,
     get_accessible_project_ids,
     get_accessible_project_or_404,
     get_restricted_project_authorized_user_ids,
+    is_effective_project_viewer,
     is_project_accessible,
     is_restricted_project,
 )
@@ -72,10 +76,15 @@ TASK_DETAIL_FIELDS = {
 TASK_STATUS_FIELDS = {"status"}
 
 
-def _compute_task_permissions(t: Task, current_user: Optional[User]) -> TaskPermissions:
-    if not current_user:
+def _compute_task_permissions(
+    t: Task,
+    current_user: Optional[User],
+    *,
+    is_read_only_viewer: bool = False,
+) -> TaskPermissions:
+    if not current_user or is_read_only_viewer:
         return TaskPermissions(can_edit_details=False, can_change_status=False, can_delete=False)
-    user_role = (current_user.role or "").lower().strip()
+    user_role = normalize_org_role(current_user.role)
     is_owner_or_admin = user_role in ("owner", "admin")
     is_creator = (current_user.id == t.reporter_id)
     is_assignee = (current_user.id == t.assignee_id)
@@ -199,7 +208,12 @@ def _format_task_activity_read(act: TaskActivity, actor: Optional[User]) -> Task
     )
 
 
-def _format_task_read(t: Task, current_user: Optional[User] = None) -> TaskRead:
+def _format_task_read(
+    t: Task,
+    current_user: Optional[User] = None,
+    *,
+    is_read_only_viewer: Optional[bool] = None,
+) -> TaskRead:
     assignee_actor = _build_actor_schema(getattr(t, "assignee", None), getattr(t, "assignee_id", None))
     reporter_actor = _build_actor_schema(getattr(t, "reporter", None), getattr(t, "reporter_id", None))
     tickets_list = getattr(t, "tickets", None) or []
@@ -209,6 +223,11 @@ def _format_task_read(t: Task, current_user: Optional[User] = None) -> TaskRead:
         if (getattr(tk, "status", None) or "").lower() not in ("closed", "resolved")
     )
     project_obj = getattr(t, "project", None)
+    eff_viewer = (
+        is_read_only_viewer
+        if is_read_only_viewer is not None
+        else (normalize_org_role(getattr(current_user, "role", None)) == "viewer" if current_user else False)
+    )
     return TaskRead(
         id=t.id,
         task_number=t.task_number,
@@ -237,7 +256,7 @@ def _format_task_read(t: Task, current_user: Optional[User] = None) -> TaskRead:
         assignee=assignee_actor,
         reporter=reporter_actor,
         assigner=reporter_actor,
-        permissions=_compute_task_permissions(t, current_user),
+        permissions=_compute_task_permissions(t, current_user, is_read_only_viewer=eff_viewer),
     )
 
 
@@ -264,6 +283,7 @@ async def _get_authorized_task(
     db: AsyncSession,
     *,
     options=None,
+    require_write: bool = False,
 ) -> Task:
     stmt = (
         select(Task)
@@ -274,8 +294,10 @@ async def _get_authorized_task(
     task = res.scalars().first()
     if not task:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Task not found")
-    if task.project_id and not await is_project_accessible(db, task.project, current_user, allow_org_admin=False):
+    if task.project_id and not await is_project_accessible(db, task.project, current_user):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Task not found")
+    if require_write:
+        await ensure_project_write_access(db, task.project, current_user, action_label="modify tasks")
     return task
 
 
@@ -352,7 +374,38 @@ async def list_tasks(
     res = await db.execute(query)
     tasks = res.scalars().all()
 
-    items = [_format_task_read(t, current_user) for t in tasks]
+    task_proj_ids = list({t.project_id for t in tasks if t.project_id})
+    pm_roles_by_proj: dict[str, str] = {}
+    if task_proj_ids:
+        pm_res = await db.execute(
+            select(ProjectMember.project_id, ProjectMember.role).where(
+                ProjectMember.project_id.in_(task_proj_ids),
+                ProjectMember.user_id == current_user.id,
+            )
+        )
+        pm_roles_by_proj = {
+            pid: (prole or "").strip().lower()
+            for pid, prole in pm_res.all()
+        }
+
+    eff_org_role = normalize_org_role(current_user.role)
+    items = []
+    for t in tasks:
+        if eff_org_role == "owner":
+            is_ro = False
+        elif not t.project_id or not t.project:
+            is_ro = eff_org_role == "viewer"
+        elif t.project.lead_id == current_user.id:
+            is_ro = False
+        else:
+            pm_r = pm_roles_by_proj.get(t.project_id)
+            if pm_r == "viewer":
+                is_ro = True
+            elif eff_org_role == "viewer":
+                is_ro = pm_r not in CONTRIBUTOR_PROJECT_ROLES
+            else:
+                is_ro = False
+        items.append(_format_task_read(t, current_user, is_read_only_viewer=is_ro))
     return TaskListResponse(items=items, total=total, page=page, page_size=page_size)
 
 
@@ -418,7 +471,8 @@ async def get_task(
             selectinload(Task.tickets),
         ),
     )
-    return _format_task_read(t, current_user)
+    is_ro = await is_effective_project_viewer(db, t.project, current_user)
+    return _format_task_read(t, current_user, is_read_only_viewer=is_ro)
 
 
 @router.post("", response_model=TaskRead, status_code=status.HTTP_201_CREATED, summary="Create task")
@@ -434,7 +488,7 @@ async def create_task(
     task_id = str(uuid4())
 
     # RBAC: Changing assigner from self requires elevated privilege (owner, admin, manager, lead)
-    user_role = (current_user.role or "").lower()
+    user_role = normalize_org_role(current_user.role)
     can_change_assigner = user_role in ("owner", "admin", "manager", "lead")
     if assigner_id != current_user.id and not can_change_assigner:
         raise HTTPException(
@@ -464,35 +518,11 @@ async def create_task(
                 detail="Assigner does not belong to your organization"
             )
 
-    # Validate project belongs to user's organization and caller has access
+    # Validate project belongs to user's organization, restricted access, and write permission (non-Viewer)
     project = None
     if payload.project_id:
-        p_res = await db.execute(
-            select(Project).where(
-                Project.id == payload.project_id,
-                Project.organization_id == current_user.organization_id
-            )
-        )
-        project = p_res.scalars().first()
-        if not project:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="Referenced project does not exist or does not belong to your organization"
-            )
-        if (project.visibility or "").lower() == "restricted":
-            is_org_admin = user_role in ("owner", "admin")
-            if not is_org_admin and project.lead_id != current_user.id:
-                caller_pm = await db.execute(
-                    select(ProjectMember).where(
-                        ProjectMember.project_id == project.id,
-                        ProjectMember.user_id == current_user.id,
-                    )
-                )
-                if not caller_pm.scalars().first():
-                    raise HTTPException(
-                        status_code=status.HTTP_403_FORBIDDEN,
-                        detail="Forbidden: You do not have access to create tasks in this restricted project."
-                    )
+        project = await get_accessible_project_or_404(db, payload.project_id, current_user)
+    await ensure_project_write_access(db, project, current_user, action_label="create tasks")
 
     # Validate assignee belongs to organization and project
     if assignee_id:
@@ -663,19 +693,24 @@ async def create_task(
 
     assign_ws_events = []
     if assignee_id and assignee_id != current_user.id:
-        actor_name = _get_actor_display_name(current_user)
-        assign_ws_events = create_in_app_notifications(
-            db,
-            organization_id=current_user.organization_id,
-            recipient_ids=[assignee_id],
-            notif_type="task_assigned",
-            title="New Task Assigned to You",
-            body=f"{actor_name} assigned task {new_task.task_number} ({new_task.title}) to you",
-            actor_id=current_user.id,
-            target_id=new_task.id,
-            target_type="task",
-            target_route=f"/workspace/tasks?task_id={new_task.id}",
-        )
+        can_notify_assignee = True
+        if project and is_restricted_project(project):
+            authorized_ids = await get_restricted_project_authorized_user_ids(db, project)
+            can_notify_assignee = assignee_id in authorized_ids
+        if can_notify_assignee:
+            actor_name = _get_actor_display_name(current_user)
+            assign_ws_events = create_in_app_notifications(
+                db,
+                organization_id=current_user.organization_id,
+                recipient_ids=[assignee_id],
+                notif_type="task_assigned",
+                title="New Task Assigned to You",
+                body=f"{actor_name} assigned task {new_task.task_number} ({new_task.title}) to you",
+                actor_id=current_user.id,
+                target_id=new_task.id,
+                target_type="task",
+                target_route=f"/workspace/tasks?task_id={new_task.id}",
+            )
 
     await db.commit()
     if assign_ws_events:
@@ -695,7 +730,8 @@ async def create_task(
         .where(Task.id == task_id)
     )
     saved_task = res.scalars().first()
-    task_read = _format_task_read(saved_task, current_user)
+    is_ro = await is_effective_project_viewer(db, saved_task.project, current_user)
+    task_read = _format_task_read(saved_task, current_user, is_read_only_viewer=is_ro)
 
     # Real-time broadcast scoped cleanly for restricted projects
     await broadcast_project_ws(
@@ -757,9 +793,10 @@ async def update_task(
             selectinload(Task.attachments),
             selectinload(Task.tickets),
         ),
+        require_write=True,
     )
 
-    user_role = (current_user.role or "").lower().strip()
+    user_role = normalize_org_role(current_user.role)
     is_admin_or_owner = user_role in ("owner", "admin")
     is_creator = (current_user.id == t.reporter_id)
     is_assignee = (current_user.id == t.assignee_id)
@@ -998,19 +1035,24 @@ async def update_task(
                 meta={"old_assignee_name": old_name, "new_assignee_name": new_name}
             )
             if target_assignee and target_assignee != current_user.id:
-                actor_name = _get_actor_display_name(current_user)
-                reassign_ws_events = create_in_app_notifications(
-                    db,
-                    organization_id=current_user.organization_id,
-                    recipient_ids=[target_assignee],
-                    notif_type="task_assigned",
-                    title="Task Assigned to You",
-                    body=f"{actor_name} assigned task {t.task_number} ({t.title}) to you",
-                    actor_id=current_user.id,
-                    target_id=t.id,
-                    target_type="task",
-                    target_route=f"/workspace/tasks?task_id={t.id}",
-                )
+                can_notify_assignee = True
+                if t.project and is_restricted_project(t.project):
+                    authorized_ids = await get_restricted_project_authorized_user_ids(db, t.project)
+                    can_notify_assignee = target_assignee in authorized_ids
+                if can_notify_assignee:
+                    actor_name = _get_actor_display_name(current_user)
+                    reassign_ws_events = create_in_app_notifications(
+                        db,
+                        organization_id=current_user.organization_id,
+                        recipient_ids=[target_assignee],
+                        notif_type="task_assigned",
+                        title="Task Assigned to You",
+                        body=f"{actor_name} assigned task {t.task_number} ({t.title}) to you",
+                        actor_id=current_user.id,
+                        target_id=t.id,
+                        target_type="task",
+                        target_route=f"/workspace/tasks?task_id={t.id}",
+                    )
 
     t.updated_at = now
     await db.commit()
@@ -1031,7 +1073,8 @@ async def update_task(
         .where(Task.id == task_id)
     )
     updated_task = refetch.scalars().first()
-    task_read = _format_task_read(updated_task, current_user)
+    is_ro = await is_effective_project_viewer(db, updated_task.project, current_user)
+    task_read = _format_task_read(updated_task, current_user, is_read_only_viewer=is_ro)
 
     await broadcast_project_ws(
         db,
@@ -1077,9 +1120,9 @@ async def change_task_status(
     except Exception:
         pass
 
-    t = await _get_authorized_task(task_id, current_user, db)
+    t = await _get_authorized_task(task_id, current_user, db, require_write=True)
 
-    user_role = (current_user.role or "").lower().strip()
+    user_role = normalize_org_role(current_user.role)
     is_admin_or_owner = user_role in ("owner", "admin")
     is_creator = (current_user.id == t.reporter_id)
     is_assignee = (current_user.id == t.assignee_id)
@@ -1110,9 +1153,9 @@ async def delete_task(
     db: AsyncSession = Depends(get_db),
 ):
     """Delete task and broadcast deletion event (restricted to creator, owner, or admin)."""
-    t = await _get_authorized_task(task_id, current_user, db)
+    t = await _get_authorized_task(task_id, current_user, db, require_write=True)
 
-    user_role = (current_user.role or "").lower().strip()
+    user_role = normalize_org_role(current_user.role)
     is_admin_or_owner = user_role in ("owner", "admin")
     is_creator = (current_user.id == t.reporter_id)
 
@@ -1253,7 +1296,7 @@ async def add_comment(
     db: AsyncSession = Depends(get_db),
 ):
     """Add a new comment to a task."""
-    task = await _get_authorized_task(task_id, current_user, db)
+    task = await _get_authorized_task(task_id, current_user, db, require_write=True)
 
     cid = str(uuid4())
     now = datetime.now(timezone.utc)
@@ -1314,7 +1357,7 @@ async def update_comment(
     db: AsyncSession = Depends(get_db),
 ):
     """Edit comment body."""
-    task = await _get_authorized_task(task_id, current_user, db)
+    task = await _get_authorized_task(task_id, current_user, db, require_write=True)
 
     c_res = await db.execute(
         select(TaskComment).options(selectinload(TaskComment.author)).where(TaskComment.id == comment_id, TaskComment.task_id == task_id)
@@ -1374,7 +1417,7 @@ async def delete_comment(
     db: AsyncSession = Depends(get_db),
 ):
     """Delete a task comment."""
-    task = await _get_authorized_task(task_id, current_user, db)
+    task = await _get_authorized_task(task_id, current_user, db, require_write=True)
 
     c_res = await db.execute(
         select(TaskComment).where(TaskComment.id == comment_id, TaskComment.task_id == task_id)
@@ -1461,7 +1504,7 @@ async def register_attachment(
     db: AsyncSession = Depends(get_db),
 ):
     """Register attachment metadata after upload."""
-    task = await _get_authorized_task(task_id, current_user, db)
+    task = await _get_authorized_task(task_id, current_user, db, require_write=True)
 
     aid = str(uuid4())
     now = datetime.now(timezone.utc)
@@ -1521,7 +1564,7 @@ async def delete_attachment(
     db: AsyncSession = Depends(get_db),
 ):
     """Delete a task attachment."""
-    task = await _get_authorized_task(task_id, current_user, db)
+    task = await _get_authorized_task(task_id, current_user, db, require_write=True)
 
     a_res = await db.execute(
         select(TaskAttachment).where(TaskAttachment.id == attachment_id, TaskAttachment.task_id == task_id)
@@ -1581,7 +1624,7 @@ async def link_ticket(
     if not target_ticket_id:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="ticket_id is required")
 
-    task = await _get_authorized_task(task_id, current_user, db)
+    task = await _get_authorized_task(task_id, current_user, db, require_write=True)
 
     tick_res = await db.execute(
         select(Ticket)
@@ -1589,8 +1632,9 @@ async def link_ticket(
         .where(Ticket.id == target_ticket_id)
     )
     ticket = tick_res.scalars().first()
-    if not ticket or not await is_project_accessible(db, ticket.project, current_user, allow_org_admin=False):
+    if not ticket or not await is_project_accessible(db, ticket.project, current_user):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Ticket not found")
+    await ensure_project_write_access(db, ticket.project, current_user, action_label="link tickets to tasks")
 
     # If task has a project, ticket must belong to the same project
     if task.project_id and ticket.project_id and ticket.project_id != task.project_id:
@@ -1707,7 +1751,7 @@ async def unlink_ticket(
     db: AsyncSession = Depends(get_db),
 ):
     """Unlink a ticket from this task."""
-    task = await _get_authorized_task(task_id, current_user, db)
+    task = await _get_authorized_task(task_id, current_user, db, require_write=True)
 
     tick_res = await db.execute(
         select(Ticket)

@@ -1,8 +1,11 @@
 import React, { useState } from 'react';
 import { filesService } from '../../../services/filesService';
-import { DEFAULT_USER, resolveApiUrl } from '../../../services/api';
+import { authService, DEFAULT_USER, resolveApiUrl } from '../../../services/api';
+import { canDeleteProjectFile } from '../../roles-permissions/constants/roleDefinitions';
 
-export const FilePreviewDrawer = ({ file, isOpen, onClose, onFileDeleted }) => {
+export const FilePreviewDrawer = ({ file, project = null, isOpen, onClose, onFileDeleted }) => {
+  const currentUser = authService.getCurrentUserSync();
+  const canDelete = canDeleteProjectFile(currentUser, file, project);
   const [isDeleting, setIsDeleting] = useState(false);
   const [deleteError, setDeleteError] = useState(null);
   const [copied, setCopied] = useState(false);
@@ -186,15 +189,19 @@ export const FilePreviewDrawer = ({ file, isOpen, onClose, onFileDeleted }) => {
 
       {/* Drawer Actions Footer */}
       <div className="p-4 border-t border-border-subtle bg-canvas-lavender/40 flex items-center justify-between gap-2">
-        <button
-          type="button"
-          onClick={handleDelete}
-          disabled={isDeleting}
-          className="p-2 text-severity-blocker hover:bg-error-container/20 rounded-lg transition-colors flex items-center gap-1 font-label-md text-label-md cursor-pointer"
-        >
-          <span className="material-symbols-outlined text-[18px]">delete</span>
-          <span>{isDeleting ? 'Deleting...' : 'Delete'}</span>
-        </button>
+        {canDelete ? (
+          <button
+            type="button"
+            onClick={handleDelete}
+            disabled={isDeleting}
+            className="p-2 text-severity-blocker hover:bg-error-container/20 rounded-lg transition-colors flex items-center gap-1 font-label-md text-label-md cursor-pointer"
+          >
+            <span className="material-symbols-outlined text-[18px]">delete</span>
+            <span>{isDeleting ? 'Deleting...' : 'Delete'}</span>
+          </button>
+        ) : (
+          <span className="text-xs text-text-muted">Read-only file access</span>
+        )}
 
         <div className="flex items-center gap-2">
           <button

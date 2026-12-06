@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  canUserDeleteTicket,
   canUserVerifyOrCloseTicket,
   canUserGovernTicket,
   getVerifyCloseActionState,
@@ -211,4 +212,35 @@ test('getUserRoleInTicketOrg & permission helpers revoke role when membership is
   };
   assert.equal(canUserGovernTicket(suspendedManager, createdByMgr), false);
   assert.equal(canUserVerifyOrCloseTicket(suspendedManager, createdByMgr), false);
+});
+
+test('canUserDeleteTicket and project-level viewer enforce final Batch 1 policies', () => {
+  const openTicket = { id: 't_open', reporter_id: 'u_mem', assignee_id: 'u_mgr', project: baseProject };
+  const restrictedTicket = {
+    id: 't_sec',
+    reporter_id: 'u_lead',
+    project: { ...baseProject, visibility: 'restricted', members: [{ user_id: 'u_lead', role: 'lead' }] },
+  };
+  const projectViewerAdmin = {
+    id: 't_pva',
+    project: { ...baseProject, members: [{ user_id: 'u_adm', role: 'viewer' }] },
+  };
+
+  assert.equal(canUserDeleteTicket({ id: 'u_own', role: 'owner' }, restrictedTicket), true);
+  assert.equal(canUserDeleteTicket({ id: 'u_adm', role: 'admin' }, openTicket), true);
+  assert.equal(canUserDeleteTicket({ id: 'u_adm', role: 'admin' }, restrictedTicket), false);
+  assert.equal(canUserDeleteTicket({ id: 'u_adm', role: 'admin' }, projectViewerAdmin), false);
+  assert.equal(canUserDeleteTicket({ id: 'u_mgr', role: 'manager' }, openTicket), false);
+  assert.equal(canUserDeleteTicket({ id: 'usr_proj_lead', role: 'lead' }, openTicket), false);
+  assert.equal(canUserDeleteTicket({ id: 'u_mem', role: 'member' }, openTicket), false);
+  assert.equal(canUserDeleteTicket({ id: 'u_vw', role: 'viewer' }, openTicket), false);
+
+  // Project-level viewer remains read-only for verify/close even with org manager role
+  assert.equal(
+    canUserVerifyOrCloseTicket(
+      { id: 'u_mgr', role: 'manager' },
+      { id: 't_pv', status: 'passed', project: { ...baseProject, members: [{ user_id: 'u_mgr', role: 'viewer' }] } }
+    ),
+    false
+  );
 });

@@ -2,12 +2,24 @@
  * Shared Ticket Lifecycle Permission Helpers
  * Aligns frontend action visibility and eligibility with backend authorization rules.
  */
+import {
+  normalizeOrgRole,
+  isEffectiveProjectViewer,
+  isProjectAccessibleToUser,
+} from '../../roles-permissions/constants/roleDefinitions.js';
 
 export const VERIFY_CLOSE_ORG_ROLES = new Set([
   'owner',
   'manager',
   'project_manager',
   'lead',
+]);
+
+export const VERIFY_CLOSE_PROJECT_ROLES = new Set([
+  'owner',
+  'lead',
+  'manager',
+  'project_manager',
 ]);
 
 /**
@@ -29,11 +41,11 @@ export function getUserRoleInTicketOrg(currentUser, ticket) {
         (m) => !m.status || m.status === 'active'
       );
       return activeMembership?.role
-        ? String(activeMembership.role).trim().toLowerCase()
+        ? normalizeOrgRole(activeMembership.role)
         : '';
     }
   }
-  return String(currentUser.role || '').trim().toLowerCase();
+  return currentUser.role ? normalizeOrgRole(currentUser.role) : '';
 }
 
 /**
@@ -57,21 +69,40 @@ function hasManagerOrLeadScope(currentUser, ticket) {
     return true;
   }
 
+  const project = ticket.project || null;
+  if (project && !isProjectAccessibleToUser(currentUser, project)) {
+    return false;
+  }
+
   const currentUserId = currentUser.id || currentUser.sub;
   const orgRole = getUserRoleInTicketOrg(currentUser, ticket);
   const isProjectLead = Boolean(
     currentUserId &&
-      ticket?.project?.lead_id &&
-      ticket.project.lead_id === currentUserId
+      project?.lead_id &&
+      project.lead_id === currentUserId
   );
 
-  const isRestricted =
-    String(ticket?.project?.visibility || 'organization').toLowerCase() === 'restricted';
-  if (isRestricted && !isProjectLead) {
+  let pmRole = '';
+  if (Array.isArray(project?.members) && currentUserId) {
+    const pm = project.members.find((m) => (m?.user_id || m?.id) === currentUserId);
+    pmRole = String(pm?.role || '').trim().toLowerCase();
+  }
+
+  // Project-level viewer remains read-only unless designated Project Lead
+  if (pmRole === 'viewer' && !isProjectLead) {
     return false;
   }
 
-  return VERIFY_CLOSE_ORG_ROLES.has(orgRole) || isProjectLead;
+  return VERIFY_CLOSE_ORG_ROLES.has(orgRole) || isProjectLead || VERIFY_CLOSE_PROJECT_ROLES.has(pmRole);
+}
+
+export function canUserDeleteTicket(currentUser, ticket) {
+  if (!currentUser || !ticket) return false;
+  if (isOrganizationOwner(currentUser, ticket)) return true;
+  const orgRole = getUserRoleInTicketOrg(currentUser, ticket);
+  if (orgRole !== 'admin') return false;
+  if (ticket.project && !isProjectAccessibleToUser(currentUser, ticket.project)) return false;
+  return !isEffectiveProjectViewer(currentUser, ticket.project || null);
 }
 
 /**

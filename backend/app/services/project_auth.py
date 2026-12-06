@@ -3,8 +3,11 @@ Centralized Organization & Project Authorization Service.
 
 Single source of truth for:
 - Organization scoping via active memberships
-- Restricted project visibility (`visibility == "restricted"`)
-- Designated Project Lead & ProjectMember authorization
+- Standardized restricted project visibility (`visibility == "restricted"`):
+  * Organization Owner has full org-wide access within own organization.
+  * ALL other roles, INCLUDING Administrator, require explicit ProjectMember
+    or designated Project Lead assignment.
+- Organization-level vs Project-level Viewer read-only boundaries
 - Restricted-project WebSocket recipient resolution
 """
 from __future__ import annotations
@@ -21,7 +24,29 @@ from backend.app.models import Membership, Project, ProjectMember, User
 from backend.app.services.membership_auth import (
     get_authorized_org_ids_sync,
     get_user_org_role_sync,
+    normalize_org_role,
 )
+
+CONTRIBUTOR_PROJECT_ROLES: Set[str] = {
+    "owner",
+    "lead",
+    "admin",
+    "manager",
+    "project_manager",
+    "maintainer",
+    "developer",
+    "qa",
+    "contributor",
+    "member",
+}
+
+LEADERSHIP_PROJECT_ROLES: Set[str] = {
+    "owner",
+    "lead",
+    "admin",
+    "manager",
+    "project_manager",
+}
 
 
 def is_restricted_project(project: Optional[Project]) -> bool:
@@ -34,22 +59,17 @@ def has_org_wide_project_access(
     current_user: User,
     organization_id: Optional[str],
     *,
-    allow_org_admin: bool = False,
+    allow_org_admin: bool = False,  # Retained only for signature safety; ignored per policy
 ) -> bool:
     """
-    Organization Owner retains legitimate organization-wide access across all projects.
-    Admin org-wide bypass on restricted projects is opt-in ONLY where legacy module behavior
-    explicitly requires preserving it (e.g., discussions/project management); default is restricted
-    so Admins without ProjectMember/lead_id do not gain expanded access across newly guarded modules.
+    ONLY Organization Owner holds org-wide visibility across restricted projects.
+    Administrators and all other roles require explicit ProjectMember or lead_id assignment.
     """
+    _ = allow_org_admin
     if not organization_id:
         return False
-    role = get_user_org_role_sync(current_user, organization_id)
-    if role == "owner":
-        return True
-    if allow_org_admin and role == "admin":
-        return True
-    return False
+    role = normalize_org_role(get_user_org_role_sync(current_user, organization_id))
+    return role == "owner"
 
 
 def accessible_project_filter(
@@ -58,9 +78,8 @@ def accessible_project_filter(
     organization_id: Optional[str] = None,
     allow_org_admin: bool = False,
 ):
-    """
-    Build SQLAlchemy WHERE clauses selecting only Projects authorized for current_user.
-    """
+    """Build SQLAlchemy WHERE clauses selecting only Projects authorized for current_user."""
+    _ = allow_org_admin
     org_id = organization_id or current_user.organization_id
     if org_id:
         clauses = [Project.organization_id == org_id]
@@ -70,7 +89,7 @@ def accessible_project_filter(
             return [Project.id == "__no_authorized_org__"]
         clauses = [Project.organization_id.in_(auth_orgs)]
 
-    if not has_org_wide_project_access(current_user, org_id, allow_org_admin=allow_org_admin):
+    if not has_org_wide_project_access(current_user, org_id):
         clauses.append(
             or_(
                 Project.visibility != "restricted",
@@ -95,11 +114,11 @@ async def get_accessible_project_ids(
     allow_org_admin: bool = False,
 ) -> List[str]:
     """Return IDs of all projects the user is permitted to access in the organization."""
+    _ = allow_org_admin
     stmt = select(Project.id).where(
         *accessible_project_filter(
             current_user,
             organization_id=organization_id,
-            allow_org_admin=allow_org_admin,
         )
     )
     res = await db.execute(stmt)
@@ -113,7 +132,8 @@ async def is_project_accessible(
     *,
     allow_org_admin: bool = False,
 ) -> bool:
-    """Verify tenant match and restricted-project membership/lead authorization."""
+    """Verify tenant match and restricted-project membership/lead authorization (Owner-only bypass)."""
+    _ = allow_org_admin
     if not project:
         return False
     auth_orgs = get_authorized_org_ids_sync(current_user)
@@ -126,11 +146,7 @@ async def is_project_accessible(
     if not is_restricted_project(project):
         return True
 
-    if has_org_wide_project_access(
-        current_user,
-        project.organization_id,
-        allow_org_admin=allow_org_admin,
-    ):
+    if has_org_wide_project_access(current_user, project.organization_id):
         return True
 
     if project.lead_id == current_user.id:
@@ -154,6 +170,7 @@ async def get_accessible_project_or_404(
     with_relations: bool = False,
 ) -> Project:
     """Fetch project by ID or key inside caller's org and enforce restricted project access."""
+    _ = allow_org_admin
     auth_orgs = get_authorized_org_ids_sync(current_user)
     org_filter = (
         Project.organization_id == current_user.organization_id
@@ -171,12 +188,7 @@ async def get_accessible_project_or_404(
         )
     res = await db.execute(stmt)
     project = res.scalars().first()
-    if not project or not await is_project_accessible(
-        db,
-        project,
-        current_user,
-        allow_org_admin=allow_org_admin,
-    ):
+    if not project or not await is_project_accessible(db, project, current_user):
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Project not found or not accessible in your organization.",
@@ -184,15 +196,162 @@ async def get_accessible_project_or_404(
     return project
 
 
+async def get_project_member_role(
+    db: AsyncSession,
+    project: Optional[Project],
+    user: Optional[User],
+) -> Optional[str]:
+    """Return user's persisted lowercase role within `project`, or None."""
+    if not project or not user:
+        return None
+    res = await db.execute(
+        select(ProjectMember.role).where(
+            ProjectMember.project_id == project.id,
+            ProjectMember.user_id == user.id,
+        )
+    )
+    raw = res.scalars().first()
+    if not isinstance(raw, str):
+        return None
+    return raw.strip().lower() or None
+
+
+async def is_effective_project_viewer(
+    db: AsyncSession,
+    project: Optional[Project],
+    current_user: User,
+) -> bool:
+    """
+    Determine whether `current_user` is effectively read-only in `project` (or org-wide if project is None):
+    - Organization Owner and designated Project Lead are never treated as read-only Viewers.
+    - Explicit ProjectMember.role == 'viewer' forces read-only within that project (unless Owner or Lead).
+    - Organization Viewer is read-only UNLESS granted an explicit contributor/leadership ProjectMember role
+      (or designated as Project Lead) within that project.
+    """
+    org_id = project.organization_id if project else current_user.organization_id
+    org_role = normalize_org_role(
+        get_user_org_role_sync(current_user, org_id) if org_id else current_user.role
+    )
+    if org_role == "owner":
+        return False
+
+    if project is None:
+        return org_role == "viewer"
+
+    if project.lead_id and project.lead_id == current_user.id:
+        return False
+
+    pm_role = await get_project_member_role(db, project, current_user)
+    if pm_role == "viewer":
+        return True
+
+    if org_role == "viewer":
+        return pm_role not in CONTRIBUTOR_PROJECT_ROLES
+
+    return False
+
+
+async def ensure_project_write_access(
+    db: AsyncSession,
+    project: Optional[Project],
+    current_user: User,
+    *,
+    action_label: str = "modify workspace content",
+) -> None:
+    """
+    Raise 404 if project is inaccessible and 403 if the user is effectively read-only (org or project Viewer).
+    """
+    if project is not None and not await is_project_accessible(db, project, current_user):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Project not found or not accessible in your organization.",
+        )
+
+    if await is_effective_project_viewer(db, project, current_user):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "code": "viewer_read_only",
+                "message": f"Read-only Viewers are not permitted to {action_label}.",
+            },
+        )
+
+
+async def has_project_role_or_org_role(
+    db: AsyncSession,
+    project: Optional[Project],
+    current_user: User,
+    *,
+    allowed_org_roles: Set[str],
+    allowed_project_roles: Set[str] = LEADERSHIP_PROJECT_ROLES,
+    include_project_lead: bool = True,
+) -> bool:
+    """
+    Check whether caller holds an allowed organization role (when not project-viewer overridden)
+    or an explicitly granted project role within `project`.
+    """
+    if not project or not await is_project_accessible(db, project, current_user):
+        return False
+
+    org_role = normalize_org_role(get_user_org_role_sync(current_user, project.organization_id))
+    if org_role == "owner":
+        return True
+
+    if include_project_lead and project.lead_id and project.lead_id == current_user.id:
+        return True
+
+    pm_role = await get_project_member_role(db, project, current_user)
+    if pm_role == "viewer":
+        return False
+
+    if org_role in allowed_org_roles and org_role != "viewer":
+        return True
+
+    return bool(pm_role and pm_role in allowed_project_roles)
+
+
+async def can_delete_project_file(
+    db: AsyncSession,
+    project: Project,
+    uploader_id: Optional[str],
+    current_user: User,
+) -> bool:
+    """
+    Project file deletion policy:
+    - Allowed for Owner, authorized Administrator (with project access), designated Project Lead,
+      and original uploader.
+    - Effective read-only Viewers (including original uploaders) are denied.
+    """
+    if not await is_project_accessible(db, project, current_user):
+        return False
+
+    if await is_effective_project_viewer(db, project, current_user):
+        return False
+
+    org_role = normalize_org_role(get_user_org_role_sync(current_user, project.organization_id))
+    if org_role in ("owner", "admin"):
+        return True
+
+    if project.lead_id and project.lead_id == current_user.id:
+        return True
+
+    pm_role = await get_project_member_role(db, project, current_user)
+    if pm_role in ("owner", "lead", "admin"):
+        return True
+
+    return bool(uploader_id and uploader_id == current_user.id)
+
+
 async def get_restricted_project_authorized_user_ids(
     db: AsyncSession,
     project: Project,
     *,
-    include_admins: bool = False,
+    include_admins: bool = False,  # Retained only for signature compatibility; non-member admins NEVER bypass
 ) -> Set[str]:
     """
-    Resolve active user IDs authorized to receive live WebSocket events for a restricted project.
+    Resolve active user IDs authorized to receive live WebSocket/notification events for a restricted project.
     """
+    _ = include_admins
     authorized_ids: Set[str] = set()
     if project.lead_id:
         authorized_ids.add(project.lead_id)
@@ -204,12 +363,11 @@ async def get_restricted_project_authorized_user_ids(
         if uid:
             authorized_ids.add(uid)
 
-    priv_roles = ["owner", "admin"] if include_admins else ["owner"]
     owner_mem_res = await db.execute(
         select(Membership.user_id).where(
             Membership.organization_id == project.organization_id,
             Membership.status == "active",
-            Membership.role.in_(priv_roles),
+            Membership.role == "owner",
         )
     )
     for uid in owner_mem_res.scalars().all():
@@ -232,8 +390,9 @@ async def broadcast_project_ws(
 ) -> None:
     """
     Broadcast a WebSocket event scoped cleanly to authorized users when `project` is restricted,
-    or to the workspace when organization-wide (still scoped to active workspace sockets).
+    or to the workspace when organization-wide.
     """
+    _ = include_admins
     if not workspace_id:
         return
 
@@ -241,9 +400,7 @@ async def broadcast_project_ws(
         recipients = (
             precomputed_user_ids
             if precomputed_user_ids is not None
-            else await get_restricted_project_authorized_user_ids(
-                db, project, include_admins=include_admins
-            )
+            else await get_restricted_project_authorized_user_ids(db, project)
         )
         if payload is not None:
             await ws_manager.broadcast_payload_to_users(workspace_id, recipients, payload)

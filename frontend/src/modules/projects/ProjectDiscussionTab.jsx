@@ -11,6 +11,7 @@ import {
   getReactionInfo,
   formatDiscussionTimestamp,
 } from '../discussions/utils/discussionHelpers';
+import { canWriteInProject } from '../roles-permissions/constants/roleDefinitions';
 
 const PROJECT_REACTION_EMOJIS = ['👍', '🚀', '❤️'];
 
@@ -25,6 +26,7 @@ export const ProjectDiscussionTab = () => {
   const project = context?.project;
   const authContext = useContext(AuthContext);
   const currentUser = authContext?.user || authService.getCurrentUserSync();
+  const canStartDiscussion = canWriteInProject(currentUser, project);
 
   const [discussions, setDiscussions] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -199,14 +201,16 @@ export const ProjectDiscussionTab = () => {
             />
           </div>
 
-          <button
-            type="button"
-            onClick={() => setShowCreateModal(true)}
-            className="h-9 px-3.5 rounded-lg bg-btn-primary hover:bg-primary-hover text-on-primary font-label-md text-label-md flex items-center gap-1.5 shadow-sm transition-all whitespace-nowrap"
-          >
-            <span className="material-symbols-outlined text-[16px]">add_comment</span>
-            <span>+ New Discussion</span>
-          </button>
+          {canStartDiscussion && (
+            <button
+              type="button"
+              onClick={() => setShowCreateModal(true)}
+              className="h-9 px-3.5 rounded-lg bg-btn-primary hover:bg-primary-hover text-on-primary font-label-md text-label-md flex items-center gap-1.5 shadow-sm transition-all whitespace-nowrap"
+            >
+              <span className="material-symbols-outlined text-[16px]">add_comment</span>
+              <span>+ New Discussion</span>
+            </button>
+          )}
         </div>
       </div>
 

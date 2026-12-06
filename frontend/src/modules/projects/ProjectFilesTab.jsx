@@ -1,7 +1,9 @@
 import React, { useState, useEffect } from 'react';
 import { useParams, useOutletContext } from 'react-router-dom';
 import projectsService from '../../services/projectsService';
+import { authService } from '../../services/api';
 import { resolveApiUrl } from '../../utils/apiUrl';
+import { canDeleteProjectFile, canWriteInProject } from '../roles-permissions/constants/roleDefinitions';
 
 /**
  * Screen 44: Project Files Tab
@@ -12,6 +14,8 @@ export const ProjectFilesTab = () => {
   const { id } = useParams();
   const context = useOutletContext();
   const project = context?.project;
+  const currentUser = authService.getCurrentUserSync();
+  const canUploadFiles = canWriteInProject(currentUser, project);
 
   const [files, setFiles] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -202,14 +206,16 @@ export const ProjectFilesTab = () => {
             </button>
           </div>
 
-          <button
-            type="button"
-            onClick={() => setShowUploadModal(true)}
-            className="h-9 px-3.5 rounded-lg bg-btn-primary hover:bg-primary-hover text-on-primary font-label-md text-label-md flex items-center gap-1.5 shadow-sm transition-all whitespace-nowrap"
-          >
-            <span className="material-symbols-outlined text-[16px]">cloud_upload</span>
-            <span>+ Upload Files</span>
-          </button>
+          {canUploadFiles && (
+            <button
+              type="button"
+              onClick={() => setShowUploadModal(true)}
+              className="h-9 px-3.5 rounded-lg bg-btn-primary hover:bg-primary-hover text-on-primary font-label-md text-label-md flex items-center gap-1.5 shadow-sm transition-all whitespace-nowrap"
+            >
+              <span className="material-symbols-outlined text-[16px]">cloud_upload</span>
+              <span>+ Upload Files</span>
+            </button>
+          )}
         </div>
       </div>
 
@@ -261,13 +267,15 @@ export const ProjectFilesTab = () => {
                           </div>
                         </div>
 
-                        <button
-                          type="button"
-                          onClick={() => handleDelete(f.id)}
-                          className="text-text-muted hover:text-error transition-colors p-1"
-                        >
-                          <span className="material-symbols-outlined text-[16px]">delete</span>
-                        </button>
+                        {canDeleteProjectFile(currentUser, f, project) && (
+                          <button
+                            type="button"
+                            onClick={() => handleDelete(f.id)}
+                            className="text-text-muted hover:text-error transition-colors p-1"
+                          >
+                            <span className="material-symbols-outlined text-[16px]">delete</span>
+                          </button>
+                        )}
                       </div>
 
                       {f.linked_task_number && (
@@ -327,13 +335,15 @@ export const ProjectFilesTab = () => {
                           </div>
                         </div>
 
-                        <button
-                          type="button"
-                          onClick={() => handleDelete(f.id)}
-                          className="text-text-muted hover:text-error transition-colors p-1"
-                        >
-                          <span className="material-symbols-outlined text-[16px]">delete</span>
-                        </button>
+                        {canDeleteProjectFile(currentUser, f, project) && (
+                          <button
+                            type="button"
+                            onClick={() => handleDelete(f.id)}
+                            className="text-text-muted hover:text-error transition-colors p-1"
+                          >
+                            <span className="material-symbols-outlined text-[16px]">delete</span>
+                          </button>
+                        )}
                       </div>
 
                       {f.linked_task_number && (
@@ -385,13 +395,15 @@ export const ProjectFilesTab = () => {
                         <td className="py-3 px-4 text-text-secondary font-mono">{f.linked_task_number || '—'}</td>
                         <td className="py-3 px-4 text-text-secondary">{f.uploader?.full_name || 'Team member'}</td>
                         <td className="py-3 px-4 text-right">
-                          <button
-                            type="button"
-                            onClick={() => handleDelete(f.id)}
-                            className="text-text-muted hover:text-error transition-colors p-1"
-                          >
-                            <span className="material-symbols-outlined text-[16px]">delete</span>
-                          </button>
+                          {canDeleteProjectFile(currentUser, f, project) && (
+                            <button
+                              type="button"
+                              onClick={() => handleDelete(f.id)}
+                              className="text-text-muted hover:text-error transition-colors p-1"
+                            >
+                              <span className="material-symbols-outlined text-[16px]">delete</span>
+                            </button>
+                          )}
                         </td>
                       </tr>
                     ))}

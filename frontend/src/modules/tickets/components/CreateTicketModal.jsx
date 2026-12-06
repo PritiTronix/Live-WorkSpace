@@ -5,6 +5,7 @@ import { authService } from '../../../services/api';
 import { taskService } from '../../tasks/services/taskService';
 import { TASK_STATUS_LABEL } from '../../tasks/constants/taskEnums';
 import Modal from '../../design-system/components/Modal';
+import { getEffectiveOrgRole } from '../../roles-permissions/constants/roleDefinitions';
 
 const SLA_POLICY_ID_BY_SEVERITY = {
   blocker: 'sla_p0',
@@ -98,7 +99,7 @@ export const CreateTicketModal = ({
   const isProjectLocked = isFromTask || Boolean(taskId);
   const isTaskLocked = isFromTask;
 
-  const userRole = (currentUser?.role || '').toLowerCase();
+  const userRole = getEffectiveOrgRole(currentUser);
   const canOverrideSla = userRole === 'owner' || userRole === 'admin';
 
   const fetchProjectMembers = useCallback(async (targetProjId) => {

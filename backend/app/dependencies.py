@@ -10,7 +10,7 @@ from backend.app.core.config import settings
 from backend.app.database import get_db
 from backend.app.models import User, Membership
 from backend.app.core.websockets import ws_manager
-from backend.app.services.membership_auth import resolve_user_membership_context
+from backend.app.services.membership_auth import normalize_org_role, resolve_user_membership_context
 
 oauth2_scheme = OAuth2PasswordBearer(
     tokenUrl=f"{settings.API_V1_PREFIX}/auth/login",
@@ -19,14 +19,16 @@ oauth2_scheme = OAuth2PasswordBearer(
 
 _last_active_updating_users: Set[str] = set()
 
-# Standardized Enterprise RBAC Hierarchy
+# Standardized Enterprise RBAC Hierarchy (legacy aliases share canonical rank)
 ROLE_HIERARCHY: Dict[str, int] = {
     "owner": 100,
     "admin": 80,
     "manager": 60,
+    "project_manager": 60,
     "lead": 60,
     "member": 40,
     "employee": 40,
+    "developer": 40,
     "viewer": 20,
 }
 
@@ -179,11 +181,15 @@ async def get_current_active_user(
         finally:
             _last_active_updating_users.discard(user.id)
 
-    # Bind authoritative request-scoped context without marking ORM attributes dirty for DB flush
+    # Bind authoritative normalized request-scoped context without marking ORM attributes dirty for DB flush
     if resolved_org_id is not None or resolved_role is not None:
         from sqlalchemy.orm.attributes import set_committed_value
         set_committed_value(user, "organization_id", resolved_org_id)
-        set_committed_value(user, "role", resolved_role)
+        set_committed_value(
+            user,
+            "role",
+            normalize_org_role(resolved_role) if resolved_role is not None else None,
+        )
 
     return user
 
@@ -223,7 +229,7 @@ def require_roles(allowed_roles: List[str]) -> Callable:
     Enforces role privilege using both explicit role matching and hierarchy ranking.
     Elevated roles (such as Owner) automatically inherit downstream privileges.
     """
-    clean_allowed = [r.lower().strip() for r in allowed_roles]
+    clean_allowed = [normalize_org_role(r) for r in allowed_roles]
     # Compute the minimum rank required among specified roles
     min_required_rank = min(
         (ROLE_HIERARCHY.get(r, 0) for r in clean_allowed),
@@ -231,7 +237,7 @@ def require_roles(allowed_roles: List[str]) -> Callable:
     )
 
     async def role_checker(current_user: User = Depends(get_current_active_user)) -> User:
-        user_role = (current_user.role or "member").lower().strip()
+        user_role = normalize_org_role(current_user.role)
         user_rank = ROLE_HIERARCHY.get(user_role, 0)
 
         # Allow if exact role matched OR user outranks the required threshold (e.g. Owner)
@@ -250,11 +256,11 @@ def require_min_role(min_role: str) -> Callable:
     Enforce a minimum rank in the enterprise role hierarchy.
     Example: require_min_role("admin") allows both "admin" and "owner".
     """
-    clean_min = min_role.lower().strip()
+    clean_min = normalize_org_role(min_role)
     target_rank = ROLE_HIERARCHY.get(clean_min, 40)
 
     async def min_role_checker(current_user: User = Depends(get_current_active_user)) -> User:
-        user_role = (current_user.role or "member").lower().strip()
+        user_role = normalize_org_role(current_user.role)
         user_rank = ROLE_HIERARCHY.get(user_role, 0)
         if user_rank < target_rank:
             raise HTTPException(

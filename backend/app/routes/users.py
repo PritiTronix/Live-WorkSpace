@@ -12,6 +12,7 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel
 from sqlalchemy import select, func, or_, and_
 from sqlalchemy.orm import selectinload
+from sqlalchemy.orm.attributes import set_committed_value
 from sqlalchemy.ext.asyncio import AsyncSession
 from jose import jwt
 
@@ -28,7 +29,8 @@ from backend.app.schemas import (
     OperationalVelocity, ActiveOperationalQueue, QueueItem, OrganizationSummary, UserMembershipRead
 )
 from backend.app.core.websockets import ws_manager
-from backend.app.services.membership_auth import resolve_user_membership_context
+from backend.app.services.membership_auth import resolve_user_membership_context, normalize_org_role
+from backend.app.services.project_auth import get_accessible_project_ids
 from backend.app.utils.address_builder import (
     generate_avatar_signed_url,
     verify_avatar_signature,
@@ -759,11 +761,11 @@ async def get_organization_team_members(
         if u.id not in users_by_id:
             users_by_id[u.id] = u
 
-    # 3. Create user list reflecting active membership role
+    # 3. Create user list reflecting active membership role (normalized for API without mutating DB)
     result_users = []
     for uid, u in users_by_id.items():
-        if uid in membership_roles:
-            u.role = membership_roles[uid]
+        effective_role = normalize_org_role(membership_roles.get(uid) or u.role)
+        set_committed_value(u, "role", effective_role)
         result_users.append(u)
 
     # 4. Department filter
@@ -1067,37 +1069,46 @@ async def get_user_member_detail(
     if not user:
         raise HTTPException(status_code=404, detail="User not found in this organization")
 
-    # Fetch assigned tickets scoped to current user's organization
+    accessible_project_ids = await get_accessible_project_ids(
+        db,
+        current_user,
+        organization_id=current_user.organization_id,
+    )
+
+    # Fetch assigned tickets scoped to caller's accessible projects in the organization
     tk_res = await db.execute(
         select(Ticket)
         .join(Project, Ticket.project_id == Project.id)
         .where(
             Ticket.assignee_id == user_id,
-            Project.organization_id == current_user.organization_id
+            Project.organization_id == current_user.organization_id,
+            Ticket.project_id.in_(accessible_project_ids),
         )
         .order_by(Ticket.updated_at.desc())
     )
     all_tickets = tk_res.scalars().all()
 
-    # Fetch assigned tasks scoped to current user's organization
+    # Fetch assigned tasks scoped to caller's accessible projects in the organization
     ts_res = await db.execute(
         select(Task)
         .where(
             Task.assignee_id == user_id,
-            Task.organization_id == current_user.organization_id
+            Task.organization_id == current_user.organization_id,
+            or_(Task.project_id.is_(None), Task.project_id.in_(accessible_project_ids)),
         )
         .order_by(Task.created_at.desc())
     )
     all_tasks = ts_res.scalars().all()
 
-    # Fetch project memberships
+    # Fetch project memberships scoped to caller's accessible projects
     pm_res = await db.execute(
         select(ProjectMember)
         .join(Project, ProjectMember.project_id == Project.id)
         .options(selectinload(ProjectMember.project))
         .where(
             ProjectMember.user_id == user_id,
-            Project.organization_id == current_user.organization_id
+            Project.organization_id == current_user.organization_id,
+            ProjectMember.project_id.in_(accessible_project_ids),
         )
     )
     memberships = pm_res.scalars().all()
@@ -1231,7 +1242,7 @@ async def update_member_role(
     org_id, caller_role = await _verify_caller_org_admin_or_owner(current_user, db)
 
     new_role = (payload.role or "").strip().lower()
-    valid_roles = {"owner", "admin", "manager", "lead", "developer", "member", "viewer", "employee"}
+    valid_roles = {"owner", "admin", "manager", "lead", "developer", "member", "viewer", "employee", "project_manager"}
     if new_role not in valid_roles:
         raise HTTPException(
             status_code=400,

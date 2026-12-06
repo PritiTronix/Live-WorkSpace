@@ -11,7 +11,10 @@ from backend.app.core.websockets import ws_manager
 from backend.app.services.project_auth import (
     accessible_project_filter,
     broadcast_project_ws,
+    ensure_project_write_access,
+    get_accessible_project_or_404,
     get_restricted_project_authorized_user_ids,
+    has_project_role_or_org_role,
     is_project_accessible,
     is_restricted_project,
 )
@@ -681,17 +684,21 @@ async def update_project(
     )
     res = await db.execute(query)
     project = res.scalars().first()
-    if not project or not await is_project_accessible(db, project, current_user, allow_org_admin=True):
+    if not project or not await is_project_accessible(db, project, current_user):
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Project with ID '{project_id}' not found",
         )
 
-    # RBAC: Only project lead, organization admin, or owner can edit project settings
-    user_role = (current_user.role or "").lower()
-    is_org_admin = user_role in ("owner", "admin")
-    is_project_lead = project.lead_id == current_user.id
-    if not (is_org_admin or is_project_lead):
+    # RBAC: Only project lead, authorized org admin/owner, or project owner/lead can edit settings (not Viewers)
+    can_manage = await has_project_role_or_org_role(
+        db,
+        project,
+        current_user,
+        allowed_org_roles={"owner", "admin"},
+        allowed_project_roles={"owner", "lead"},
+    )
+    if not can_manage:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Only the project lead, organization admin, or owner can edit project settings.",
@@ -739,7 +746,6 @@ async def update_project(
         updated_project,
         current_user.organization_id,
         payload={"event": "project_updated", "project_id": updated_project.id},
-        include_admins=True,
     )
     return out
 
@@ -750,7 +756,7 @@ async def archive_project(
     current_user: User = Depends(require_roles(["owner", "admin", "lead", "manager"])),
     db: AsyncSession = Depends(get_db)
 ):
-    """Archive a project non-destructively. Requires manager/admin/owner role."""
+    """Archive a project non-destructively. Requires manager/admin/owner role and authorized project access."""
     query = (
         select(Project)
         .options(
@@ -765,8 +771,9 @@ async def archive_project(
     )
     res = await db.execute(query)
     project = res.scalars().first()
-    if not project or not await is_project_accessible(db, project, current_user, allow_org_admin=True):
+    if not project or not await is_project_accessible(db, project, current_user):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found")
+    await ensure_project_write_access(db, project, current_user, action_label="archive projects")
 
     project.is_archived = True
     project.status = "archived"
@@ -783,7 +790,6 @@ async def archive_project(
         updated_project,
         current_user.organization_id,
         payload={"event": "project_updated", "project_id": updated_project.id},
-        include_admins=True,
     )
     return out
 
@@ -809,8 +815,9 @@ async def unarchive_project(
     )
     res = await db.execute(query)
     project = res.scalars().first()
-    if not project or not await is_project_accessible(db, project, current_user, allow_org_admin=True):
+    if not project or not await is_project_accessible(db, project, current_user):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found")
+    await ensure_project_write_access(db, project, current_user, action_label="restore projects")
 
     project.is_archived = False
     project.status = "active"
@@ -827,7 +834,6 @@ async def unarchive_project(
         updated_project,
         current_user.organization_id,
         payload={"event": "project_updated", "project_id": updated_project.id},
-        include_admins=True,
     )
     return out
 
@@ -838,7 +844,7 @@ async def delete_project(
     current_user: User = Depends(require_roles(["owner", "admin"])),
     db: AsyncSession = Depends(get_db)
 ):
-    """Permanently delete a project. Enforces Owner/Admin RBAC."""
+    """Permanently delete a project. Enforces Owner/Admin RBAC and restricted project authorization."""
     res = await db.execute(
         select(Project).where(
             Project.id == project_id,
@@ -846,14 +852,15 @@ async def delete_project(
         )
     )
     project = res.scalars().first()
-    if not project:
+    if not project or not await is_project_accessible(db, project, current_user):
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Project with ID '{project_id}' not found",
         )
+    await ensure_project_write_access(db, project, current_user, action_label="delete projects")
 
     precomputed_recipients = (
-        await get_restricted_project_authorized_user_ids(db, project, include_admins=True)
+        await get_restricted_project_authorized_user_ids(db, project)
         if is_restricted_project(project)
         else None
     )
@@ -949,17 +956,18 @@ async def add_project_member(
     Scoped strictly to caller's organization.
     Only project lead, org admin, or owner can invite members (403 for others).
     """
-    p_res = await db.execute(
-        select(Project).where(
-            Project.id == project_id,
-            Project.organization_id == current_user.organization_id
+    project = await get_accessible_project_or_404(db, project_id, current_user)
+    if not await has_project_role_or_org_role(
+        db,
+        project,
+        current_user,
+        allowed_org_roles={"owner", "admin"},
+        allowed_project_roles={"owner", "lead"},
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Forbidden: Only the project lead, an organization admin, or owner can manage project members.",
         )
-    )
-    project = p_res.scalars().first()
-    if not project:
-        raise HTTPException(status_code=404, detail="Project not found")
-
-    check_project_lead_or_org_admin(project, current_user)
 
     target_user = None
     if member_in.user_id:
@@ -1053,17 +1061,18 @@ async def update_project_member(
     Enforces project lead, org admin, or owner RBAC (403 for others).
     Project owner/lead cannot be demoted.
     """
-    p_check = await db.execute(
-        select(Project).where(
-            Project.id == project_id,
-            Project.organization_id == current_user.organization_id
+    project = await get_accessible_project_or_404(db, project_id, current_user)
+    if not await has_project_role_or_org_role(
+        db,
+        project,
+        current_user,
+        allowed_org_roles={"owner", "admin"},
+        allowed_project_roles={"owner", "lead"},
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Forbidden: Only the project lead, an organization admin, or owner can manage project members.",
         )
-    )
-    project = p_check.scalars().first()
-    if not project:
-        raise HTTPException(status_code=404, detail="Project not found")
-
-    check_project_lead_or_org_admin(project, current_user)
 
     res = await db.execute(
         select(ProjectMember)
@@ -1102,17 +1111,18 @@ async def remove_project_member(
     Enforces project lead, org admin, or owner RBAC (403 for others).
     Project owner/lead cannot be removed.
     """
-    p_check = await db.execute(
-        select(Project).where(
-            Project.id == project_id,
-            Project.organization_id == current_user.organization_id
+    project = await get_accessible_project_or_404(db, project_id, current_user)
+    if not await has_project_role_or_org_role(
+        db,
+        project,
+        current_user,
+        allowed_org_roles={"owner", "admin"},
+        allowed_project_roles={"owner", "lead"},
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Forbidden: Only the project lead, an organization admin, or owner can manage project members.",
         )
-    )
-    project = p_check.scalars().first()
-    if not project:
-        raise HTTPException(status_code=404, detail="Project not found")
-
-    check_project_lead_or_org_admin(project, current_user)
 
     res = await db.execute(
         select(ProjectMember).where(ProjectMember.id == member_id, ProjectMember.project_id == project_id)
@@ -1138,17 +1148,18 @@ async def resend_invitation(
     db: AsyncSession = Depends(get_db)
 ):
     """Resend a pending invitation. Enforces project lead / org admin RBAC."""
-    p_check = await db.execute(
-        select(Project).where(
-            Project.id == project_id,
-            Project.organization_id == current_user.organization_id
+    project = await get_accessible_project_or_404(db, project_id, current_user)
+    if not await has_project_role_or_org_role(
+        db,
+        project,
+        current_user,
+        allowed_org_roles={"owner", "admin"},
+        allowed_project_roles={"owner", "lead"},
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Forbidden: Only the project lead, an organization admin, or owner can manage project members.",
         )
-    )
-    project = p_check.scalars().first()
-    if not project:
-        raise HTTPException(status_code=404, detail="Project not found")
-
-    check_project_lead_or_org_admin(project, current_user)
 
     res = await db.execute(
         select(ProjectInvitation).where(
@@ -1173,17 +1184,18 @@ async def revoke_invitation(
     db: AsyncSession = Depends(get_db)
 ):
     """Revoke a pending project invitation. Enforces project lead / org admin RBAC."""
-    p_check = await db.execute(
-        select(Project).where(
-            Project.id == project_id,
-            Project.organization_id == current_user.organization_id
+    project = await get_accessible_project_or_404(db, project_id, current_user)
+    if not await has_project_role_or_org_role(
+        db,
+        project,
+        current_user,
+        allowed_org_roles={"owner", "admin"},
+        allowed_project_roles={"owner", "lead"},
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Forbidden: Only the project lead, an organization admin, or owner can manage project members.",
         )
-    )
-    project = p_check.scalars().first()
-    if not project:
-        raise HTTPException(status_code=404, detail="Project not found")
-
-    check_project_lead_or_org_admin(project, current_user)
 
     res = await db.execute(
         select(ProjectInvitation).where(

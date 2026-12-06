@@ -17,6 +17,30 @@ from sqlalchemy.orm import joinedload
 
 from backend.app.models import Membership, User, UserInvitation
 
+ORG_ROLE_ALIASES: Dict[str, str] = {
+    "project_manager": "manager",
+    "project-manager": "manager",
+    "employee": "member",
+    "developer": "member",
+}
+
+CANONICAL_ORG_ROLES_SET: Set[str] = {
+    "owner",
+    "admin",
+    "manager",
+    "lead",
+    "member",
+    "viewer",
+}
+
+
+def normalize_org_role(role: Optional[str]) -> str:
+    """Map persisted organization role strings to their canonical effective organization role."""
+    clean = (role or "member").strip().lower()
+    if not clean:
+        return "member"
+    return ORG_ROLE_ALIASES.get(clean, clean)
+
 NON_ACTIVE_STATUS_CODES: Dict[str, tuple[str, str]] = {
     "suspended": (
         "membership_suspended",
@@ -91,7 +115,7 @@ def _summarize_active_orgs(active_memberships: List[Membership]) -> List[Dict[st
             {
                 "id": m.organization_id,
                 "name": getattr(org_obj, "name", "") if org_obj else "",
-                "role": (m.role or "member").strip().lower(),
+                "role": normalize_org_role(m.role),
                 "plan": getattr(org_obj, "plan", None) if org_obj else None,
             }
         )
@@ -170,7 +194,7 @@ async def resolve_user_membership_context(
                 return MembershipAuthResult(
                     authorized=True,
                     organization_id=target_org_id,
-                    role=(active_row.role or "member").strip().lower(),
+                    role=normalize_org_role(active_row.role),
                     active_memberships=active_memberships,
                     active_organizations=active_orgs_summary,
                     membership_status="active",
@@ -208,7 +232,7 @@ async def resolve_user_membership_context(
             return MembershipAuthResult(
                 authorized=True,
                 organization_id=target_org_id,
-                role=(user.role or "member").strip().lower(),
+                role=normalize_org_role(user.role),
                 used_legacy_fallback=True,
                 active_memberships=active_memberships,
                 active_organizations=active_orgs_summary,
@@ -236,7 +260,7 @@ async def resolve_user_membership_context(
                 return MembershipAuthResult(
                     authorized=True,
                     organization_id=active_row.organization_id,
-                    role=(active_row.role or "member").strip().lower(),
+                    role=normalize_org_role(active_row.role),
                     active_memberships=active_memberships,
                     active_organizations=active_orgs_summary,
                     membership_status="active",
@@ -275,7 +299,7 @@ async def resolve_user_membership_context(
         return MembershipAuthResult(
             authorized=True,
             organization_id=selected_org_id,
-            role=(user.role or "member").strip().lower(),
+            role=normalize_org_role(user.role),
             used_legacy_fallback=True,
             active_memberships=active_memberships,
             active_organizations=active_orgs_summary,
@@ -288,7 +312,7 @@ async def resolve_user_membership_context(
         return MembershipAuthResult(
             authorized=True,
             organization_id=chosen.organization_id,
-            role=(chosen.role or "member").strip().lower(),
+            role=normalize_org_role(chosen.role),
             active_memberships=active_memberships,
             active_organizations=active_orgs_summary,
             membership_status="active",
@@ -335,7 +359,7 @@ def get_authorized_org_ids_sync(user: User) -> Set[str]:
 
 def get_user_org_role_sync(user: User, organization_id: str) -> str:
     """
-    Synchronously resolve user's active role inside the target organization.
+    Synchronously resolve user's effective canonical active role inside the target organization.
     Explicit non-active memberships or memberships in other orgs never fall back to User.role.
     """
     insp = sa_inspect(user)
@@ -345,12 +369,12 @@ def get_user_org_role_sync(user: User, organization_id: str) -> str:
         if org_memberships:
             for m in org_memberships:
                 if (m.status or "").strip().lower() == "active":
-                    return (m.role or "").strip().lower()
+                    return normalize_org_role(m.role)
             return ""
         # User has explicit memberships in other orgs, none here
         return ""
     if user.organization_id == organization_id:
-        return (user.role or "").strip().lower()
+        return normalize_org_role(user.role)
     return ""
 
 

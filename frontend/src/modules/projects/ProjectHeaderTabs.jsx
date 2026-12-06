@@ -5,6 +5,7 @@ import EditProjectModal from './EditProjectModal';
 import ProjectOptionsMenu from './ProjectOptionsMenu';
 import Avatar from '../../components/common/Avatar';
 import { authService, resolveApiUrl } from '../../services/api';
+import { getEffectiveOrgRole } from '../roles-permissions/constants/roleDefinitions';
 
 /**
  * Screen 38 & 39: Project Workspace Header & Tabs
@@ -20,7 +21,7 @@ export const ProjectHeaderTabs = ({ project, onProjectUpdated }) => {
   const [showEditModal, setShowEditModal] = useState(false);
 
   const currentUser = authService.getCurrentUserSync();
-  const userRole = (currentUser?.role || '').toLowerCase();
+  const userRole = getEffectiveOrgRole(currentUser, project?.organization_id);
   const canEditProject = useMemo(() => {
     if (!currentUser || !project) return false;
     const isOrgAdmin = ['owner', 'admin'].includes(userRole);

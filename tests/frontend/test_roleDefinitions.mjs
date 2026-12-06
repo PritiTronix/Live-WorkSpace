@@ -2,11 +2,16 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   CANONICAL_ORG_ROLES,
+  canAccessOrgAuditLogs,
+  canDeleteProjectFile,
   canEditMemberRole,
+  canWriteInProject,
   getAssignableOrgRoles,
   getInvitableOrgRoles,
   getOrgRoleMeta,
+  isEffectiveProjectViewer,
   matchesRoleFilter,
+  normalizeOrgRole,
 } from '../../frontend/src/modules/roles-permissions/constants/roleDefinitions.js';
 
 test('CANONICAL_ORG_ROLES defines all 6 canonical organization role families cleanly', () => {
@@ -66,4 +71,44 @@ test('matchesRoleFilter aligns legacy roles under canonical filter families', ()
   assert.equal(matchesRoleFilter('lead', 'lead'), true);
   assert.equal(matchesRoleFilter('viewer', 'member'), false);
   assert.equal(matchesRoleFilter('viewer', 'all'), true);
+});
+
+test('normalizeOrgRole, viewer overrides, file deletion, and audit log helpers enforce policies', () => {
+  assert.equal(normalizeOrgRole('project_manager'), 'manager');
+  assert.equal(normalizeOrgRole('employee'), 'member');
+  assert.equal(normalizeOrgRole('developer'), 'member');
+
+  const owner = { id: 'u_own', role: 'owner' };
+  const admin = { id: 'u_adm', role: 'admin' };
+  const member = { id: 'u_mem', role: 'member' };
+  const viewer = { id: 'u_vw', role: 'viewer' };
+  const lead = { id: 'u_lead', role: 'member' };
+
+  const restrictedProj = {
+    id: 'p_sec',
+    visibility: 'restricted',
+    lead_id: 'u_lead',
+    members: [{ user_id: 'u_vw', role: 'developer' }],
+  };
+
+  assert.equal(isEffectiveProjectViewer(viewer, null), true);
+  assert.equal(canWriteInProject(viewer, null), false);
+  assert.equal(canWriteInProject(viewer, restrictedProj), true);
+  assert.equal(canWriteInProject(admin, restrictedProj), false);
+
+  const fileByMem = { id: 'f1', uploader_id: 'u_mem' };
+  const fileByViewer = { id: 'f2', uploader_id: 'u_vw' };
+  assert.equal(canDeleteProjectFile(owner, fileByMem, null), true);
+  assert.equal(canDeleteProjectFile(admin, fileByMem, null), true);
+  assert.equal(canDeleteProjectFile(lead, fileByMem, restrictedProj), true);
+  assert.equal(canDeleteProjectFile(member, fileByMem, null), true);
+  assert.equal(canDeleteProjectFile({ id: 'u_other', role: 'member' }, fileByMem, null), false);
+  assert.equal(canDeleteProjectFile(viewer, fileByViewer, null), false);
+  assert.equal(canDeleteProjectFile(viewer, fileByViewer, restrictedProj), true);
+
+  assert.equal(canAccessOrgAuditLogs(owner), true);
+  assert.equal(canAccessOrgAuditLogs(admin), true);
+  assert.equal(canAccessOrgAuditLogs({ id: 'u_pm', role: 'project_manager' }), false);
+  assert.equal(canAccessOrgAuditLogs(member), false);
+  assert.equal(canAccessOrgAuditLogs(viewer), false);
 });

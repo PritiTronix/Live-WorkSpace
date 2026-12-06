@@ -115,4 +115,16 @@ test('getDiscussionPermissions enforces author and admin boundaries', () => {
     canDelete: true,
     canPin: true,
   });
+  // Read-only viewer cannot edit/delete/pin even if listed as author
+  assert.deepEqual(getDiscussionPermissions(disc, { id: 'usr_1', role: 'viewer' }), {
+    canEdit: false,
+    canDelete: false,
+    canPin: false,
+  });
+  // Legacy project_manager maps to Manager pin capability
+  assert.deepEqual(getDiscussionPermissions(disc, { id: 'usr_4', role: 'project_manager' }), {
+    canEdit: false,
+    canDelete: false,
+    canPin: true,
+  });
 });

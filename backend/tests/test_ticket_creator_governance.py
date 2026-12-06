@@ -575,7 +575,7 @@ async def test_restricted_project_cross_org_isolation_and_delete_preserved(gover
         )
         assert r_cross_org.status_code == 404
 
-        # Existing DELETE permission check remains intact (unrelated ticket in open project)
+        # Final ticket deletion policy: ordinary member (even ticket creator) is denied 403; Owner succeeds 200
         r_del_tkt = await client.post(
             "/api/v1/tickets",
             headers=_headers(governance_env, "member"),
@@ -588,9 +588,11 @@ async def test_restricted_project_cross_org_isolation_and_delete_preserved(gover
         )
         assert r_del_tkt.status_code == 201
         del_id = r_del_tkt.json()["id"]
-        r_del = await client.delete(f"/api/v1/tickets/{del_id}", headers=_headers(governance_env, "member"))
-        assert r_del.status_code == 200
-        assert r_del.json()["success"] is True
+        r_del_member = await client.delete(f"/api/v1/tickets/{del_id}", headers=_headers(governance_env, "member"))
+        assert r_del_member.status_code == 403
+        r_del_owner = await client.delete(f"/api/v1/tickets/{del_id}", headers=_headers(governance_env, "owner"))
+        assert r_del_owner.status_code == 200
+        assert r_del_owner.json()["success"] is True
 
 
 @pytest.mark.anyio

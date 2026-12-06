@@ -21,6 +21,8 @@ from backend.app.core.websockets import ws_manager
 from backend.app.services.project_auth import (
     accessible_project_filter,
     broadcast_project_ws,
+    ensure_project_write_access,
+    has_project_role_or_org_role,
     is_project_accessible,
 )
 
@@ -178,8 +180,9 @@ async def create_rca_record(
         .where(Ticket.id == payload.ticket_id)
     )
     ticket = t_res.scalars().first()
-    if not ticket or not await is_project_accessible(db, ticket.project, current_user, allow_org_admin=False):
+    if not ticket or not await is_project_accessible(db, ticket.project, current_user):
         raise HTTPException(status_code=404, detail="Referenced ticket not found in your organization")
+    await ensure_project_write_access(db, ticket.project, current_user, action_label="create RCA records")
 
     # Check if RCA record already exists for ticket
     existing_rca = await db.execute(select(RCARecord).where(RCARecord.ticket_id == payload.ticket_id))
@@ -224,10 +227,10 @@ async def create_rca_record(
 @router.post("/{rca_id}/approve", response_model=RCARecordRead, summary="Approve RCA record")
 async def approve_rca_record(
     rca_id: str,
-    current_user: User = Depends(require_roles(["owner", "admin", "lead"])),
+    current_user: User = Depends(get_current_active_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """Sign off and approve formal RCA (Requires Lead, Admin, or Owner)."""
+    """Sign off and approve formal RCA (Requires Lead, Manager, Admin, or Owner; never read-only Viewers)."""
     res = await db.execute(
         select(RCARecord)
         .options(selectinload(RCARecord.ticket).selectinload(Ticket.project))
@@ -237,9 +240,21 @@ async def approve_rca_record(
     if (
         not rca
         or not rca.ticket
-        or not await is_project_accessible(db, rca.ticket.project, current_user, allow_org_admin=False)
+        or not await is_project_accessible(db, rca.ticket.project, current_user)
     ):
         raise HTTPException(status_code=404, detail="RCA record not found")
+
+    if not await has_project_role_or_org_role(
+        db,
+        rca.ticket.project,
+        current_user,
+        allowed_org_roles={"owner", "admin", "manager", "lead"},
+        allowed_project_roles={"owner", "lead", "admin", "manager"},
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only authorized organization or project leadership may approve RCA records.",
+        )
 
     rca.status = "approved"
     rca.approved_by_id = current_user.id
@@ -272,8 +287,9 @@ async def get_ticket_rca(
         .where(Ticket.id == ticket_id)
     )
     ticket = res.scalars().first()
-    if not ticket or not await is_project_accessible(db, ticket.project, current_user, allow_org_admin=False):
+    if not ticket or not await is_project_accessible(db, ticket.project, current_user):
         raise HTTPException(status_code=404, detail="Ticket not found")
+    await ensure_project_write_access(db, ticket.project, current_user, action_label="submit or update RCA")
 
     return RCAResponse(
         ticket_id=ticket.id,
@@ -300,8 +316,9 @@ async def submit_ticket_rca(
         .where(Ticket.id == ticket_id)
     )
     ticket = res.scalars().first()
-    if not ticket or not await is_project_accessible(db, ticket.project, current_user, allow_org_admin=False):
+    if not ticket or not await is_project_accessible(db, ticket.project, current_user):
         raise HTTPException(status_code=404, detail="Ticket not found")
+    await ensure_project_write_access(db, ticket.project, current_user, action_label="submit or update RCA")
 
     ticket.rca_trigger = payload.rca_trigger.strip()
     ticket.rca_mitigation = payload.rca_mitigation.strip()

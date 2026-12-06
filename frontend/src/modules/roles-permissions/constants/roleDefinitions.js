@@ -29,11 +29,11 @@ export const CANONICAL_ORG_ROLES = [
     hierarchyRank: 80,
     badgeClass: 'bg-[#eeecff] dark:bg-[#2e2f41] text-[#6040F0] dark:text-[#cabeff]',
     description:
-      'Manages workspace settings, SLA policies, notifications, team invitations, join requests, non-Owner role assignments, projects, and RCA approvals.',
+      'Manages workspace settings, SLA policies, notifications, team invitations, join requests, non-Owner role assignments, and audit logs. Restricted projects require explicit membership or Project Lead assignment.',
     highlights: [
       'Configure workspace settings, notifications, and SLA rules',
       'Invite members, review join requests, and assign non-Owner roles',
-      'Create, edit, and delete projects and approve formal RCAs',
+      'Manage open projects, formal RCAs, and organization audit logs (restricted projects require assignment)',
     ],
   },
   {
@@ -89,14 +89,113 @@ export const CANONICAL_ORG_ROLES = [
     hierarchyRank: 20,
     badgeClass: 'bg-[#9C9CA9]/15 text-[#5C5C70] dark:text-[#a0a0b8]',
     description:
-      'Lowest tier in the organization role hierarchy. Excluded from workspace administration, member management, project creation and archival, SLA policies, RCA approvals, and ticket governance.',
+      'Read-only lowest tier in the organization role hierarchy. Views authorized projects, tasks, tickets, discussions, and reports. Write actions require an explicit contributor or leadership role on a specific project.',
     highlights: [
-      'View workspace settings, SLA overview, analytics, and audit logs',
-      'Access organization-visible and assigned restricted projects',
-      'No administrative, role-management, or ticket governance privileges',
+      'View organization-visible and assigned restricted projects',
+      'Read tasks, tickets, discussions, SLA overviews, and download authorized files',
+      'Read-only by default unless granted an explicit contributor or lead role in a project',
     ],
   },
 ];
+
+const ORG_ROLE_ALIASES = {
+  project_manager: 'manager',
+  'project-manager': 'manager',
+  employee: 'member',
+  developer: 'member',
+};
+
+const CONTRIBUTOR_PROJECT_ROLES = new Set([
+  'owner',
+  'lead',
+  'admin',
+  'manager',
+  'project_manager',
+  'maintainer',
+  'developer',
+  'member',
+  'qa',
+]);
+
+export function normalizeOrgRole(role) {
+  const clean = String(role || 'member').trim().toLowerCase();
+  return ORG_ROLE_ALIASES[clean] || clean || 'member';
+}
+
+export function getEffectiveOrgRole(currentUser, targetOrgId = null) {
+  if (!currentUser || typeof currentUser !== 'object') return 'member';
+  const orgId = targetOrgId || currentUser.organization_id;
+  if (Array.isArray(currentUser.memberships) && orgId) {
+    const orgMemberships = currentUser.memberships.filter(
+      (m) => m && (m.organization_id === orgId || m.id === orgId)
+    );
+    if (orgMemberships.length > 0) {
+      const active = orgMemberships.find(
+        (m) => !m.status || String(m.status).toLowerCase() === 'active'
+      );
+      return normalizeOrgRole(active?.role || 'viewer');
+    }
+  }
+  return normalizeOrgRole(currentUser.role || 'member');
+}
+
+export function isProjectAccessibleToUser(currentUser, project) {
+  if (!currentUser) return false;
+  if (!project) return true;
+  const orgRole = getEffectiveOrgRole(currentUser, project.organization_id || project.organization?.id);
+  if (orgRole === 'owner') return true;
+  const isRestricted = String(project.visibility || 'organization').trim().toLowerCase() === 'restricted';
+  if (!isRestricted) return true;
+  const userId = currentUser.id || currentUser.sub;
+  if (!userId) return false;
+  if (project.lead_id && project.lead_id === userId) return true;
+  return Array.isArray(project.members) && project.members.some((m) => (m?.user_id || m?.id) === userId);
+}
+
+export function isEffectiveProjectViewer(currentUser, project = null) {
+  if (!currentUser) return true;
+  const orgRole = getEffectiveOrgRole(currentUser, project?.organization_id || project?.organization?.id);
+  if (orgRole === 'owner') return false;
+  const userId = currentUser.id || currentUser.sub;
+  if (project && userId) {
+    if (project.lead_id && project.lead_id === userId) return false;
+    if (Array.isArray(project.members)) {
+      const pm = project.members.find((m) => (m?.user_id || m?.id) === userId);
+      const pmRole = String(pm?.role || '').trim().toLowerCase();
+      if (pmRole === 'viewer') return true;
+      if (orgRole === 'viewer') return !CONTRIBUTOR_PROJECT_ROLES.has(pmRole);
+    }
+  }
+  return orgRole === 'viewer';
+}
+
+export function canWriteInProject(currentUser, project = null) {
+  if (!currentUser) return false;
+  if (project && !isProjectAccessibleToUser(currentUser, project)) return false;
+  return !isEffectiveProjectViewer(currentUser, project);
+}
+
+export function canDeleteProjectFile(currentUser, file, project = null) {
+  if (!currentUser || !file) return false;
+  const resolvedProject = project || file.project || null;
+  if (resolvedProject && !isProjectAccessibleToUser(currentUser, resolvedProject)) {
+    return false;
+  }
+  const orgRole = getEffectiveOrgRole(currentUser, resolvedProject?.organization_id);
+  const userId = currentUser.id || currentUser.sub;
+  if (orgRole === 'owner') return true;
+  if (resolvedProject?.lead_id && userId && resolvedProject.lead_id === userId) return true;
+  if (isEffectiveProjectViewer(currentUser, resolvedProject)) return false;
+  if (orgRole === 'admin') return true;
+  const uploaderId = file.uploader_id || file.uploaded_by || file.uploader?.id;
+  return Boolean(uploaderId && userId && uploaderId === userId);
+}
+
+export function canAccessOrgAuditLogs(currentUser) {
+  if (!currentUser) return false;
+  const orgRole = getEffectiveOrgRole(currentUser);
+  return orgRole === 'owner' || orgRole === 'admin';
+}
 
 const LEGACY_ROLE_META = {
   project_manager: {
@@ -107,9 +206,9 @@ const LEGACY_ROLE_META = {
     tier: 'Legacy',
     badgeClass: 'bg-[#F8A040]/15 text-[#B86A00] dark:text-[#F8A040]',
     description:
-      'Legacy persisted role with ticket verification and creator-scoped ticket governance; reassign to Manager for full project and RCA management parity.',
+      'Legacy role normalized to Manager at runtime (project creation/archival, RCA approvals, ticket verification, and creator-scoped ticket governance).',
     highlights: [
-      'Verify, close, and govern self-created tickets within authorized projects',
+      'Normalized to Manager permissions across projects, RCAs, discussions, and tickets',
     ],
   },
   employee: {
@@ -174,11 +273,11 @@ export function getOrgRoleMeta(roleId, backendRoleDefs = null) {
  */
 export function canEditMemberRole(callerUser, targetMember) {
   if (!callerUser || !targetMember) return false;
-  const callerRole = String(callerUser.role || '').trim().toLowerCase();
+  const callerRole = normalizeOrgRole(callerUser.role);
   if (callerRole !== 'owner' && callerRole !== 'admin') {
     return false;
   }
-  const targetRole = String(targetMember.role || '').trim().toLowerCase();
+  const targetRole = normalizeOrgRole(targetMember.role);
   if (callerRole === 'admin') {
     // Admin cannot change their own role or modify an Owner
     if (callerUser.id && targetMember.id && callerUser.id === targetMember.id) {
@@ -196,7 +295,7 @@ export function canEditMemberRole(callerUser, targetMember) {
  * Respects backend rbacData.assignable_roles when available.
  */
 export function getAssignableOrgRoles(callerRole, backendAssignableRoles = null) {
-  const cleanCaller = String(callerRole || '').trim().toLowerCase();
+  const cleanCaller = normalizeOrgRole(callerRole);
   if (cleanCaller !== 'owner' && cleanCaller !== 'admin') {
     return [];
   }
@@ -218,7 +317,7 @@ export function getAssignableOrgRoles(callerRole, backendAssignableRoles = null)
  * Only Owner or Admin can invite; neither invites Owners via the invite modal.
  */
 export function getInvitableOrgRoles(callerRole) {
-  const cleanCaller = String(callerRole || '').trim().toLowerCase();
+  const cleanCaller = normalizeOrgRole(callerRole);
   if (cleanCaller !== 'owner' && cleanCaller !== 'admin') {
     return [];
   }
@@ -230,14 +329,7 @@ export function getInvitableOrgRoles(callerRole) {
  */
 export function matchesRoleFilter(memberRole, filterRole) {
   if (!filterRole || filterRole === 'all') return true;
-  const cleanMember = String(memberRole || 'member').trim().toLowerCase();
-  const cleanFilter = String(filterRole).trim().toLowerCase();
-  if (cleanMember === cleanFilter) return true;
-  if (cleanFilter === 'manager' && (cleanMember === 'project_manager' || cleanMember === 'project-manager')) {
-    return true;
-  }
-  if (cleanFilter === 'member' && (cleanMember === 'employee' || cleanMember === 'developer')) {
-    return true;
-  }
-  return false;
+  const cleanMember = normalizeOrgRole(memberRole);
+  const cleanFilter = normalizeOrgRole(filterRole);
+  return cleanMember === cleanFilter;
 }

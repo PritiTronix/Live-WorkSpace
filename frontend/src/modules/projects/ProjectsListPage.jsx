@@ -6,6 +6,7 @@ import { connectTasksWebSocket } from '../tasks/services/taskService';
 import Avatar from '../../components/common/Avatar';
 import ProjectOptionsMenu from './ProjectOptionsMenu';
 import CreateProjectModal from './CreateProjectModal';
+import { getEffectiveOrgRole } from '../roles-permissions/constants/roleDefinitions';
 import EditProjectModal from './EditProjectModal';
 import ManageMembersModal from './ManageMembersModal';
 
@@ -71,7 +72,7 @@ export const ProjectsListPage = () => {
     return () => window.removeEventListener('auth-user-updated', handleUserUpdate);
   }, []);
 
-  const userRole = (currentUser?.role || '').toLowerCase().trim();
+  const userRole = getEffectiveOrgRole(currentUser);
   const canCreateProject = ['owner', 'admin', 'manager', 'lead'].includes(userRole);
 
   // Keyboard shortcut '/' to focus project search filter (Ctrl+K is reserved for global search)

@@ -146,6 +146,12 @@ export function isValidDiscussionSummary(data) {
   return true;
 }
 
+import {
+  normalizeOrgRole,
+  isEffectiveProjectViewer,
+  isProjectAccessibleToUser,
+} from '../../roles-permissions/constants/roleDefinitions.js';
+
 /**
  * Check if current user has permission to edit/delete/pin a discussion.
  */
@@ -153,10 +159,21 @@ export function getDiscussionPermissions(discussion, currentUser) {
   if (!discussion || !currentUser) {
     return { canEdit: false, canDelete: false, canPin: false };
   }
-  const role = String(currentUser.role || '').toLowerCase();
+  const project = discussion.project || null;
+  if (project && !isProjectAccessibleToUser(currentUser, project)) {
+    return { canEdit: false, canDelete: false, canPin: false };
+  }
+  if (isEffectiveProjectViewer(currentUser, project)) {
+    return { canEdit: false, canDelete: false, canPin: false };
+  }
+  const role = normalizeOrgRole(currentUser.role);
   const isAuthor = Boolean(currentUser.id && discussion.author_id === currentUser.id);
   const isAdmin = role === 'owner' || role === 'admin';
-  const isPinRole = isAdmin || role === 'manager' || role === 'lead';
+  const isPinRole =
+    isAdmin ||
+    role === 'manager' ||
+    role === 'lead' ||
+    Boolean(currentUser.id && project?.lead_id === currentUser.id);
 
   return {
     canEdit: isAuthor || isAdmin,

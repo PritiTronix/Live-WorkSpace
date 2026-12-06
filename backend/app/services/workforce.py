@@ -58,6 +58,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from backend.app.enums import PresenceStatus, AccountState, OPEN_TICKET_STATUSES
 from backend.app.models import User, Membership, Project, Task, Ticket, UserInvitation
 from backend.app.core.websockets import ws_manager
+from backend.app.services.membership_auth import normalize_org_role
 
 # Baseline capacity assumption: 5 concurrent open items (tasks + tickets) per available member = 100% load
 PER_MEMBER_CAPACITY: int = 5
@@ -312,7 +313,8 @@ async def get_organization_workforce_data(
     role_counts: Dict[str, int] = {}
 
     for uid, u in users_by_id.items():
-        role = membership_roles.get(uid, u.role or "member")
+        raw_role = membership_roles.get(uid, u.role or "member")
+        role = normalize_org_role(raw_role)
         m_status = membership_statuses.get(uid, "active")
 
         # Account state: active if user.is_active is True and membership status is 'active'

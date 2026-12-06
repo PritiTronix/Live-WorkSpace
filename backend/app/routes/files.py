@@ -17,6 +17,8 @@ from backend.app.models import AuditLog, ProjectFile, Project, ProjectActivity, 
 from backend.app.schemas import ProjectFileCreate, ProjectFileRead
 from backend.app.services.project_auth import (
     accessible_project_filter,
+    can_delete_project_file,
+    ensure_project_write_access,
     get_accessible_project_or_404,
     is_project_accessible,
 )
@@ -160,8 +162,8 @@ async def upload_file_multipart(
         db,
         str(project_id).strip(),
         current_user,
-        allow_org_admin=False,
     )
+    await ensure_project_write_access(db, target_project, current_user, action_label="upload project files")
     target_project_id = target_project.id
 
     # Sanitize filename and prevent directory traversal
@@ -247,7 +249,7 @@ async def download_file(
         .where(ProjectFile.id == file_id)
     )
     f = res.scalars().first()
-    if not f or not f.project or not await is_project_accessible(db, f.project, current_user, allow_org_admin=False):
+    if not f or not f.project or not await is_project_accessible(db, f.project, current_user):
         raise HTTPException(status_code=404, detail="File not found")
 
     stored_name = f"{f.id}_{f.name}"
@@ -275,8 +277,8 @@ async def create_project_file(
         db,
         project_id,
         current_user,
-        allow_org_admin=False,
     )
+    await ensure_project_write_access(db, target_project, current_user, action_label="register project files")
 
     safe_name = os.path.basename(file_in.name.strip()).replace("..", "")
     validated_url = _validate_safe_external_file_url(file_in.file_url, safe_name)
@@ -328,8 +330,14 @@ async def delete_project_file(
         .where(ProjectFile.id == file_id)
     )
     f = res.scalars().first()
-    if not f or not f.project or not await is_project_accessible(db, f.project, current_user, allow_org_admin=False):
+    if not f or not f.project or not await is_project_accessible(db, f.project, current_user):
         raise HTTPException(status_code=404, detail="File not found")
+
+    if not await can_delete_project_file(db, f.project, f.uploader_id, current_user):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only organization owners, authorized administrators, designated project leads, or non-viewer original uploaders can delete project files.",
+        )
 
     org_id = f.project.organization_id
     proj_id = f.project_id

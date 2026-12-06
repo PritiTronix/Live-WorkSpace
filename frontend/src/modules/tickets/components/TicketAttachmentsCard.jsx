@@ -2,6 +2,10 @@ import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { ticketsService, createTicketsWebSocket } from '../../../services/ticketsService';
 import { authService } from '../../../services/api';
 import Modal from '../../../components/common/Modal';
+import {
+  canDeleteProjectFile,
+  isEffectiveProjectViewer,
+} from '../../roles-permissions/constants/roleDefinitions';
 
 const ALLOWED_EXTENSIONS = ['.png', '.jpg', '.jpeg', '.webp', '.gif', '.pdf', '.txt', '.log', '.csv', '.json'];
 const MAX_FILE_SIZE_BYTES = 10 * 1024 * 1024; // 10 MB
@@ -38,7 +42,13 @@ const getFileIcon = (file) => {
   return 'description';
 };
 
-export const TicketAttachmentsCard = ({ ticketId, initialAttachments = [], onAttachmentChange }) => {
+export const TicketAttachmentsCard = ({
+  ticketId,
+  project = null,
+  canUpload = true,
+  initialAttachments = [],
+  onAttachmentChange,
+}) => {
   const [attachments, setAttachments] = useState(initialAttachments);
   const [loading, setLoading] = useState(false);
   const [fetchError, setFetchError] = useState(null);
@@ -59,20 +69,12 @@ export const TicketAttachmentsCard = ({ ticketId, initialAttachments = [], onAtt
 
   // Current authenticated user for permission checks
   const currentUser = authService.getCurrentUserSync();
+  const isViewerOnly = isEffectiveProjectViewer(currentUser, project);
+  const canUploadFiles = Boolean(canUpload && !isViewerOnly);
 
   const canDelete = useCallback(
-    (file) => {
-      if (!currentUser || !currentUser.id) return false;
-      if (currentUser.id === file.uploader_id || currentUser.id === file.uploader?.id) return true;
-      if (currentUser.role === 'owner' || currentUser.role === 'admin') return true;
-      if (Array.isArray(currentUser.memberships)) {
-        return currentUser.memberships.some(
-          (m) => (m.role === 'owner' || m.role === 'admin') && m.status === 'active'
-        );
-      }
-      return false;
-    },
-    [currentUser]
+    (file) => canDeleteProjectFile(currentUser, file, project),
+    [currentUser, project]
   );
 
   // Fetch attachments from API
@@ -460,27 +462,31 @@ export const TicketAttachmentsCard = ({ ticketId, initialAttachments = [], onAtt
         </div>
       )}
 
-      {/* Hidden File Input for "Upload Diagnostic File" */}
-      <input
-        type="file"
-        ref={fileInputRef}
-        onChange={handleFileSelect}
-        accept={ALLOWED_EXTENSIONS.join(',')}
-        className="hidden"
-        aria-hidden="true"
-      />
+      {canUploadFiles && (
+        <>
+          {/* Hidden File Input for "Upload Diagnostic File" */}
+          <input
+            type="file"
+            ref={fileInputRef}
+            onChange={handleFileSelect}
+            accept={ALLOWED_EXTENSIONS.join(',')}
+            className="hidden"
+            aria-hidden="true"
+          />
 
-      {/* "Upload Diagnostic File" Button */}
-      <button
-        type="button"
-        onClick={() => fileInputRef.current?.click()}
-        disabled={uploading}
-        className="w-full py-2.5 rounded-lg bg-surface-card hover:bg-canvas-lavender active:bg-canvas-lavender/80 text-primary font-label-md text-label-md font-semibold transition-colors flex items-center justify-center gap-2 shadow-xs border border-border-subtle focus:outline-none focus:ring-2 focus:ring-primary disabled:opacity-50 cursor-pointer"
-        aria-label="Upload Diagnostic File"
-      >
-        <span className="material-symbols-outlined text-lg">cloud_upload</span>
-        <span>{uploading ? 'Uploading Diagnostic File...' : 'Upload Diagnostic File'}</span>
-      </button>
+          {/* "Upload Diagnostic File" Button */}
+          <button
+            type="button"
+            onClick={() => fileInputRef.current?.click()}
+            disabled={uploading}
+            className="w-full py-2.5 rounded-lg bg-surface-card hover:bg-canvas-lavender active:bg-canvas-lavender/80 text-primary font-label-md text-label-md font-semibold transition-colors flex items-center justify-center gap-2 shadow-xs border border-border-subtle focus:outline-none focus:ring-2 focus:ring-primary disabled:opacity-50 cursor-pointer"
+            aria-label="Upload Diagnostic File"
+          >
+            <span className="material-symbols-outlined text-lg">cloud_upload</span>
+            <span>{uploading ? 'Uploading Diagnostic File...' : 'Upload Diagnostic File'}</span>
+          </button>
+        </>
+      )}
 
       {/* Confirmation Modal for Delete */}
       {confirmDeleteFile && (

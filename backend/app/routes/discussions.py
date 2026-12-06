@@ -14,11 +14,14 @@ from sqlalchemy.orm import selectinload
 from sqlalchemy.ext.asyncio import AsyncSession
 from backend.app.core.config import settings
 from backend.app.core.websockets import ws_manager
-from backend.app.services.membership_auth import get_authorized_org_ids_sync
+from backend.app.services.membership_auth import get_authorized_org_ids_sync, normalize_org_role
 from backend.app.services.project_auth import (
     accessible_project_filter as central_accessible_project_filter,
     broadcast_project_ws,
+    CONTRIBUTOR_PROJECT_ROLES,
+    ensure_project_write_access,
     get_restricted_project_authorized_user_ids,
+    has_project_role_or_org_role,
     is_project_accessible as central_is_project_accessible,
     is_restricted_project,
 )
@@ -108,11 +111,11 @@ def _is_authorized_org(project: Optional[Project], current_user: User) -> bool:
 
 
 async def _can_access_project(project: Optional[Project], current_user: User, db: AsyncSession) -> bool:
-    return await central_is_project_accessible(db, project, current_user, allow_org_admin=True)
+    return await central_is_project_accessible(db, project, current_user)
 
 
 def _accessible_project_filter(current_user: User):
-    return central_accessible_project_filter(current_user, allow_org_admin=True)
+    return central_accessible_project_filter(current_user)
 
 
 async def _get_authorized_discussion(
@@ -282,7 +285,6 @@ async def _get_authorized_org_users(project: Project, db: AsyncSession) -> List[
         select(User).where(
             User.is_active.is_(True),
             or_(
-                User.organization_id == org_id,
                 exists(
                     select(Membership.id).where(
                         Membership.user_id == User.id,
@@ -290,24 +292,24 @@ async def _get_authorized_org_users(project: Project, db: AsyncSession) -> List[
                         Membership.status == "active",
                     )
                 ),
+                and_(
+                    User.organization_id == org_id,
+                    ~exists(
+                        select(Membership.id).where(
+                            Membership.user_id == User.id,
+                            Membership.organization_id == org_id,
+                        )
+                    ),
+                ),
             ),
         )
     )
-    org_users = res.scalars().all()
+    org_users = list(res.scalars().all())
     if (project.visibility or "organization").lower() != "restricted":
-        return list(org_users)
+        return org_users
 
-    pm_res = await db.execute(
-        select(ProjectMember.user_id).where(ProjectMember.project_id == project.id)
-    )
-    member_ids = set(pm_res.scalars().all())
-    if project.lead_id:
-        member_ids.add(project.lead_id)
-
-    return [
-        u for u in org_users
-        if u.id in member_ids or (u.role or "").lower() in ("owner", "admin")
-    ]
+    authorized_ids = await get_restricted_project_authorized_user_ids(db, project)
+    return [u for u in org_users if u.id in authorized_ids]
 
 
 def _find_mentioned_users(text: str, candidates: List[User]) -> List[User]:
@@ -639,6 +641,8 @@ async def create_discussion(
         if not target_project or not await _can_access_project(target_project, current_user, db):
             raise HTTPException(status_code=404, detail="Project not found or not accessible in your organization")
 
+    await ensure_project_write_access(db, target_project, current_user, action_label="create discussions")
+
     category_clean = _normalize_category(disc_in.category)
     now = datetime.now(timezone.utc)
     new_disc = Discussion(
@@ -742,7 +746,6 @@ async def create_discussion(
             "is_pinned": new_disc.is_pinned,
             "organization_id": org_id,
         },
-        include_admins=True,
     )
     await broadcast_notification_events(ws_notif_events)
 
@@ -760,11 +763,18 @@ async def update_discussion(
 ):
     """Update discussion fields or pin/unpin status with strict authorization checks."""
     disc = await _get_authorized_discussion(discussion_id, current_user, db, with_details=True)
+    await ensure_project_write_access(db, disc.project, current_user, action_label="update or pin discussions")
     org_id = disc.project.organization_id
-    role_lower = (current_user.role or "").strip().lower()
+    role_lower = normalize_org_role(current_user.role)
     is_author = disc.author_id == current_user.id
     is_admin = role_lower in ("owner", "admin") or is_org_owner(current_user, org_id)
-    is_pin_privileged = is_admin or role_lower in ("manager", "lead") or disc.project.lead_id == current_user.id
+    is_pin_privileged = await has_project_role_or_org_role(
+        db,
+        disc.project,
+        current_user,
+        allowed_org_roles={"owner", "admin", "manager", "lead"},
+        allowed_project_roles={"owner", "lead", "admin", "manager"},
+    )
 
     editing_content = any(
         val is not None
@@ -817,7 +827,6 @@ async def update_discussion(
             "is_pinned": disc.is_pinned,
             "organization_id": org_id,
         },
-        include_admins=True,
     )
 
     refreshed = await _get_authorized_discussion(disc.id, current_user, db, with_details=True)
@@ -833,8 +842,9 @@ async def delete_discussion(
 ):
     """Delete a discussion thread (author or org owner/admin only) and clean up stored files."""
     disc = await _get_authorized_discussion(discussion_id, current_user, db, with_details=True)
+    await ensure_project_write_access(db, disc.project, current_user, action_label="delete discussions")
     org_id = disc.project.organization_id
-    role_lower = (current_user.role or "").strip().lower()
+    role_lower = normalize_org_role(current_user.role)
     is_admin = role_lower in ("owner", "admin") or is_org_owner(current_user, org_id)
 
     if disc.author_id != current_user.id and not is_admin:
@@ -859,7 +869,7 @@ async def delete_discussion(
     disc_title = disc.title
     proj_id = disc.project_id
     precomputed_recipients = (
-        await get_restricted_project_authorized_user_ids(db, disc.project, include_admins=True)
+        await get_restricted_project_authorized_user_ids(db, disc.project)
         if is_restricted_project(disc.project)
         else None
     )
@@ -899,6 +909,7 @@ async def toggle_discussion_reaction(
 ):
     """Toggle the authenticated user's emoji reaction on a discussion without duplicates."""
     disc = await _get_authorized_discussion(discussion_id, current_user, db)
+    await ensure_project_write_access(db, disc.project, current_user, action_label="react to discussions")
     org_id = disc.project.organization_id
     emoji = (payload.emoji or "").strip()
     if not emoji:
@@ -941,7 +952,6 @@ async def toggle_discussion_reaction(
             "project_id": disc.project_id,
             "organization_id": org_id,
         },
-        include_admins=True,
     )
 
     return {
@@ -959,6 +969,7 @@ async def add_comment_to_discussion(
 ):
     """Reply or comment on a discussion thread with optional attachments."""
     disc = await _get_authorized_discussion(discussion_id, current_user, db, with_details=True)
+    await ensure_project_write_access(db, disc.project, current_user, action_label="reply to discussions")
     org_id = disc.project.organization_id
 
     now = datetime.now(timezone.utc)
@@ -1067,7 +1078,6 @@ async def add_comment_to_discussion(
             "project_id": disc.project_id,
             "organization_id": org_id,
         },
-        include_admins=True,
     )
     await broadcast_notification_events(ws_notif_events)
 
@@ -1092,6 +1102,7 @@ async def update_discussion_comment(
 ):
     """Edit a discussion reply (author only)."""
     disc = await _get_authorized_discussion(discussion_id, current_user, db)
+    await ensure_project_write_access(db, disc.project, current_user, action_label="edit discussion replies")
     res = await db.execute(
         select(DiscussionComment)
         .options(
@@ -1131,7 +1142,6 @@ async def update_discussion_comment(
             "comment_id": comment.id,
             "organization_id": org_id,
         },
-        include_admins=True,
     )
     return comment
 
@@ -1145,6 +1155,7 @@ async def delete_discussion_comment(
 ):
     """Delete a discussion reply (author or org owner/admin only)."""
     disc = await _get_authorized_discussion(discussion_id, current_user, db)
+    await ensure_project_write_access(db, disc.project, current_user, action_label="delete discussion replies")
     org_id = disc.project.organization_id
     res = await db.execute(
         select(DiscussionComment)
@@ -1187,7 +1198,6 @@ async def delete_discussion_comment(
             "comment_id": comment_id,
             "organization_id": org_id,
         },
-        include_admins=True,
     )
     return {"success": True, "id": comment_id}
 
@@ -1318,10 +1328,37 @@ async def _process_upload(
 @router.post("/attachments", response_model=TicketAttachmentRead, status_code=status.HTTP_201_CREATED)
 async def upload_standalone_discussion_attachment(
     file: UploadFile = File(...),
+    project_id: Optional[str] = Query(None),
     current_user: User = Depends(get_current_active_user),
     db: AsyncSession = Depends(get_db)
 ):
     """Upload attachment from discussion composer prior to thread creation."""
+    if project_id:
+        p_res = await db.execute(
+            select(Project).where(Project.id == project_id, Project.organization_id == current_user.organization_id)
+        )
+        proj = p_res.scalars().first()
+        if not proj or not await _can_access_project(proj, current_user, db):
+            raise HTTPException(status_code=404, detail="Project not found or not accessible in your organization")
+        await ensure_project_write_access(db, proj, current_user, action_label="upload discussion attachments")
+    elif normalize_org_role(current_user.role) == "viewer":
+        contrib_res = await db.execute(
+            select(Project.id)
+            .outerjoin(ProjectMember, and_(ProjectMember.project_id == Project.id, ProjectMember.user_id == current_user.id))
+            .where(
+                Project.organization_id == current_user.organization_id,
+                or_(
+                    Project.lead_id == current_user.id,
+                    ProjectMember.role.in_(CONTRIBUTOR_PROJECT_ROLES),
+                ),
+            )
+            .limit(1)
+        )
+        if not contrib_res.scalars().first():
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail={"code": "viewer_read_only", "message": "Read-only Viewers are not permitted to upload discussion attachments."},
+            )
     return await _process_upload(file, current_user, db, discussion=None)
 
 
@@ -1329,13 +1366,15 @@ async def upload_standalone_discussion_attachment(
 async def upload_discussion_attachment(
     discussion_id: str,
     file: UploadFile = File(...),
+    project_id: Optional[str] = Query(None),
     current_user: User = Depends(get_current_active_user),
     db: AsyncSession = Depends(get_db)
 ):
     """Upload attachment attached to an existing discussion thread."""
     if discussion_id in ("new", "composer"):
-        return await _process_upload(file, current_user, db, discussion=None)
+        return await upload_standalone_discussion_attachment(file=file, project_id=project_id, current_user=current_user, db=db)
     discussion = await _get_authorized_discussion(discussion_id, current_user, db)
+    await ensure_project_write_access(db, discussion.project, current_user, action_label="upload discussion attachments")
     return await _process_upload(file, current_user, db, discussion=discussion)
 
 
@@ -1491,6 +1530,13 @@ async def delete_discussion_attachment(
     - Removes stored file from disk and records AuditLog.
     """
     att = await _resolve_and_verify_attachment(attachment_id, current_user, db, discussion_id)
+    if att.discussion and att.discussion.project:
+        await ensure_project_write_access(db, att.discussion.project, current_user, action_label="delete discussion attachments")
+    elif normalize_org_role(current_user.role) == "viewer":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={"code": "viewer_read_only", "message": "Read-only Viewers are not permitted to delete discussion attachments."},
+        )
 
     org_id = (
         att.discussion.project.organization_id

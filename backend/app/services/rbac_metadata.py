@@ -11,6 +11,7 @@ from typing import Any, Dict, List
 from backend.app.dependencies import ROLE_HIERARCHY
 from backend.app.enums import MembershipRole
 from backend.app.routes.tickets import VERIFY_CLOSE_ORG_ROLES, VERIFY_CLOSE_PROJECT_ROLES
+from backend.app.services.membership_auth import ORG_ROLE_ALIASES, normalize_org_role
 
 
 CANONICAL_ORG_ROLE_IDS: List[str] = [
@@ -58,13 +59,13 @@ ORGANIZATION_ROLE_DEFINITIONS: List[Dict[str, Any]] = [
         "is_assignable_via_role_api": True,
         "description": (
             "Manages workspace settings, SLA policies, notifications, team invitations, join requests, "
-            "non-Owner role assignments, projects, and RCA approvals. Cannot promote users to Owner or "
-            "bypass Owner and ticket-creator governance rules unless assigned as a Project Lead."
+            "non-Owner role assignments, and organization audit logs. Within authorized projects (requiring "
+            "membership or Lead assignment for restricted projects), manages projects, files, RCAs, and tickets."
         ),
         "highlights": [
             "Configure workspace settings, notifications, and SLA rules",
             "Invite members, review join requests, and assign non-Owner roles",
-            "Create, edit, and delete projects and approve formal RCAs",
+            "Manage open projects, formal RCAs, and organization audit logs (restricted projects require assignment)",
         ],
     },
     {
@@ -127,14 +128,14 @@ ORGANIZATION_ROLE_DEFINITIONS: List[Dict[str, Any]] = [
         "is_canonical_enum": "viewer" in _CANONICAL_ENUM_VALUES,
         "is_assignable_via_role_api": True,
         "description": (
-            "Lowest tier in the organization role hierarchy. Excluded from workspace administration, "
-            "member management, project creation and archival, SLA policy changes, RCA approvals, "
-            "and ticket governance."
+            "Read-only lowest tier in the organization role hierarchy. May view authorized projects, tasks, "
+            "tickets, discussions, RCAs, SLA overview, and reports, and download authorized files. Write actions "
+            "require an explicit contributor or leadership role on a specific project."
         ),
         "highlights": [
-            "View workspace settings, SLA overview, analytics, and audit logs",
-            "Access organization-visible and assigned restricted projects",
-            "No administrative, role-management, or ticket governance privileges",
+            "View organization-visible and assigned restricted projects",
+            "Read tasks, tickets, discussions, SLA overviews, and download authorized files",
+            "Read-only by default unless granted an explicit contributor or lead role in a project",
         ],
     },
 ]
@@ -186,7 +187,7 @@ PROJECT_ROLE_DEFINITIONS: List[Dict[str, Any]] = [
         "id": "viewer",
         "label": "Project Viewer",
         "scope": "Project Membership",
-        "description": "Grants visibility into assigned restricted projects alongside standard project collaboration access.",
+        "description": "Read-only visibility into assigned projects; write actions remain blocked unless designated Project Lead or Organization Owner.",
         "ticket_verify_close": "viewer" in VERIFY_CLOSE_PROJECT_ROLES,
     },
 ]
@@ -314,7 +315,7 @@ PERMISSION_CATEGORIES: List[Dict[str, Any]] = [
                 "enforcement": "Available to Owners, Administrators, Managers, and Team Leads within authorized projects",
                 "roles": {
                     "owner": _cell("allowed", "Allowed"),
-                    "admin": _cell("allowed", "Allowed"),
+                    "admin": _cell("conditional", "Conditional", "Can create projects; archiving or restoring restricted projects requires membership or designated Project Lead assignment."),
                     "manager": _cell("conditional", "Conditional", "Restricted projects require membership or designated Project Lead assignment to archive or restore."),
                     "lead": _cell("conditional", "Conditional", "Restricted projects require membership or designated Project Lead assignment to archive or restore."),
                     "member": _cell("not_allowed", "Not allowed"),
@@ -324,23 +325,23 @@ PERMISSION_CATEGORIES: List[Dict[str, Any]] = [
             {
                 "id": "projects_settings_members",
                 "name": "Edit project settings and manage project members",
-                "enforcement": "Owners, Administrators, or the designated Project Lead",
+                "enforcement": "Owners, authorized Administrators, or designated Project Lead",
                 "roles": {
                     "owner": _cell("allowed", "Allowed"),
-                    "admin": _cell("allowed", "Allowed"),
-                    "manager": _cell("conditional", "Conditional", "Available only when assigned as the designated Project Lead."),
-                    "lead": _cell("conditional", "Conditional", "Available only when assigned as the designated Project Lead."),
-                    "member": _cell("conditional", "Conditional", "Available only when assigned as the designated Project Lead."),
-                    "viewer": _cell("conditional", "Conditional", "Available only when assigned as the designated Project Lead."),
+                    "admin": _cell("conditional", "Conditional", "Organization-visible projects are editable; restricted projects require membership or designated Project Lead assignment."),
+                    "manager": _cell("conditional", "Conditional", "Available only when assigned as the designated Project Lead within authorized projects."),
+                    "lead": _cell("conditional", "Conditional", "Available only when assigned as the designated Project Lead within authorized projects."),
+                    "member": _cell("conditional", "Conditional", "Available only when assigned as the designated Project Lead within authorized projects."),
+                    "viewer": _cell("conditional", "Conditional", "Available only when assigned as the designated Project Lead within authorized projects."),
                 },
             },
             {
                 "id": "projects_delete",
                 "name": "Permanently delete projects",
-                "enforcement": "Available to Owners and Administrators only",
+                "enforcement": "Available to Owners and Administrators within authorized projects",
                 "roles": {
                     "owner": _cell("allowed", "Allowed"),
-                    "admin": _cell("allowed", "Allowed"),
+                    "admin": _cell("conditional", "Conditional", "Organization-visible projects may be deleted; restricted projects require membership or designated Project Lead assignment."),
                     "manager": _cell("not_allowed", "Not allowed"),
                     "lead": _cell("not_allowed", "Not allowed"),
                     "member": _cell("not_allowed", "Not allowed"),
@@ -359,22 +360,22 @@ PERMISSION_CATEGORIES: List[Dict[str, Any]] = [
                 "enforcement": "Permissions apply within authorized projects",
                 "roles": {
                     "owner": _cell("allowed", "Allowed"),
-                    "admin": _cell("conditional", "Conditional", "Viewing or commenting inside restricted projects requires membership or Project Lead; task creation retains org-admin scope."),
+                    "admin": _cell("conditional", "Conditional", "Organization-visible projects are writable; restricted projects require membership or designated Project Lead assignment."),
                     "manager": _cell("conditional", "Conditional", "Restricted projects require project membership or designated Project Lead assignment."),
                     "lead": _cell("conditional", "Conditional", "Restricted projects require project membership or designated Project Lead assignment."),
                     "member": _cell("conditional", "Conditional", "Restricted projects require project membership or designated Project Lead assignment."),
-                    "viewer": _cell("conditional", "Conditional", "Restricted projects require project membership or designated Project Lead assignment."),
+                    "viewer": _cell("conditional", "Conditional", "Read-only by default; allowed only within projects where explicitly granted a contributor or leadership project role."),
                 },
             },
             {
                 "id": "tasks_delegate_assigner",
                 "name": "Assign tasks on behalf of another team member",
-                "enforcement": "Available to Owners, Administrators, Managers, and Team Leads",
+                "enforcement": "Available to Owners, Administrators, Managers, and Team Leads within authorized projects",
                 "roles": {
                     "owner": _cell("allowed", "Allowed"),
-                    "admin": _cell("allowed", "Allowed"),
-                    "manager": _cell("allowed", "Allowed"),
-                    "lead": _cell("allowed", "Allowed"),
+                    "admin": _cell("conditional", "Conditional", "Organization-visible projects allowed; restricted projects require membership or designated Project Lead assignment."),
+                    "manager": _cell("conditional", "Conditional", "Restricted projects require project membership or designated Project Lead assignment."),
+                    "lead": _cell("conditional", "Conditional", "Restricted projects require project membership or designated Project Lead assignment."),
                     "member": _cell("not_allowed", "Not allowed"),
                     "viewer": _cell("not_allowed", "Not allowed"),
                 },
@@ -382,14 +383,14 @@ PERMISSION_CATEGORIES: List[Dict[str, Any]] = [
             {
                 "id": "tasks_edit_delete",
                 "name": "Edit task details, update status, or delete tasks",
-                "enforcement": "Owners, Administrators, task creator, or assignee (status only) within authorized projects",
+                "enforcement": "Owners, authorized Administrators, task creator, or assignee (status only) within authorized projects",
                 "roles": {
                     "owner": _cell("allowed", "Allowed"),
                     "admin": _cell("conditional", "Conditional", "Organization-visible tasks are editable; restricted project tasks require membership or designated Project Lead assignment."),
                     "manager": _cell("conditional", "Conditional", "May edit or delete tasks they created within authorized projects; task assignees may update status."),
                     "lead": _cell("conditional", "Conditional", "May edit or delete tasks they created within authorized projects; task assignees may update status."),
                     "member": _cell("conditional", "Conditional", "May edit or delete tasks they created within authorized projects; task assignees may update status."),
-                    "viewer": _cell("conditional", "Conditional", "May edit or delete tasks they created within authorized projects; task assignees may update status."),
+                    "viewer": _cell("conditional", "Conditional", "Read-only by default; allowed only for created/assigned tasks inside projects with an explicit contributor or leadership role."),
                 },
             },
         ],
@@ -408,16 +409,16 @@ PERMISSION_CATEGORIES: List[Dict[str, Any]] = [
                     "manager": _cell("conditional", "Conditional", "Restricted projects require project membership or designated Project Lead assignment."),
                     "lead": _cell("conditional", "Conditional", "Restricted projects require project membership or designated Project Lead assignment."),
                     "member": _cell("conditional", "Conditional", "Restricted projects require project membership or designated Project Lead assignment."),
-                    "viewer": _cell("conditional", "Conditional", "Restricted projects require project membership or designated Project Lead assignment."),
+                    "viewer": _cell("conditional", "Conditional", "Read-only viewing in authorized projects; creating or commenting requires an explicit contributor or leadership project role."),
                 },
             },
             {
                 "id": "tickets_sla_override",
                 "name": "Set manual SLA deadline override when creating a ticket",
-                "enforcement": "Available to Owners and Administrators only",
+                "enforcement": "Available to Owners and Administrators within authorized projects",
                 "roles": {
                     "owner": _cell("allowed", "Allowed"),
-                    "admin": _cell("allowed", "Allowed"),
+                    "admin": _cell("conditional", "Conditional", "Allowed in organization-visible projects or assigned restricted projects."),
                     "manager": _cell("not_allowed", "Not allowed"),
                     "lead": _cell("not_allowed", "Not allowed"),
                     "member": _cell("not_allowed", "Not allowed"),
@@ -460,20 +461,20 @@ PERMISSION_CATEGORIES: List[Dict[str, Any]] = [
                     "manager": _cell("conditional", "Conditional", "Available when assigned as the current ticket assignee."),
                     "lead": _cell("conditional", "Conditional", "Available when assigned as the current ticket assignee."),
                     "member": _cell("conditional", "Conditional", "Available when assigned as the current ticket assignee."),
-                    "viewer": _cell("conditional", "Conditional", "Available when assigned as the current ticket assignee."),
+                    "viewer": _cell("conditional", "Conditional", "Read-only by default; available only if granted an explicit contributor or leadership role on the project and assigned."),
                 },
             },
             {
                 "id": "tickets_delete",
                 "name": "Delete ticket",
-                "enforcement": "Available within authorized projects (role-level restriction pending policy approval)",
+                "enforcement": "Organization Owner within own organization, or Administrator within authorized project scope",
                 "roles": {
                     "owner": _cell("allowed", "Allowed"),
-                    "admin": _cell("conditional", "Conditional", "Organization-visible projects are accessible; restricted projects require membership or designated Project Lead assignment."),
-                    "manager": _cell("conditional", "Conditional", "Restricted projects require project membership or designated Project Lead assignment."),
-                    "lead": _cell("conditional", "Conditional", "Restricted projects require project membership or designated Project Lead assignment."),
-                    "member": _cell("conditional", "Conditional", "Restricted projects require project membership or designated Project Lead assignment."),
-                    "viewer": _cell("conditional", "Conditional", "Restricted projects require project membership or designated Project Lead assignment."),
+                    "admin": _cell("conditional", "Conditional", "Allowed in organization-visible projects or restricted projects with membership or designated Lead assignment (unless project-level Viewer)."),
+                    "manager": _cell("not_allowed", "Not allowed", "Managers cannot delete tickets."),
+                    "lead": _cell("not_allowed", "Not allowed", "Team Leads cannot delete tickets."),
+                    "member": _cell("not_allowed", "Not allowed", "Members, creators, and assignees cannot delete tickets."),
+                    "viewer": _cell("not_allowed", "Not allowed", "Viewers cannot delete tickets."),
                 },
             },
         ],
@@ -488,22 +489,22 @@ PERMISSION_CATEGORIES: List[Dict[str, Any]] = [
                 "enforcement": "Permissions apply within authorized projects",
                 "roles": {
                     "owner": _cell("allowed", "Allowed"),
-                    "admin": _cell("allowed", "Allowed"),
+                    "admin": _cell("conditional", "Conditional", "Organization-visible discussions allowed; restricted projects require membership or designated Project Lead assignment."),
                     "manager": _cell("conditional", "Conditional", "Restricted projects require project membership or designated Project Lead assignment."),
                     "lead": _cell("conditional", "Conditional", "Restricted projects require project membership or designated Project Lead assignment."),
                     "member": _cell("conditional", "Conditional", "Restricted projects require project membership or designated Project Lead assignment."),
-                    "viewer": _cell("conditional", "Conditional", "Restricted projects require project membership or designated Project Lead assignment."),
+                    "viewer": _cell("conditional", "Conditional", "Can view discussions in authorized projects; creating or replying requires an explicit contributor or leadership project role."),
                 },
             },
             {
                 "id": "discussions_pin",
                 "name": "Pin or unpin discussion threads",
-                "enforcement": "Owners, Administrators, Managers, Team Leads, or designated Project Lead",
+                "enforcement": "Owners, Administrators, Managers, Team Leads, or designated Project Lead within authorized projects",
                 "roles": {
                     "owner": _cell("allowed", "Allowed"),
-                    "admin": _cell("allowed", "Allowed"),
-                    "manager": _cell("allowed", "Allowed"),
-                    "lead": _cell("allowed", "Allowed"),
+                    "admin": _cell("conditional", "Conditional", "Restricted projects require membership or designated Project Lead assignment."),
+                    "manager": _cell("conditional", "Conditional", "Restricted projects require membership or designated Project Lead assignment."),
+                    "lead": _cell("conditional", "Conditional", "Restricted projects require membership or designated Project Lead assignment."),
                     "member": _cell("conditional", "Conditional", "Available only when assigned as the designated Project Lead."),
                     "viewer": _cell("conditional", "Conditional", "Available only when assigned as the designated Project Lead."),
                 },
@@ -511,14 +512,14 @@ PERMISSION_CATEGORIES: List[Dict[str, Any]] = [
             {
                 "id": "discussions_moderate",
                 "name": "Edit or delete discussions, replies, and attachments",
-                "enforcement": "Original author/uploader or Owners and Administrators",
+                "enforcement": "Original author/uploader or Owners and authorized Administrators",
                 "roles": {
                     "owner": _cell("allowed", "Allowed"),
-                    "admin": _cell("allowed", "Allowed"),
-                    "manager": _cell("conditional", "Conditional", "Available for discussions, replies, or attachments they authored or uploaded."),
-                    "lead": _cell("conditional", "Conditional", "Available for discussions, replies, or attachments they authored or uploaded."),
-                    "member": _cell("conditional", "Conditional", "Available for discussions, replies, or attachments they authored or uploaded."),
-                    "viewer": _cell("conditional", "Conditional", "Available for discussions, replies, or attachments they authored or uploaded."),
+                    "admin": _cell("conditional", "Conditional", "Organization-visible discussions allowed; restricted projects require membership or designated Project Lead assignment."),
+                    "manager": _cell("conditional", "Conditional", "Available for discussions, replies, or attachments they authored or uploaded inside authorized projects."),
+                    "lead": _cell("conditional", "Conditional", "Available for discussions, replies, or attachments they authored or uploaded inside authorized projects."),
+                    "member": _cell("conditional", "Conditional", "Available for discussions, replies, or attachments they authored or uploaded inside authorized projects."),
+                    "viewer": _cell("conditional", "Conditional", "Read-only by default; available only inside projects with an explicit contributor or leadership role for own items."),
                 },
             },
         ],
@@ -537,20 +538,20 @@ PERMISSION_CATEGORIES: List[Dict[str, Any]] = [
                     "manager": _cell("conditional", "Conditional", "Restricted projects require project membership or designated Project Lead assignment."),
                     "lead": _cell("conditional", "Conditional", "Restricted projects require project membership or designated Project Lead assignment."),
                     "member": _cell("conditional", "Conditional", "Restricted projects require project membership or designated Project Lead assignment."),
-                    "viewer": _cell("conditional", "Conditional", "Restricted projects require project membership or designated Project Lead assignment."),
+                    "viewer": _cell("conditional", "Conditional", "May list and download authorized project files; uploading requires an explicit contributor or leadership project role."),
                 },
             },
             {
                 "id": "files_delete",
                 "name": "Delete project files",
-                "enforcement": "Available within authorized projects (role-level restriction pending policy approval)",
+                "enforcement": "Owner, authorized Administrator, designated Project Lead, or non-viewer original uploader within authorized projects",
                 "roles": {
                     "owner": _cell("allowed", "Allowed"),
-                    "admin": _cell("conditional", "Conditional", "Organization-visible projects are accessible; restricted projects require membership or designated Project Lead assignment."),
-                    "manager": _cell("conditional", "Conditional", "Restricted projects require project membership or designated Project Lead assignment."),
-                    "lead": _cell("conditional", "Conditional", "Restricted projects require project membership or designated Project Lead assignment."),
-                    "member": _cell("conditional", "Conditional", "Restricted projects require project membership or designated Project Lead assignment."),
-                    "viewer": _cell("conditional", "Conditional", "Restricted projects require project membership or designated Project Lead assignment."),
+                    "admin": _cell("conditional", "Conditional", "Organization-visible files allowed; restricted project files require membership or designated Project Lead assignment (unless project-level Viewer)."),
+                    "manager": _cell("conditional", "Conditional", "Allowed for files they uploaded or inside projects where they are designated Project Lead (unless project-level Viewer)."),
+                    "lead": _cell("conditional", "Conditional", "Allowed for files they uploaded or inside projects where they are designated Project Lead (unless project-level Viewer)."),
+                    "member": _cell("conditional", "Conditional", "Allowed only for files they originally uploaded or when designated Project Lead within authorized projects."),
+                    "viewer": _cell("not_allowed", "Not allowed", "Read-only Viewers cannot delete project files, even if they originally uploaded them."),
                 },
             },
         ],
@@ -601,7 +602,7 @@ PERMISSION_CATEGORIES: List[Dict[str, Any]] = [
                     "manager": _cell("conditional", "Conditional", "Restricted projects require project membership or designated Project Lead assignment."),
                     "lead": _cell("conditional", "Conditional", "Restricted projects require project membership or designated Project Lead assignment."),
                     "member": _cell("conditional", "Conditional", "Restricted projects require project membership or designated Project Lead assignment."),
-                    "viewer": _cell("conditional", "Conditional", "Restricted projects require project membership or designated Project Lead assignment."),
+                    "viewer": _cell("conditional", "Conditional", "Can view RCAs within authorized projects; authoring requires an explicit contributor or leadership project role."),
                 },
             },
             {
@@ -644,15 +645,15 @@ PERMISSION_CATEGORIES: List[Dict[str, Any]] = [
         "capabilities": [
             {
                 "id": "audit_view_export",
-                "name": "View and export organization activity and audit logs",
-                "enforcement": "Available to active organization members; restricted project logs are excluded unless authorized",
+                "name": "View and export organization audit logs",
+                "enforcement": "Available to Organization Owner and Administrators within authorized project scope",
                 "roles": {
                     "owner": _cell("allowed", "Allowed"),
-                    "admin": _cell("allowed", "Allowed"),
-                    "manager": _cell("allowed", "Allowed"),
-                    "lead": _cell("allowed", "Allowed"),
-                    "member": _cell("allowed", "Allowed"),
-                    "viewer": _cell("allowed", "Allowed"),
+                    "admin": _cell("conditional", "Conditional", "Restricted project audit logs are excluded unless Administrator is a Project Member or designated Project Lead."),
+                    "manager": _cell("not_allowed", "Not allowed", "Organization audit logs are restricted to Owner and Administrator; project and ticket activity remain visible in authorized workspaces."),
+                    "lead": _cell("not_allowed", "Not allowed", "Organization audit logs are restricted to Owner and Administrator; project and ticket activity remain visible in authorized workspaces."),
+                    "member": _cell("not_allowed", "Not allowed"),
+                    "viewer": _cell("not_allowed", "Not allowed"),
                 },
             },
         ],
@@ -664,7 +665,7 @@ def get_assignable_roles_for_caller(caller_role: str | None) -> List[Dict[str, A
     """
     Return the canonical organization roles the authenticated caller is authorized to assign.
     """
-    clean_caller = (caller_role or "member").strip().lower()
+    clean_caller = normalize_org_role(caller_role)
     if clean_caller not in ("owner", "admin"):
         return []
 
@@ -691,11 +692,9 @@ def normalize_org_role_for_counts(role: str | None) -> str:
     """
     Map persisted organization role identifiers to their canonical role family bucket for display counts.
     """
-    clean = (role or "member").strip().lower()
-    if clean in LEGACY_ROLE_ALIASES:
-        return LEGACY_ROLE_ALIASES[clean]
-    if clean in CANONICAL_ORG_ROLE_IDS:
-        return clean
+    normalized = normalize_org_role(role)
+    if normalized in CANONICAL_ORG_ROLE_IDS:
+        return normalized
     return "member"
 
 
@@ -710,6 +709,7 @@ def build_rbac_metadata_payload(
     """
     Combine static canonical system permission definitions with real organization-scoped counts.
     """
+    effective_caller_role = normalize_org_role(caller_role)
     canonical_counts: Dict[str, int] = {r: 0 for r in CANONICAL_ORG_ROLE_IDS}
     for raw_role, count in raw_role_counts.items():
         bucket = normalize_org_role_for_counts(raw_role)
@@ -736,8 +736,8 @@ def build_rbac_metadata_payload(
     return {
         "organization_id": organization_id,
         "organization_name": organization_name,
-        "caller_role": caller_role,
-        "assignable_roles": get_assignable_roles_for_caller(caller_role),
+        "caller_role": effective_caller_role,
+        "assignable_roles": get_assignable_roles_for_caller(effective_caller_role),
         "total_active_members": total_active_members,
         "raw_role_counts": raw_role_counts,
         "organization_roles": org_roles_payload,

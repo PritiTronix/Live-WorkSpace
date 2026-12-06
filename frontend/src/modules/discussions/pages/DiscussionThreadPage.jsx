@@ -21,6 +21,10 @@ import {
   formatDiscussionTimestamp,
   getDiscussionPermissions,
 } from '../utils/discussionHelpers';
+import {
+  canWriteInProject,
+  getEffectiveOrgRole,
+} from '../../roles-permissions/constants/roleDefinitions';
 
 const THREAD_EMOJIS = ['👍', '🚀', '❤️', '👀', '🙌'];
 
@@ -335,8 +339,9 @@ export const DiscussionThreadPage = () => {
   const authorDesignation = author?.title || author?.role || '';
   const comments = discussion.comments || [];
   const perms = getDiscussionPermissions(discussion, currentUser);
-  const currentUserRole = String(currentUser?.role || '').toLowerCase();
+  const currentUserRole = getEffectiveOrgRole(currentUser, discussion?.project?.organization_id);
   const isOrgAdmin = currentUserRole === 'owner' || currentUserRole === 'admin';
+  const canParticipate = canWriteInProject(currentUser, discussion?.project || null);
   const audienceLabel = getAudienceLabel(discussion);
 
   return (
@@ -587,9 +592,9 @@ export const DiscussionThreadPage = () => {
               commentAuthor?.display_name || commentAuthor?.full_name || 'Unknown User';
             const commentAuthorRole = commentAuthor?.title || commentAuthor?.role || '';
             const isCommentAuthor = Boolean(
-              currentUser?.id && comment.author_id === currentUser.id
+              canParticipate && currentUser?.id && comment.author_id === currentUser.id
             );
-            const canDeleteComment = isCommentAuthor || isOrgAdmin;
+            const canDeleteComment = Boolean(canParticipate && (isCommentAuthor || isOrgAdmin));
 
             return (
               <div
@@ -708,64 +713,70 @@ export const DiscussionThreadPage = () => {
         </div>
 
         {/* Reply Composer */}
-        <form
-          onSubmit={handlePostReply}
-          className="mt-4 pt-4 border-t border-border-subtle flex flex-col gap-3"
-        >
-          <label className="font-label-sm text-label-sm text-text-secondary uppercase tracking-wider">
-            Add Your Reply
-          </label>
-          <textarea
-            value={replyText}
-            onChange={(e) => setReplyText(e.target.value)}
-            rows={3}
-            placeholder="Write a reply..."
-            className="w-full p-3.5 bg-canvas-main border border-border-subtle rounded-xl font-body-md text-body-md text-text-primary placeholder:text-text-muted focus:outline-none focus:bg-surface-card resize-none"
-          />
+        {canParticipate ? (
+          <form
+            onSubmit={handlePostReply}
+            className="mt-4 pt-4 border-t border-border-subtle flex flex-col gap-3"
+          >
+            <label className="font-label-sm text-label-sm text-text-secondary uppercase tracking-wider">
+              Add Your Reply
+            </label>
+            <textarea
+              value={replyText}
+              onChange={(e) => setReplyText(e.target.value)}
+              rows={3}
+              placeholder="Write a reply..."
+              className="w-full p-3.5 bg-canvas-main border border-border-subtle rounded-xl font-body-md text-body-md text-text-primary placeholder:text-text-muted focus:outline-none focus:bg-surface-card resize-none"
+            />
 
-          <DiscussionAttachmentPicker
-            key={attachmentPickerKey}
-            discussionId={discussion.id}
-            onAttachmentIdsChange={setReplyAttachmentIds}
-            onUploadingChange={setIsUploadingReplyAttachments}
-            maxFiles={5}
-          />
+            <DiscussionAttachmentPicker
+              key={attachmentPickerKey}
+              discussionId={discussion.id}
+              onAttachmentIdsChange={setReplyAttachmentIds}
+              onUploadingChange={setIsUploadingReplyAttachments}
+              maxFiles={5}
+            />
 
-          {replyError && (
-            <div className="p-2.5 bg-red-50 border border-red-200 text-red-700 text-xs rounded-lg flex items-center justify-between">
-              <span>{replyError}</span>
+            {replyError && (
+              <div className="p-2.5 bg-red-50 border border-red-200 text-red-700 text-xs rounded-lg flex items-center justify-between">
+                <span>{replyError}</span>
+                <button
+                  type="button"
+                  onClick={() => setReplyError(null)}
+                  className="text-red-500 hover:text-red-700"
+                >
+                  <span className="material-symbols-outlined text-sm">close</span>
+                </button>
+              </div>
+            )}
+            <div className="flex items-center justify-end pt-1">
               <button
-                type="button"
-                onClick={() => setReplyError(null)}
-                className="text-red-500 hover:text-red-700"
+                type="submit"
+                disabled={
+                  isPostingReply ||
+                  isUploadingReplyAttachments ||
+                  (!replyText.trim() && replyAttachmentIds.length === 0)
+                }
+                className="px-5 py-2 bg-btn-primary hover:bg-primary-hover text-on-primary rounded-lg font-label-md text-label-md flex items-center gap-1.5 transition-all shadow-sm disabled:opacity-50 cursor-pointer disabled:cursor-not-allowed"
               >
-                <span className="material-symbols-outlined text-sm">close</span>
+                <span className="material-symbols-outlined text-[18px]">
+                  {isPostingReply ? 'progress_activity' : 'send'}
+                </span>
+                <span>
+                  {isPostingReply
+                    ? 'Posting...'
+                    : isUploadingReplyAttachments
+                    ? 'Uploading files...'
+                    : 'Post Reply'}
+                </span>
               </button>
             </div>
-          )}
-          <div className="flex items-center justify-end pt-1">
-            <button
-              type="submit"
-              disabled={
-                isPostingReply ||
-                isUploadingReplyAttachments ||
-                (!replyText.trim() && replyAttachmentIds.length === 0)
-              }
-              className="px-5 py-2 bg-btn-primary hover:bg-primary-hover text-on-primary rounded-lg font-label-md text-label-md flex items-center gap-1.5 transition-all shadow-sm disabled:opacity-50 cursor-pointer disabled:cursor-not-allowed"
-            >
-              <span className="material-symbols-outlined text-[18px]">
-                {isPostingReply ? 'progress_activity' : 'send'}
-              </span>
-              <span>
-                {isPostingReply
-                  ? 'Posting...'
-                  : isUploadingReplyAttachments
-                  ? 'Uploading files...'
-                  : 'Post Reply'}
-              </span>
-            </button>
+          </form>
+        ) : (
+          <div className="mt-4 pt-4 border-t border-border-subtle text-xs text-text-muted">
+            Read-only Viewer access: you can view this discussion and download attachments.
           </div>
-        </form>
+        )}
       </article>
 
       {/* Edit Modal */}

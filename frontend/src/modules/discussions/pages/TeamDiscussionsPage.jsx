@@ -25,6 +25,10 @@ import {
   isValidDiscussionSummary,
   getDiscussionPermissions,
 } from '../utils/discussionHelpers';
+import {
+  canWriteInProject,
+  getEffectiveOrgRole,
+} from '../../roles-permissions/constants/roleDefinitions';
 
 const REACTION_EMOJIS = ['👍', '🚀', '❤️'];
 
@@ -465,6 +469,9 @@ export const TeamDiscussionsPage = () => {
     }
   };
 
+  const writableProjects = projects.filter((p) => canWriteInProject(currentUser, p));
+  const canCreateDiscussion =
+    getEffectiveOrgRole(currentUser) !== 'viewer' || writableProjects.length > 0;
   const selectedQuickProject = projects.find((p) => p.id === quickProjectId);
   const quickAudienceText =
     selectedQuickProject &&
@@ -517,19 +524,21 @@ export const TeamDiscussionsPage = () => {
         </div>
 
         {/* Right Quick Action */}
-        <div className="flex items-center gap-space-sm shrink-0">
-          <button
-            onClick={() => {
-              setEditingDiscussion(null);
-              setIsModalOpen(true);
-            }}
-            className="h-10 px-space-md bg-btn-primary hover:bg-primary-hover text-on-primary rounded-lg font-label-md text-label-md flex items-center gap-space-xs shadow-sm transition-all duration-150 active:scale-[0.98]"
-            type="button"
-          >
-            <span className="material-symbols-outlined text-[18px]">add_circle</span>
-            <span>New Discussion</span>
-          </button>
-        </div>
+        {canCreateDiscussion && (
+          <div className="flex items-center gap-space-sm shrink-0">
+            <button
+              onClick={() => {
+                setEditingDiscussion(null);
+                setIsModalOpen(true);
+              }}
+              className="h-10 px-space-md bg-btn-primary hover:bg-primary-hover text-on-primary rounded-lg font-label-md text-label-md flex items-center gap-space-xs shadow-sm transition-all duration-150 active:scale-[0.98]"
+              type="button"
+            >
+              <span className="material-symbols-outlined text-[18px]">add_circle</span>
+              <span>New Discussion</span>
+            </button>
+          </div>
+        )}
       </div>
 
       {/* Search, Feed Nav Tabs & Dynamic Topic Chips */}
@@ -637,6 +646,7 @@ export const TeamDiscussionsPage = () => {
         {/* Left Column: Quick Composer & Feed Stream */}
         <div className="lg:col-span-8 flex flex-col gap-space-md">
           {/* Inline Quick Post Composer */}
+          {canCreateDiscussion && (
           <div className="bg-surface-card rounded-xl shadow-sm border border-border-subtle p-space-md">
             <div className="flex items-start gap-space-sm">
               <Avatar
@@ -773,6 +783,7 @@ export const TeamDiscussionsPage = () => {
               </div>
             </div>
           </div>
+          )}
 
           {/* Inline refresh error banner when preserving previously validated data */}
           {feedError && discussions.length > 0 && (

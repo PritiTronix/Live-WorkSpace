@@ -11,6 +11,7 @@ import Avatar from '../common/Avatar';
 import { TICKET_VIEWS, PRIORITY_ISSUES_NAV } from '../../modules/tickets/constants/ticketConstants';
 import { isSidebarItemActive } from '../../utils/navigation';
 import { resolveApiUrl } from '../../utils/apiUrl';
+import { normalizeOrgRole } from '../../modules/roles-permissions/constants/roleDefinitions';
 
 const getInitials = (str) => {
   if (!str) return '';
@@ -206,7 +207,8 @@ export const Sidebar = ({
   }, []);
 
   const organizationName = orgData.name;
-  const organizationRole = orgData.role;
+  const organizationRole = normalizeOrgRole(orgData.role);
+  const canViewAuditLogs = organizationRole === 'owner' || organizationRole === 'admin';
 
   return (
     <aside
@@ -375,7 +377,9 @@ export const Sidebar = ({
                 {priorityIssuesCount > 0 && <span className="w-2 h-2 rounded-full bg-severity-blocker" />}
               </NavLink>
               <NavItem to="/workspace/sla" icon="timer" label="SLA Overview" isCollapsed={isCollapsed} onClick={onNavigate} />
-              <NavItem to="/workspace/audit-logs" icon="history" label="Activity Logs" isCollapsed={isCollapsed} onClick={onNavigate} />
+              {canViewAuditLogs && (
+                <NavItem to="/workspace/audit-logs" icon="history" label="Activity Logs" isCollapsed={isCollapsed} onClick={onNavigate} />
+              )}
               <NavItem to="/workspace/analytics" icon="analytics" label="Reports" isCollapsed={isCollapsed} onClick={onNavigate} />
             </div>
           </div>

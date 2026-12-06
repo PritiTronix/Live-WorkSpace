@@ -2,6 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { rcaService } from '../services/rcaService';
 import ticketsService from '../../../services/ticketsService';
 import { authService, DEFAULT_USER } from '../../../services/api';
+import { getEffectiveOrgRole, isEffectiveProjectViewer } from '../../roles-permissions/constants/roleDefinitions';
 
 export const RcaManagementPage = () => {
   const [rcas, setRcas] = useState([]);
@@ -89,7 +90,9 @@ export const RcaManagementPage = () => {
     return matchesSearch && matchesStatus;
   });
 
-  const canApprove = ['owner', 'admin', 'lead'].includes((currentUser?.role || '').toLowerCase());
+  const effectiveRole = getEffectiveOrgRole(currentUser);
+  const isViewerOnly = isEffectiveProjectViewer(currentUser, null);
+  const canApprove = ['owner', 'admin', 'manager', 'lead'].includes(effectiveRole);
 
   return (
     <div className="flex flex-col gap-space-lg p-space-lg max-w-7xl mx-auto">
@@ -107,14 +110,16 @@ export const RcaManagementPage = () => {
           </p>
         </div>
 
-        <button
-          type="button"
-          onClick={() => setIsModalOpen(true)}
-          className="flex items-center gap-space-sm px-space-md py-2.5 rounded-xl bg-btn-primary text-on-primary font-label-md text-label-md font-semibold hover:opacity-95 shadow-sm transition-all"
-        >
-          <span className="material-symbols-outlined text-[18px]">add_circle</span>
-          <span>Draft Post-Mortem</span>
-        </button>
+        {!isViewerOnly && (
+          <button
+            type="button"
+            onClick={() => setIsModalOpen(true)}
+            className="flex items-center gap-space-sm px-space-md py-2.5 rounded-xl bg-btn-primary text-on-primary font-label-md text-label-md font-semibold hover:opacity-95 shadow-sm transition-all"
+          >
+            <span className="material-symbols-outlined text-[18px]">add_circle</span>
+            <span>Draft Post-Mortem</span>
+          </button>
+        )}
       </div>
 
       {/* Filters Toolbar */}

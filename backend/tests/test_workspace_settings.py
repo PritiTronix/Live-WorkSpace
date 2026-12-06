@@ -375,10 +375,13 @@ async def test_workspace_logo_upload_serve_and_delete(isolated_env):
     cross_res = await client.get("/api/v1/settings/workspace/logo/org_alpha", headers=tokens["owner_b"])
     assert cross_res.status_code == 401
 
-    # /auth/me reflects logo_path and name
+    # /auth/me reflects valid signed logo_path and name
     me_res = await client.get("/api/v1/auth/me", headers=tokens["owner_a"])
     assert me_res.status_code == 200
-    assert me_res.json()["organization"]["logo_path"] == logo_path
+    me_logo_path = me_res.json()["organization"]["logo_path"]
+    assert me_logo_path.split("?")[0] == logo_path.split("?")[0]
+    assert "sig=" in me_logo_path and "exp=" in me_logo_path
+    assert (await client.get(me_logo_path)).status_code == 200
 
     # Delete logo
     del_res = await client.delete("/api/v1/settings/workspace/logo", headers=tokens["owner_a"])

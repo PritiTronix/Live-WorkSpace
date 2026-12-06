@@ -5,6 +5,7 @@ import FileUploadModal from '../components/FileUploadModal';
 import FilePreviewDrawer from '../components/FilePreviewDrawer';
 import { authService, DEFAULT_USER } from '../../../services/api';
 import ErrorState from '../../design-system/components/ErrorState';
+import { canWriteInProject, getEffectiveOrgRole } from '../../roles-permissions/constants/roleDefinitions';
 
 export const CentralFilesPage = () => {
   const [files, setFiles] = useState([]);
@@ -25,8 +26,10 @@ export const CentralFilesPage = () => {
 
   // Determine user permissions for upload
   const currentUser = authService.getCurrentUserSync();
-  const userRole = (currentUser?.memberships?.[0]?.role || currentUser?.role || 'member').toLowerCase();
-  const canUpload = userRole !== 'viewer';
+  const userRole = getEffectiveOrgRole(currentUser);
+  const canUpload =
+    userRole !== 'viewer' ||
+    projectList.some((p) => canWriteInProject(currentUser, p));
 
   // Load projects for project association and display mapping
   useEffect(() => {
@@ -568,6 +571,11 @@ export const CentralFilesPage = () => {
       {/* File Preview Drawer */}
       <FilePreviewDrawer
         file={selectedFileForPreview}
+        project={
+          selectedFileForPreview?.project ||
+          projectList.find((p) => p.id === selectedFileForPreview?.project_id) ||
+          null
+        }
         isOpen={Boolean(selectedFileForPreview)}
         onClose={() => setSelectedFileForPreview(null)}
         onFileDeleted={handleFileDeleted}

@@ -6,9 +6,11 @@ import { authService, resolveApiUrl } from '../../../services/api';
 import { STATUS_CONFIG, SEVERITY_CONFIG, TICKET_STATUSES, TICKET_SEVERITIES } from '../constants/ticketConstants';
 import {
   isOrganizationOwner,
+  getUserRoleInTicketOrg,
   getVerifyCloseActionState,
   getTicketGovernanceActionState,
 } from '../utils/ticketPermissions';
+import { isEffectiveProjectViewer } from '../../roles-permissions/constants/roleDefinitions';
 import { TicketCommentBox } from '../components/TicketCommentBox';
 import { TicketCommentFeed } from '../components/TicketCommentFeed';
 import { TicketAttachmentsCard } from '../components/TicketAttachmentsCard';
@@ -399,14 +401,18 @@ export const TicketDetailsPage = () => {
       minute: '2-digit',
     });
   }, [ticket?.assigned_at]);
+  const isTicketViewer = isEffectiveProjectViewer(currentUser, ticket?.project);
+  const callerOrgRole = getUserRoleInTicketOrg(currentUser, ticket);
   const canEditTicket = Boolean(
-    currentUser && (
-      isOwner ||
-      canGovernTicket ||
-      currentUser?.role?.toLowerCase() === 'admin' ||
-      isAssignee ||
-      ticket?.reporter_id === currentUserId
-    )
+    currentUser &&
+      !isTicketViewer &&
+      (
+        isOwner ||
+        canGovernTicket ||
+        callerOrgRole === 'admin' ||
+        isAssignee ||
+        ticket?.reporter_id === currentUserId
+      )
   );
 
   // Latest handoff determination
@@ -1272,10 +1278,12 @@ export const TicketDetailsPage = () => {
               />
 
               {/* Comment Composer */}
-              <TicketCommentBox
-                ticketId={id}
-                onCommentAdded={fetchTicket}
-              />
+              {!isTicketViewer && (
+                <TicketCommentBox
+                  ticketId={id}
+                  onCommentAdded={fetchTicket}
+                />
+              )}
             </div>
           </div>
 
@@ -1393,6 +1401,8 @@ export const TicketDetailsPage = () => {
             {/* Attachments & Artifacts */}
             <TicketAttachmentsCard
               ticketId={id}
+              project={ticket.project}
+              canUpload={!isTicketViewer}
               initialAttachments={ticket.attachments || []}
               onAttachmentChange={fetchTicket}
             />

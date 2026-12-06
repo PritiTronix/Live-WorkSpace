@@ -11,7 +11,7 @@ from sqlalchemy.orm import selectinload
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.app.database import get_db
-from backend.app.dependencies import get_current_active_user
+from backend.app.dependencies import get_current_active_user, require_roles
 from backend.app.models import TicketActivity, Ticket, Project, User, ProjectActivity, AuditLog, Membership, TaskActivity, Task
 from backend.app.services.project_auth import get_accessible_project_ids, is_project_accessible
 from backend.app.schemas import (
@@ -169,7 +169,7 @@ async def list_legacy_project_audit_logs(
     category: Optional[str] = Query(None, description="Filter by category"),
     actor_id: Optional[str] = Query(None, description="Filter by actor user ID"),
     search: Optional[str] = Query(None, description="Search in target_title or details"),
-    current_user: User = Depends(get_current_active_user),
+    current_user: User = Depends(require_roles(["owner", "admin"])),
     db: AsyncSession = Depends(get_db)
 ):
     """Legacy ProjectActivity endpoint for backward compatibility (organization & restricted-project scoped)."""
@@ -214,7 +214,7 @@ async def list_legacy_project_audit_logs(
 
 @router.get("/actors")
 async def list_audit_actors(
-    current_user: User = Depends(get_current_active_user),
+    current_user: User = Depends(require_roles(["owner", "admin"])),
     db: AsyncSession = Depends(get_db)
 ):
     """List genuine organization actors/users for the audit filter dropdown (F-12)."""
@@ -261,7 +261,7 @@ async def list_audit_logs(
     actor_id: Optional[str] = Query(None, description="Filter by actor ID"),
     page: int = Query(1, ge=1, description="Page number"),
     page_size: int = Query(25, ge=1, le=100, description="Page size"),
-    current_user: User = Depends(get_current_active_user),
+    current_user: User = Depends(require_roles(["owner", "admin"])),
     db: AsyncSession = Depends(get_db)
 ) -> AuditLogsListResponse:
     """Retrieve paginated organization-scoped activity logs for Screen 2 (zero fabricated metrics)."""
@@ -632,7 +632,7 @@ async def list_audit_logs(
 @router.get("/{log_id}", response_model=AuditLogDetailRead)
 async def get_audit_log_detail(
     log_id: str,
-    current_user: User = Depends(get_current_active_user),
+    current_user: User = Depends(require_roles(["owner", "admin"])),
     db: AsyncSession = Depends(get_db)
 ) -> AuditLogDetailRead:
     """Retrieve full detail for a single audit log event with strict tenant & project authorization (F-06)."""
@@ -858,7 +858,7 @@ async def get_audit_log_detail(
 @router.post("/export")
 async def export_audit_logs(
     req: AuditLogExportRequest,
-    current_user: User = Depends(get_current_active_user),
+    current_user: User = Depends(require_roles(["owner", "admin"])),
     db: AsyncSession = Depends(get_db)
 ):
     """Export organization-scoped activity logs with real domain filtering (F-07, F-08)."""

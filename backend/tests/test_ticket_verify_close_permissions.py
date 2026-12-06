@@ -300,18 +300,17 @@ async def test_unauthorized_roles_restricted_projects_and_cross_org_rejected(ver
             )
             assert p_res.status_code == 403
 
-        # 2. Restricted project: Manager (NOT a member of proj_rest) is rejected (403)
+        # 2. Restricted project: Manager (NOT a member of proj_rest) is isolated (404)
         t_rest_mgr = await _make_ticket(sf, rest_proj, users["owner"], users["manager"], "passed")
         g_rest_mgr = await client.get(f"/api/v1/tickets/{t_rest_mgr}", headers={"Authorization": f"Bearer {tokens['manager']}"})
-        assert g_rest_mgr.json()["can_verify_close"] is False
+        assert g_rest_mgr.status_code == 404
 
         c_rest_mgr = await client.post(
             f"/api/v1/tickets/{t_rest_mgr}/close",
             headers={"Authorization": f"Bearer {tokens['manager']}"},
             json={"message": "Out-of-scope restricted project"},
         )
-        assert c_rest_mgr.status_code == 403
-        assert c_rest_mgr.json()["error"]["code"] == "restricted_project_access_denied"
+        assert c_rest_mgr.status_code == 404
 
         # 3. Restricted project: Team Lead (IS a ProjectMember on proj_rest) succeeds (200)
         t_rest_lead = await _make_ticket(sf, rest_proj, users["owner"], users["lead"], "passed")

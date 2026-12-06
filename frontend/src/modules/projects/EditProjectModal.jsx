@@ -3,6 +3,7 @@ import { projectsService } from '../../services/projectsService';
 import { authService, resolveApiUrl } from '../../services/api';
 import Avatar from '../../components/common/Avatar';
 import Modal from '../design-system/components/Modal';
+import { getEffectiveOrgRole } from '../roles-permissions/constants/roleDefinitions';
 
 const PRESET_ICONS = ['rocket_launch', 'hub', 'speed', 'terminal', 'database', 'shield'];
 
@@ -38,9 +39,9 @@ export const EditProjectModal = ({ project, isOpen, onClose, onProjectUpdated })
   const [isSaving, setIsSaving] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
 
-  // Check RBAC permissions: Only project lead, organization admin, or owner can edit
+  // Check RBAC permissions: Only project lead, authorized organization admin, or owner can edit
   const currentUser = authService.getCurrentUserSync();
-  const userRole = (currentUser?.role || '').toLowerCase();
+  const userRole = getEffectiveOrgRole(currentUser, project?.organization_id);
   const canEdit = useMemo(() => {
     if (!currentUser || !project) return false;
     const isOrgAdmin = ['owner', 'admin'].includes(userRole);
