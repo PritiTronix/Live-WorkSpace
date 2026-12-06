@@ -29,6 +29,7 @@ from backend.app.schemas import (
 )
 from backend.app.core.websockets import ws_manager
 from backend.app.utils.address_builder import generate_avatar_signed_url, verify_avatar_signature, build_public_url
+from backend.app.utils.image_validation import validate_image_signature
 from backend.app.services.workforce import (
     get_organization_workforce_data,
     compute_user_presence,
@@ -45,44 +46,6 @@ router = APIRouter()
 
 AVATARS_DIR = os.path.abspath(os.path.join(settings.UPLOAD_DIR, "avatars"))
 os.makedirs(AVATARS_DIR, exist_ok=True)
-
-
-def validate_image_signature(content: bytes) -> str:
-    """
-    Validates file signature strictly by magic bytes.
-    Returns format ('jpeg', 'png', 'webp').
-    Rejects SVG and any disguised or unsupported formats.
-    """
-    if len(content) < 12:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Invalid image file: file too small or empty."
-        )
-
-    # Reject SVG: check magic bytes/content for <svg or <?xml
-    head_1024 = content[:1024].lower()
-    if b"<svg" in head_1024 or b"<?xml" in head_1024:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="SVG format is not permitted. Only JPG, PNG, and WebP images are allowed."
-        )
-
-    # JPEG: FF D8 FF
-    if content.startswith(b"\xff\xd8\xff"):
-        return "jpeg"
-
-    # PNG: 89 50 4E 47 0D 0A 1A 0A
-    if content.startswith(b"\x89PNG\r\n\x1a\n"):
-        return "png"
-
-    # WebP: RIFF....WEBP
-    if content.startswith(b"RIFF") and content[8:12] == b"WEBP":
-        return "webp"
-
-    raise HTTPException(
-        status_code=status.HTTP_400_BAD_REQUEST,
-        detail="Unsupported or disguised image format. Only JPG, PNG, and WebP images are allowed."
-    )
 
 
 def delete_user_avatar_file(user_id: str) -> None:
@@ -120,6 +83,8 @@ async def build_user_profile_response(user: User, db: AsyncSession) -> UserRead:
             org_summary = OrganizationSummary(
                 id=org.id,
                 name=org.name,
+                slug=getattr(org, "slug", None),
+                logo_path=getattr(org, "logo_path", None),
                 plan=getattr(org, "plan", None),
                 industry=getattr(org, "industry", None),
                 industry_other=getattr(org, "industry_other", None),

@@ -112,9 +112,16 @@ class ActiveOperationalQueue(BaseSchema):
 class OrganizationSummary(BaseSchema):
     id: str
     name: str
+    slug: Optional[str] = None
+    logo_path: Optional[str] = None
     plan: Optional[str] = None
     industry: Optional[str] = None
     industry_other: Optional[str] = None
+
+    @field_validator("logo_path", mode="before")
+    @classmethod
+    def sanitize_logo_path(cls, v: Optional[str]) -> Optional[str]:
+        return build_public_url(v)
 
     @field_serializer("industry_other", when_used="json-unless-none")
     def serialize_industry_other(self, v: Optional[str]) -> Optional[str]:

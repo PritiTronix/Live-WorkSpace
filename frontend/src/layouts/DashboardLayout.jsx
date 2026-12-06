@@ -56,7 +56,7 @@ export const DashboardLayout = () => {
   const [openTicketsCount, setOpenTicketsCount] = useState(0);
   const [workspaceName, setWorkspaceName] = useState(() => {
     const syncUser = authService.getCurrentUserSync();
-    return syncUser?.memberships?.[0]?.organization_name || syncUser?.organization_summary?.name || syncUser?.organization?.name || '';
+    return syncUser?.organization?.name || syncUser?.organization_summary?.name || syncUser?.memberships?.[0]?.name || syncUser?.memberships?.[0]?.organization_name || '';
   });
   const [currentProjectName, setCurrentProjectName] = useState(null);
   const [taskToast, setTaskToast] = useState(null);
@@ -164,9 +164,22 @@ export const DashboardLayout = () => {
 
   useEffect(() => {
     authService.getCurrentUser().then((u) => {
-      const orgName = u?.memberships?.[0]?.organization_name || u?.organization_summary?.name || u?.organization?.name;
+      const orgName = u?.organization?.name || u?.organization_summary?.name || u?.memberships?.[0]?.name || u?.memberships?.[0]?.organization_name;
       if (orgName) setWorkspaceName(orgName);
     });
+
+    const handleWorkspaceSettingsUpdated = (e) => {
+      if (e.detail?.name) {
+        setWorkspaceName(e.detail.name);
+      }
+    };
+    const handleAuthUserUpdated = (e) => {
+      const u = e.detail;
+      const orgName = u?.organization?.name || u?.organization_summary?.name || u?.memberships?.[0]?.name || u?.memberships?.[0]?.organization_name;
+      if (orgName) setWorkspaceName(orgName);
+    };
+    window.addEventListener('workspace-settings-updated', handleWorkspaceSettingsUpdated);
+    window.addEventListener('auth-user-updated', handleAuthUserUpdated);
 
     const ws = connectDashboardWebSocket((event) => {
       const evName = (event?.event || event?.type || '').toLowerCase();
@@ -226,6 +239,8 @@ export const DashboardLayout = () => {
     window.addEventListener('ticket-deleted', handleNotifUpdate);
 
     return () => {
+      window.removeEventListener('workspace-settings-updated', handleWorkspaceSettingsUpdated);
+      window.removeEventListener('auth-user-updated', handleAuthUserUpdated);
       window.removeEventListener('notifications-updated', handleNotifUpdate);
       window.removeEventListener('task-created', handleTaskCreatedToast);
       window.removeEventListener('task-updated', handleNotifUpdate);
@@ -307,6 +322,9 @@ export const DashboardLayout = () => {
     }
     if (path.startsWith('/workspace/analytics')) {
       return [workspaceName, 'Reports'];
+    }
+    if (path === '/workspace/settings/workspace') {
+      return [workspaceName, 'Settings', 'Workspace Settings'];
     }
     if (path === '/workspace/settings/sla') {
       return [workspaceName, 'Settings', 'SLA Config'];

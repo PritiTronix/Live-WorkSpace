@@ -66,6 +66,25 @@ def verify_avatar_signature(user_id: str, sig: str) -> bool:
     return hmac.compare_digest(sig, expected_sig)
 
 
+def generate_org_logo_signed_url(org_id: str, base_url: Optional[str] = None) -> str:
+    """
+    Generate signed logo URL for organization_id with HMAC signature and timestamp version.
+    Returns absolute URL when PUBLIC_API_BASE_URL is configured, else relative URL.
+    """
+    sig = hmac.new(settings.SECRET_KEY.encode(), f"org_logo:{org_id}".encode(), hashlib.sha256).hexdigest()[:16]
+    timestamp = int(datetime.now(timezone.utc).timestamp())
+    rel_path = f"{settings.API_V1_PREFIX}/settings/workspace/logo/{org_id}?sig={sig}&v={timestamp}"
+    return build_public_url(rel_path, base_url=base_url)
+
+
+def verify_org_logo_signature(org_id: str, sig: str) -> bool:
+    """Verify HMAC signature for organization logo access."""
+    if not sig:
+        return False
+    expected_sig = hmac.new(settings.SECRET_KEY.encode(), f"org_logo:{org_id}".encode(), hashlib.sha256).hexdigest()[:16]
+    return hmac.compare_digest(sig, expected_sig)
+
+
 def build_file_download_url(file_id: str, base_url: Optional[str] = None) -> str:
     """
     Build file download URL. Returns absolute URL if PUBLIC_API_BASE_URL is set,

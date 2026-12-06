@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useCallback, useContext } from 'react';
 import { useNavigate, useLocation } from 'react-router-dom';
 import {
   ShieldCheck,
@@ -33,7 +33,9 @@ import {
   AlertCircle
 } from 'lucide-react';
 import { settingsService } from '../../../services/settingsService';
-import { authService } from '../../../services/api';
+import { authService, getApiErrorMessage } from '../../../services/api';
+import AuthContext from '../../../context/AuthContext';
+import WorkspaceSettingsSection from '../components/WorkspaceSettingsSection';
 
 const TIMEZONE_OPTIONS = [
   'UTC',
@@ -178,17 +180,44 @@ const createDefaultSlaPolicy = () => ({
   ]
 });
 
+const toWorkspaceFormState = (data) => ({
+  name: data?.name || '',
+  slug: data?.slug || '',
+  industry: data?.industry || '',
+  industry_other: data?.industry_other || '',
+  size_range: data?.size_range || '',
+  timezone: data?.timezone || 'UTC',
+  working_schedule: data?.working_schedule || '24x7 Continuous Tier-1 Operations',
+});
+
 export const SlaConfigPage = ({ initialTab = 'sla' }) => {
   const navigate = useNavigate();
   const location = useLocation();
+  const authContext = useContext(AuthContext);
 
   // Active tab state
   const [activeTab, setActiveTab] = useState(initialTab);
 
-  // Role permissions: Only owner and admin can edit SLA policies
-  const [currentUser] = useState(() => authService.getCurrentUserSync());
+  // Role permissions: Only owner and admin can edit organizational settings & SLA policies
+  const [currentUser, setCurrentUser] = useState(() => authContext?.user || authService.getCurrentUserSync());
+  useEffect(() => {
+    if (authContext?.user) {
+      setCurrentUser(authContext.user);
+    }
+  }, [authContext?.user]);
+
   const userRole = (currentUser?.role || '').toLowerCase();
   const canEdit = userRole === 'owner' || userRole === 'admin';
+
+  // Workspace Settings state
+  const [workspaceSettings, setWorkspaceSettings] = useState(null);
+  const [workspaceForm, setWorkspaceForm] = useState(null);
+  const [initialWorkspaceForm, setInitialWorkspaceForm] = useState(null);
+  const [workspaceLoading, setWorkspaceLoading] = useState(true);
+  const [workspaceLoadError, setWorkspaceLoadError] = useState(null);
+  const [workspaceSaving, setWorkspaceSaving] = useState(false);
+  const [workspaceSaveError, setWorkspaceSaveError] = useState(null);
+  const [logoUploading, setLogoUploading] = useState(false);
 
   // SLA state
   const [isConfigured, setIsConfigured] = useState(false);
@@ -240,23 +269,30 @@ export const SlaConfigPage = ({ initialTab = 'sla' }) => {
     return JSON.stringify(slaForm) !== JSON.stringify(initialSlaForm);
   }, [isConfigured, slaForm, initialSlaForm]);
 
+  const isWorkspaceDirty = useMemo(() => {
+    if (!workspaceForm || !initialWorkspaceForm) return false;
+    return JSON.stringify(workspaceForm) !== JSON.stringify(initialWorkspaceForm);
+  }, [workspaceForm, initialWorkspaceForm]);
+
   // Unsaved changes window listener
   useEffect(() => {
     const handleBeforeUnload = (e) => {
-      if (isDirty) {
+      if (isDirty || isWorkspaceDirty) {
         e.preventDefault();
-        e.returnValue = 'You have unsaved changes in your SLA configuration.';
-        return 'You have unsaved changes in your SLA configuration.';
+        e.returnValue = 'You have unsaved changes in your workspace settings.';
+        return 'You have unsaved changes in your workspace settings.';
       }
     };
     window.addEventListener('beforeunload', handleBeforeUnload);
     return () => {
       window.removeEventListener('beforeunload', handleBeforeUnload);
     };
-  }, [isDirty]);
+  }, [isDirty, isWorkspaceDirty]);
 
   useEffect(() => {
-    if (location.pathname.includes('/notifications')) {
+    if (location.pathname.includes('/settings/workspace')) {
+      setActiveTab('workspace');
+    } else if (location.pathname.includes('/notifications')) {
       setActiveTab('notifications');
     } else if (location.pathname.includes('/appearance')) {
       setActiveTab('appearance');
@@ -264,6 +300,30 @@ export const SlaConfigPage = ({ initialTab = 'sla' }) => {
       setActiveTab('sla');
     }
   }, [location.pathname]);
+
+  const fetchWorkspaceSettings = useCallback(async () => {
+    try {
+      setWorkspaceLoading(true);
+      setWorkspaceLoadError(null);
+      const wsData = await settingsService.getWorkspaceSettings();
+      setWorkspaceSettings(wsData);
+      const formState = toWorkspaceFormState(wsData);
+      setWorkspaceForm(formState);
+      setInitialWorkspaceForm(formState);
+    } catch (err) {
+      console.error('Failed to load workspace settings:', err);
+      setWorkspaceSettings(null);
+      setWorkspaceForm(null);
+      setInitialWorkspaceForm(null);
+      setWorkspaceLoadError(getApiErrorMessage(err, 'Failed to load workspace settings.'));
+    } finally {
+      setWorkspaceLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    fetchWorkspaceSettings();
+  }, [fetchWorkspaceSettings, currentUser?.organization_id]);
 
   useEffect(() => {
     const fetchData = async () => {
@@ -315,14 +375,133 @@ export const SlaConfigPage = ({ initialTab = 'sla' }) => {
 
   // Safe navigation with unsaved changes check
   const handleTabSwitch = (newTab, path) => {
-    if (isDirty) {
+    const hasUnsaved = activeTab === 'workspace' ? isWorkspaceDirty : isDirty;
+    if (hasUnsaved && newTab !== activeTab) {
       const confirmLeave = window.confirm(
-        'You have unsaved SLA policy changes. Are you sure you want to discard them?'
+        'You have unsaved settings changes. Are you sure you want to discard them?'
       );
       if (!confirmLeave) return;
     }
     setActiveTab(newTab);
     if (path) navigate(path);
+  };
+
+  const syncLayoutOrganizationState = async (updated) => {
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('workspace-settings-updated', { detail: updated }));
+    }
+    try {
+      if (authContext?.refreshUser) {
+        await authContext.refreshUser({ force: true, silent: true });
+      } else {
+        await authService.getMe({ force: true });
+      }
+    } catch (err) {
+      console.warn('Failed to refresh session after workspace update:', err);
+    }
+  };
+
+  const handleWorkspaceFormChange = (field, value) => {
+    setWorkspaceSaveError(null);
+    setWorkspaceForm((prev) => ({ ...(prev || {}), [field]: value }));
+  };
+
+  const handleDiscardWorkspaceChanges = () => {
+    if (initialWorkspaceForm) {
+      setWorkspaceForm({ ...initialWorkspaceForm });
+    }
+    setWorkspaceSaveError(null);
+    triggerToast('Unsaved workspace changes discarded.');
+  };
+
+  const handleSaveWorkspace = async () => {
+    if (!canEdit || !workspaceForm) return;
+    try {
+      setWorkspaceSaving(true);
+      setWorkspaceSaveError(null);
+      const payload = {
+        name: workspaceForm.name.trim(),
+        slug: workspaceForm.slug.trim().toLowerCase(),
+        industry: workspaceForm.industry || '',
+        industry_other:
+          (workspaceForm.industry || '').toLowerCase() === 'other'
+            ? workspaceForm.industry_other
+            : '',
+        size_range: workspaceForm.size_range || '',
+        timezone: workspaceForm.timezone,
+        working_schedule: workspaceForm.working_schedule,
+      };
+      const updated = await settingsService.updateWorkspaceSettings(payload);
+      setWorkspaceSettings(updated);
+      const syncedForm = toWorkspaceFormState(updated);
+      setWorkspaceForm(syncedForm);
+      setInitialWorkspaceForm(syncedForm);
+
+      // Keep SLA tab scheduler fields aligned with persisted WorkspaceSetting
+      if (slaForm) {
+        setSlaForm((prev) =>
+          prev
+            ? {
+                ...prev,
+                timezone: updated.timezone || prev.timezone,
+                working_schedule: updated.working_schedule || prev.working_schedule,
+              }
+            : prev
+        );
+        setInitialSlaForm((prev) =>
+          prev
+            ? {
+                ...prev,
+                timezone: updated.timezone || prev.timezone,
+                working_schedule: updated.working_schedule || prev.working_schedule,
+              }
+            : prev
+        );
+      }
+
+      await syncLayoutOrganizationState(updated);
+      triggerToast('Workspace settings successfully saved.');
+    } catch (err) {
+      console.error('Error saving workspace settings:', err);
+      const message = getApiErrorMessage(err, 'Failed to save workspace settings.');
+      setWorkspaceSaveError(message);
+    } finally {
+      setWorkspaceSaving(false);
+    }
+  };
+
+  const handleUploadWorkspaceLogo = async (file, onError) => {
+    if (!canEdit) return;
+    try {
+      setLogoUploading(true);
+      const updated = await settingsService.uploadWorkspaceLogo(file);
+      setWorkspaceSettings(updated);
+      await syncLayoutOrganizationState(updated);
+      triggerToast('Workspace logo updated.');
+    } catch (err) {
+      console.error('Error uploading workspace logo:', err);
+      const message = getApiErrorMessage(err, 'Failed to upload workspace logo.');
+      if (onError) onError(message);
+    } finally {
+      setLogoUploading(false);
+    }
+  };
+
+  const handleDeleteWorkspaceLogo = async (onError) => {
+    if (!canEdit) return;
+    try {
+      setLogoUploading(true);
+      const updated = await settingsService.deleteWorkspaceLogo();
+      setWorkspaceSettings(updated);
+      await syncLayoutOrganizationState(updated);
+      triggerToast('Workspace logo removed.');
+    } catch (err) {
+      console.error('Error removing workspace logo:', err);
+      const message = getApiErrorMessage(err, 'Failed to remove workspace logo.');
+      if (onError) onError(message);
+    } finally {
+      setLogoUploading(false);
+    }
   };
 
   // Initialize empty policy to draft
@@ -387,10 +566,39 @@ export const SlaConfigPage = ({ initialTab = 'sla' }) => {
       };
 
       const updated = await settingsService.updateSlaConfig(payload);
-      const merged = { ...payload, ...(updated || {}) };
+      const merged = { ...payload, ...(updated?.config || updated || {}) };
       setSlaForm(merged);
       setInitialSlaForm(merged);
       setIsConfigured(true);
+      if (workspaceSettings) {
+        setWorkspaceSettings((prev) =>
+          prev
+            ? {
+                ...prev,
+                timezone: merged.timezone || prev.timezone,
+                working_schedule: merged.working_schedule || prev.working_schedule,
+              }
+            : prev
+        );
+        setWorkspaceForm((prev) =>
+          prev
+            ? {
+                ...prev,
+                timezone: merged.timezone || prev.timezone,
+                working_schedule: merged.working_schedule || prev.working_schedule,
+              }
+            : prev
+        );
+        setInitialWorkspaceForm((prev) =>
+          prev
+            ? {
+                ...prev,
+                timezone: merged.timezone || prev.timezone,
+                working_schedule: merged.working_schedule || prev.working_schedule,
+              }
+            : prev
+        );
+      }
       triggerToast('SLA policy configuration successfully saved.');
     } catch (err) {
       console.error('Error saving SLA configuration:', err);
@@ -571,10 +779,10 @@ export const SlaConfigPage = ({ initialTab = 'sla' }) => {
         <div className="bg-white dark:bg-[#1a1b32] rounded-xl p-1.5 border border-[#E5E5EF] dark:border-[#2e2f41] shadow-xs overflow-x-auto">
           <nav className="flex items-center gap-1 min-w-max">
             <button
-              onClick={() => handleTabSwitch('workspace')}
+              onClick={() => handleTabSwitch('workspace', '/workspace/settings/workspace')}
               className={`px-4 py-2.5 min-h-[44px] rounded-lg text-sm font-medium transition-all flex items-center gap-2 cursor-pointer ${
                 activeTab === 'workspace'
-                  ? 'bg-[#eeecff] dark:bg-[#2e2f41] text-[#6040F0] font-bold'
+                  ? 'bg-[#eeecff] dark:bg-[#2e2f41] text-[#6040F0] font-bold shadow-xs'
                   : 'text-[#5C5C70] dark:text-[#a0a0b8] hover:bg-[#F5F4FC] dark:hover:bg-[#23243d]'
               }`}
             >
@@ -642,6 +850,26 @@ export const SlaConfigPage = ({ initialTab = 'sla' }) => {
             </button>
           </nav>
         </div>
+
+        {/* SECTION 0: Workspace Settings */}
+        <WorkspaceSettingsSection
+          isActive={activeTab === 'workspace' || activeTab === 'all'}
+          settingsData={workspaceSettings}
+          form={workspaceForm}
+          onFormChange={handleWorkspaceFormChange}
+          isDirty={isWorkspaceDirty}
+          canEdit={canEdit}
+          loading={workspaceLoading}
+          loadError={workspaceLoadError}
+          saving={workspaceSaving}
+          saveError={workspaceSaveError}
+          logoUploading={logoUploading}
+          onRetryLoad={fetchWorkspaceSettings}
+          onSave={handleSaveWorkspace}
+          onDiscard={handleDiscardWorkspaceChanges}
+          onUploadLogo={handleUploadWorkspaceLogo}
+          onDeleteLogo={handleDeleteWorkspaceLogo}
+        />
 
         {/* SECTION 1: SLA Configuration Settings */}
         <section

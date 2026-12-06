@@ -1,33 +1,148 @@
 """
 Workspace Settings router — Enterprise Database Driven Implementation.
 Persists workspace governance, SLA policies, notification channels, and appearance configs
-in the WorkspaceSetting model, strictly isolated by tenant organization and protected by RBAC.
+in the WorkspaceSetting and Organization models, strictly isolated by tenant organization and protected by RBAC.
 """
 from __future__ import annotations
 
+import io
 import json
+import os
+import re
+import uuid
 from datetime import datetime, timezone
 from typing import Optional, Dict, Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, File, HTTPException, UploadFile, status
+from fastapi.responses import FileResponse
+from jose import jwt
 from pydantic import BaseModel
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from backend.app.core.config import settings
 from backend.app.database import get_db
-from backend.app.dependencies import get_current_active_user, require_roles
-from backend.app.models import Organization, WorkspaceSetting, User
+from backend.app.dependencies import get_current_active_user, oauth2_scheme, require_roles
+from backend.app.models import AuditLog, Membership, Organization, User, WorkspaceSetting
+from backend.app.utils.address_builder import (
+    build_public_url,
+    generate_org_logo_signed_url,
+    verify_org_logo_signature,
+)
+from backend.app.utils.image_validation import validate_image_signature
 
 router = APIRouter()
+
+ORG_LOGOS_DIR = os.path.abspath(os.path.join(settings.UPLOAD_DIR, "org_logos"))
+os.makedirs(ORG_LOGOS_DIR, exist_ok=True)
+MAX_LOGO_BYTES = 2 * 1024 * 1024  # 2 MB
+SLUG_REGEX = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+INDUSTRY_OTHER_REGEX = re.compile(r"^[A-Za-z0-9 &/'\.\-]+$")
 
 
 class WorkspaceSettingsUpdate(BaseModel):
     name: Optional[str] = None
     slug: Optional[str] = None
+    industry: Optional[str] = None
+    industry_other: Optional[str] = None
+    size_range: Optional[str] = None
     working_schedule: Optional[str] = None
     timezone: Optional[str] = None
     holidays_observed: Optional[int] = None
     pause_on_hold: Optional[bool] = None
+
+
+def _require_org_id(current_user: User) -> str:
+    if not current_user.organization_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={"code": "organization_required", "message": "User has no associated organization workspace."},
+        )
+    return current_user.organization_id
+
+
+def _delete_org_logo_files(org_id: str) -> None:
+    if not os.path.isdir(ORG_LOGOS_DIR):
+        return
+    prefix = f"logo_{org_id}_"
+    for fname in os.listdir(ORG_LOGOS_DIR):
+        if fname.startswith(prefix):
+            try:
+                os.remove(os.path.join(ORG_LOGOS_DIR, fname))
+            except OSError:
+                pass
+
+
+def _validate_industry_other_value(raw: Optional[str]) -> str:
+    if raw is None or not raw.strip():
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Specify your industry is required when 'Other' is selected.",
+        )
+    for ch in raw:
+        code = ord(ch)
+        if code < 32 or (127 <= code <= 159):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Industry contains invalid control characters.",
+            )
+    if raw.startswith(" ") or raw.endswith(" "):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Industry cannot have leading or trailing spaces.",
+        )
+    normalized = re.sub(r"[ \t]+", " ", raw)
+    if not INDUSTRY_OTHER_REGEX.match(normalized):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Industry can only contain letters, numbers, spaces, and basic punctuation (&, -, /, ', .).",
+        )
+    if len(normalized) < 2 or len(normalized) > 60:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Industry must be between 2 and 60 characters.",
+        )
+    return normalized
+
+
+async def _get_active_members_count(org_id: str, db: AsyncSession) -> int:
+    res = await db.execute(
+        select(func.count(Membership.id)).where(
+            Membership.organization_id == org_id,
+            Membership.status == "active",
+        )
+    )
+    return int(res.scalar() or 0)
+
+
+def _serialize_workspace_settings(
+    org: Organization,
+    setting: WorkspaceSetting,
+    active_members_count: int,
+    status_value: Optional[str] = None,
+) -> Dict[str, Any]:
+    updated = setting.updated_at or org.updated_at
+    payload: Dict[str, Any] = {
+        "organization_id": org.id,
+        "name": org.name,
+        "slug": org.slug,
+        "logo_path": build_public_url(org.logo_path),
+        "industry": org.industry,
+        "industry_other": org.industry_other,
+        "size_range": org.size_range,
+        "plan": org.plan,
+        "active_members_count": active_members_count,
+        "working_schedule": setting.working_schedule,
+        "timezone": setting.timezone,
+        "holidays_observed": setting.holidays_observed,
+        "pause_on_hold": setting.pause_on_hold,
+        "created_at": org.created_at.isoformat() if org.created_at else None,
+        "updated_at": updated.isoformat() if updated else None,
+    }
+    if status_value is not None:
+        payload["status"] = status_value
+    return payload
 
 
 async def _get_or_create_setting(org_id: str, db: AsyncSession) -> WorkspaceSetting:
@@ -55,6 +170,7 @@ async def _get_or_create_setting(org_id: str, db: AsyncSession) -> WorkspaceSett
         )
         db.add(setting)
         await db.commit()
+        await db.refresh(setting)
     return setting
 
 
@@ -63,23 +179,16 @@ async def get_workspace_settings(
     current_user: User = Depends(get_current_active_user),
     db: AsyncSession = Depends(get_db)
 ) -> Dict[str, Any]:
-    """Retrieve workspace general configuration and branding for tenant."""
-    res = await db.execute(select(Organization).where(Organization.id == current_user.organization_id))
+    """Retrieve persisted workspace configuration and organization identity for the active tenant."""
+    org_id = _require_org_id(current_user)
+    res = await db.execute(select(Organization).where(Organization.id == org_id))
     org = res.scalars().first()
-    setting = await _get_or_create_setting(current_user.organization_id, db)
+    if not org:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Organization not found.")
 
-    return {
-        "organization_id": org.id if org else current_user.organization_id,
-        "name": org.name if org else "Workspace",
-        "slug": org.slug if org else "workspace",
-        "working_schedule": setting.working_schedule,
-        "timezone": setting.timezone,
-        "holidays_observed": setting.holidays_observed,
-        "pause_on_hold": setting.pause_on_hold,
-        "theme": "dark",
-        "date_format": "YYYY-MM-DD",
-        "retention_days": 90,
-    }
+    setting = await _get_or_create_setting(org_id, db)
+    active_members_count = await _get_active_members_count(org_id, db)
+    return _serialize_workspace_settings(org, setting, active_members_count)
 
 
 @router.patch("/workspace")
@@ -87,36 +196,335 @@ async def update_workspace_settings(
     payload: WorkspaceSettingsUpdate,
     current_user: User = Depends(require_roles(["owner", "admin"])),
     db: AsyncSession = Depends(get_db)
-):
-    """Update workspace parameters (Requires Admin or Owner role)."""
-    res = await db.execute(select(Organization).where(Organization.id == current_user.organization_id))
+) -> Dict[str, Any]:
+    """Update workspace parameters for the active tenant (Requires Owner or Admin role)."""
+    org_id = _require_org_id(current_user)
+    res = await db.execute(select(Organization).where(Organization.id == org_id))
     org = res.scalars().first()
-    if org:
-        if payload.name:
-            org.name = payload.name.strip()
-        if payload.slug:
-            org.slug = payload.slug.strip().lower()
+    if not org:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Organization not found.")
 
-    setting = await _get_or_create_setting(current_user.organization_id, db)
+    changed_fields = []
+
+    if payload.name is not None:
+        clean_name = payload.name.strip()
+        if len(clean_name) < 2 or len(clean_name) > 100:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Workspace name must be between 2 and 100 characters.",
+            )
+        if any(ord(ch) < 32 or (127 <= ord(ch) <= 159) for ch in clean_name):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Workspace name contains invalid control characters.",
+            )
+        if clean_name != org.name:
+            org.name = clean_name
+            changed_fields.append("name")
+
+    if payload.slug is not None:
+        clean_slug = payload.slug.strip().lower()
+        if len(clean_slug) < 2 or len(clean_slug) > 100 or not SLUG_REGEX.match(clean_slug):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Workspace slug must be 2–100 characters of lowercase letters, numbers, and single hyphens.",
+            )
+        existing_slug = await db.execute(
+            select(Organization.id).where(Organization.slug == clean_slug, Organization.id != org.id)
+        )
+        if existing_slug.scalars().first():
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="This workspace URL slug is already in use by another organization.",
+            )
+        if clean_slug != org.slug:
+            org.slug = clean_slug
+            changed_fields.append("slug")
+
+    if payload.industry is not None:
+        clean_industry = payload.industry.strip().lower() or None
+        if clean_industry != org.industry:
+            org.industry = clean_industry
+            changed_fields.append("industry")
+        if clean_industry != "other" and org.industry_other is not None:
+            org.industry_other = None
+            changed_fields.append("industry_other")
+
+    if (org.industry or "").lower() == "other":
+        if payload.industry_other is not None or payload.industry is not None:
+            validated_other = _validate_industry_other_value(
+                payload.industry_other if payload.industry_other is not None else org.industry_other
+            )
+            if validated_other != org.industry_other:
+                org.industry_other = validated_other
+                changed_fields.append("industry_other")
+    elif payload.industry_other is not None:
+        org.industry_other = None
+
+    if payload.size_range is not None:
+        clean_size = payload.size_range.strip() or None
+        if clean_size and len(clean_size) > 50:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Organization size range must not exceed 50 characters.",
+            )
+        if clean_size != org.size_range:
+            org.size_range = clean_size
+            changed_fields.append("size_range")
+
+    setting = await _get_or_create_setting(org_id, db)
+
     if payload.working_schedule is not None:
-        setting.working_schedule = payload.working_schedule.strip()
+        clean_schedule = payload.working_schedule.strip()
+        if not clean_schedule or len(clean_schedule) > 255:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Working schedule must be between 1 and 255 characters.",
+            )
+        if clean_schedule != setting.working_schedule:
+            setting.working_schedule = clean_schedule
+            changed_fields.append("working_schedule")
+
     if payload.timezone is not None:
-        setting.timezone = payload.timezone.strip()
+        clean_tz = payload.timezone.strip()
+        if not clean_tz:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Timezone is required.",
+            )
+        try:
+            ZoneInfo(clean_tz)
+        except (ZoneInfoNotFoundError, Exception):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=f"Invalid IANA timezone: '{clean_tz}'.",
+            )
+        if clean_tz != setting.timezone:
+            setting.timezone = clean_tz
+            changed_fields.append("timezone")
+
     if payload.holidays_observed is not None:
-        setting.holidays_observed = payload.holidays_observed
+        if payload.holidays_observed < 0 or payload.holidays_observed > 366:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Holidays observed must be between 0 and 366.",
+            )
+        if payload.holidays_observed != setting.holidays_observed:
+            setting.holidays_observed = payload.holidays_observed
+            changed_fields.append("holidays_observed")
+
     if payload.pause_on_hold is not None:
-        setting.pause_on_hold = payload.pause_on_hold
+        if bool(payload.pause_on_hold) != bool(setting.pause_on_hold):
+            setting.pause_on_hold = bool(payload.pause_on_hold)
+            changed_fields.append("pause_on_hold")
 
-    setting.updated_at = datetime.now(timezone.utc)
+    # Keep any existing sla_config JSON synchronized with canonical scheduler columns
+    if setting.sla_config:
+        try:
+            sla_cfg = json.loads(setting.sla_config)
+            if isinstance(sla_cfg, dict) and sla_cfg.get("configured"):
+                sla_cfg["working_schedule"] = setting.working_schedule
+                sla_cfg["timezone"] = setting.timezone
+                sla_cfg["holidays_observed"] = setting.holidays_observed
+                sla_cfg["pause_on_hold"] = setting.pause_on_hold
+                setting.sla_config = json.dumps(sla_cfg)
+        except Exception:
+            pass
+
+    now = datetime.now(timezone.utc)
+    org.updated_at = now
+    setting.updated_at = now
+
+    if changed_fields:
+        db.add(
+            AuditLog(
+                id=f"aud_{uuid.uuid4().hex[:8]}",
+                organization_id=org.id,
+                actor_id=current_user.id,
+                action="workspace_settings_updated",
+                details=f"Updated workspace settings fields: {', '.join(changed_fields)}",
+                created_at=now,
+            )
+        )
+
     await db.commit()
+    await db.refresh(org)
+    await db.refresh(setting)
 
-    return {
-        "status": "updated",
-        "name": org.name if org else "Workspace",
-        "slug": org.slug if org else "workspace",
-        "working_schedule": setting.working_schedule,
-        "timezone": setting.timezone,
-    }
+    active_members_count = await _get_active_members_count(org.id, db)
+    return _serialize_workspace_settings(org, setting, active_members_count, status_value="updated")
+
+
+@router.post("/workspace/logo")
+async def upload_workspace_logo(
+    file: UploadFile = File(...),
+    current_user: User = Depends(require_roles(["owner", "admin"])),
+    db: AsyncSession = Depends(get_db),
+) -> Dict[str, Any]:
+    """Upload and re-encode workspace organization logo (Requires Owner or Admin role)."""
+    org_id = _require_org_id(current_user)
+    res = await db.execute(select(Organization).where(Organization.id == org_id))
+    org = res.scalars().first()
+    if not org:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Organization not found.")
+
+    content = await file.read()
+    if len(content) > MAX_LOGO_BYTES:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Logo file size exceeds the maximum allowed 2MB limit.",
+        )
+
+    img_fmt = validate_image_signature(content)
+
+    try:
+        from PIL import Image, ImageOps
+        image = Image.open(io.BytesIO(content))
+        image.verify()
+    except Exception:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Corrupted or invalid image data.",
+        )
+
+    image = Image.open(io.BytesIO(content))
+    try:
+        image = ImageOps.exif_transpose(image)
+    except Exception:
+        pass
+
+    image.thumbnail((512, 512), Image.Resampling.LANCZOS)
+
+    out_buffer = io.BytesIO()
+    ext = "jpg" if img_fmt == "jpeg" else ("png" if img_fmt == "png" else "webp")
+    save_fmt = "JPEG" if img_fmt == "jpeg" else ("PNG" if img_fmt == "png" else "WEBP")
+
+    if save_fmt == "JPEG":
+        if image.mode in ("RGBA", "P"):
+            image = image.convert("RGB")
+        image.save(out_buffer, format="JPEG", quality=85, optimize=True)
+    elif save_fmt == "PNG":
+        image.save(out_buffer, format="PNG", optimize=True)
+    else:
+        image.save(out_buffer, format="WEBP", quality=85)
+
+    reencoded = out_buffer.getvalue()
+    _delete_org_logo_files(org.id)
+
+    filename = f"logo_{org.id}_{uuid.uuid4().hex}.{ext}"
+    dest_path = os.path.abspath(os.path.join(ORG_LOGOS_DIR, filename))
+    if not dest_path.startswith(ORG_LOGOS_DIR):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid destination path.")
+
+    with open(dest_path, "wb") as f_out:
+        f_out.write(reencoded)
+
+    now = datetime.now(timezone.utc)
+    org.logo_path = generate_org_logo_signed_url(org.id)
+    org.updated_at = now
+    setting = await _get_or_create_setting(org.id, db)
+
+    db.add(
+        AuditLog(
+            id=f"aud_{uuid.uuid4().hex[:8]}",
+            organization_id=org.id,
+            actor_id=current_user.id,
+            action="workspace_logo_updated",
+            details="Updated workspace organization logo",
+            created_at=now,
+        )
+    )
+    await db.commit()
+    await db.refresh(org)
+
+    active_members_count = await _get_active_members_count(org.id, db)
+    return _serialize_workspace_settings(org, setting, active_members_count, status_value="updated")
+
+
+@router.delete("/workspace/logo")
+async def delete_workspace_logo(
+    current_user: User = Depends(require_roles(["owner", "admin"])),
+    db: AsyncSession = Depends(get_db),
+) -> Dict[str, Any]:
+    """Remove workspace organization logo and revert to initials emblem (Requires Owner or Admin role)."""
+    org_id = _require_org_id(current_user)
+    res = await db.execute(select(Organization).where(Organization.id == org_id))
+    org = res.scalars().first()
+    if not org:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Organization not found.")
+
+    _delete_org_logo_files(org.id)
+    now = datetime.now(timezone.utc)
+    org.logo_path = None
+    org.updated_at = now
+    setting = await _get_or_create_setting(org.id, db)
+
+    db.add(
+        AuditLog(
+            id=f"aud_{uuid.uuid4().hex[:8]}",
+            organization_id=org.id,
+            actor_id=current_user.id,
+            action="workspace_logo_removed",
+            details="Removed workspace organization logo",
+            created_at=now,
+        )
+    )
+    await db.commit()
+    await db.refresh(org)
+
+    active_members_count = await _get_active_members_count(org.id, db)
+    return _serialize_workspace_settings(org, setting, active_members_count, status_value="updated")
+
+
+@router.get("/workspace/logo/{org_id}")
+async def get_workspace_logo_file(
+    org_id: str,
+    sig: Optional[str] = None,
+    token: Optional[str] = None,
+    bearer_token: Optional[str] = Depends(oauth2_scheme),
+):
+    """Serve organization logo through a signed or tenant-authorized URL."""
+    authorized = False
+    if sig and verify_org_logo_signature(org_id, sig):
+        authorized = True
+    elif bearer_token or token:
+        chk_token = bearer_token or token
+        try:
+            payload = jwt.decode(chk_token, settings.JWT_SECRET, algorithms=[settings.ALGORITHM])
+            if payload.get("sub") and payload.get("org_id") == org_id:
+                authorized = True
+        except Exception:
+            authorized = False
+
+    if not authorized:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Authentication or valid signature required to access workspace logo.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    prefix = f"logo_{org_id}_"
+    found_file = None
+    if os.path.isdir(ORG_LOGOS_DIR):
+        for fname in os.listdir(ORG_LOGOS_DIR):
+            if fname.startswith(prefix):
+                found_file = os.path.join(ORG_LOGOS_DIR, fname)
+                break
+
+    if not found_file or not os.path.isfile(found_file):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Workspace logo not found.")
+
+    ext = os.path.splitext(found_file)[1].lower()
+    media_type = "image/jpeg" if ext in (".jpg", ".jpeg") else ("image/png" if ext == ".png" else "image/webp")
+
+    return FileResponse(
+        found_file,
+        media_type=media_type,
+        headers={
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "private, max-age=3600",
+        },
+    )
 
 
 @router.get("/sla")

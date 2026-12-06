@@ -94,6 +94,8 @@ async def build_user_auth_response(user: User, db: AsyncSession) -> UserRead:
             org_summary = OrganizationSummary(
                 id=org.id,
                 name=org.name,
+                slug=getattr(org, "slug", None),
+                logo_path=getattr(org, "logo_path", None),
                 plan=org.plan,
                 industry=getattr(org, "industry", None),
                 industry_other=getattr(org, "industry_other", None),

@@ -10,6 +10,7 @@ import KeyboardShortcutsModal from '../modals/KeyboardShortcutsModal';
 import Avatar from '../common/Avatar';
 import { TICKET_VIEWS, PRIORITY_ISSUES_NAV } from '../../modules/tickets/constants/ticketConstants';
 import { isSidebarItemActive } from '../../utils/navigation';
+import { resolveApiUrl } from '../../utils/apiUrl';
 
 const getInitials = (str) => {
   if (!str) return '';
@@ -136,10 +137,12 @@ export const Sidebar = ({
     const user = authService.getCurrentUserSync();
     const mem = user?.memberships?.[0];
     return {
-      name: mem?.organization_name || user?.organization_summary?.name || user?.organization?.name || '',
+      name: user?.organization?.name || user?.organization_summary?.name || mem?.name || mem?.organization_name || '',
       role: mem?.role || user?.role || 'member',
+      logoPath: user?.organization?.logo_path || user?.organization_summary?.logo_path || null,
     };
   });
+  const [orgLogoError, setOrgLogoError] = useState(false);
   const [isHelpModalOpen, setIsHelpModalOpen] = useState(false);
   const [isShortcutsModalOpen, setIsShortcutsModalOpen] = useState(false);
   const helpButtonRef = useRef(null);
@@ -150,9 +153,11 @@ export const Sidebar = ({
       if (mounted && user) {
         setCurrentUser(user);
         const mem = user.memberships?.[0];
-        const name = mem?.organization_name || user.organization_summary?.name || user.organization?.name || '';
+        const name = user.organization?.name || user.organization_summary?.name || mem?.name || mem?.organization_name || '';
         const role = mem?.role || user.role || 'member';
-        setOrgData({ name, role });
+        const logoPath = user.organization?.logo_path || user.organization_summary?.logo_path || null;
+        setOrgLogoError(false);
+        setOrgData({ name, role, logoPath });
       }
     });
 
@@ -161,21 +166,43 @@ export const Sidebar = ({
     };
   }, []);
 
-  // Live profile updates without page refresh
+  // Live profile and workspace organization updates without page refresh
   useEffect(() => {
     const handleProfileUpdated = (e) => {
       if (e.detail) {
         setCurrentUser((prev) => ({ ...prev, ...e.detail }));
         const mem = e.detail.memberships?.[0];
-        const name = mem?.organization_name || e.detail.organization_summary?.name || e.detail.organization?.name || '';
+        const name = e.detail.organization?.name || e.detail.organization_summary?.name || mem?.name || mem?.organization_name || '';
         const role = mem?.role || e.detail.role || 'member';
-        if (name) {
-          setOrgData({ name, role });
+        const logoPath = e.detail.organization?.logo_path ?? e.detail.organization_summary?.logo_path;
+        if (name || logoPath !== undefined) {
+          setOrgLogoError(false);
+          setOrgData((prev) => ({
+            name: name || prev.name,
+            role: role || prev.role,
+            logoPath: logoPath !== undefined ? logoPath : prev.logoPath,
+          }));
         }
       }
     };
+    const handleWorkspaceSettingsUpdated = (e) => {
+      if (e.detail) {
+        setOrgLogoError(false);
+        setOrgData((prev) => ({
+          ...prev,
+          name: e.detail.name || prev.name,
+          logoPath: e.detail.logo_path !== undefined ? e.detail.logo_path : prev.logoPath,
+        }));
+      }
+    };
     window.addEventListener('user-profile-updated', handleProfileUpdated);
-    return () => window.removeEventListener('user-profile-updated', handleProfileUpdated);
+    window.addEventListener('auth-user-updated', handleProfileUpdated);
+    window.addEventListener('workspace-settings-updated', handleWorkspaceSettingsUpdated);
+    return () => {
+      window.removeEventListener('user-profile-updated', handleProfileUpdated);
+      window.removeEventListener('auth-user-updated', handleProfileUpdated);
+      window.removeEventListener('workspace-settings-updated', handleWorkspaceSettingsUpdated);
+    };
   }, []);
 
   const organizationName = orgData.name;
@@ -225,9 +252,18 @@ export const Sidebar = ({
         {!isCollapsed && organizationName && (
           <div className="mt-space-md mb-space-sm p-space-sm rounded-lg bg-surface-card shadow-[0_1px_3px_rgba(20,21,41,0.04)] flex items-center justify-between border border-border-subtle">
             <div className="flex items-center gap-space-sm min-w-0">
-              <span className="w-6 h-6 rounded bg-canvas-lavender flex items-center justify-center text-primary font-label-sm text-label-sm font-bold flex-shrink-0">
-                {getInitials(organizationName) || 'LW'}
-              </span>
+              {orgData.logoPath && !orgLogoError ? (
+                <img
+                  src={resolveApiUrl(orgData.logoPath)}
+                  alt={organizationName}
+                  className="w-6 h-6 rounded object-cover flex-shrink-0"
+                  onError={() => setOrgLogoError(true)}
+                />
+              ) : (
+                <span className="w-6 h-6 rounded bg-canvas-lavender flex items-center justify-center text-primary font-label-sm text-label-sm font-bold flex-shrink-0">
+                  {getInitials(organizationName) || 'LW'}
+                </span>
+              )}
               <div className="flex flex-col text-left min-w-0">
                 <span className="font-label-md text-label-md text-text-primary truncate max-w-[140px] font-semibold">
                   {organizationName}

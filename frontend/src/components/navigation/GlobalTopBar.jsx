@@ -41,7 +41,11 @@ export const GlobalTopBar = ({
       }
     };
     window.addEventListener('user-profile-updated', handleProfileUpdated);
-    return () => window.removeEventListener('user-profile-updated', handleProfileUpdated);
+    window.addEventListener('auth-user-updated', handleProfileUpdated);
+    return () => {
+      window.removeEventListener('user-profile-updated', handleProfileUpdated);
+      window.removeEventListener('auth-user-updated', handleProfileUpdated);
+    };
   }, []);
 
   // Close dropdowns on outside click
