@@ -2,7 +2,12 @@
  * taskService — API calls for the tasks module.
  * All methods return raw API data or null/[] on error.
  */
-import { apiClient, buildWebSocketUrl, safeCloseWebSocket } from '../../../services/api';
+import {
+  apiClient,
+  buildWebSocketUrl,
+  notifyWorkspaceAccessRevoked,
+  safeCloseWebSocket,
+} from '../../../services/api';
 
 const BASE = '/tasks';
 
@@ -137,6 +142,13 @@ export const connectTasksWebSocket = (onMessage, workspaceId) => {
 
   let isDisposed = false;
   let ws = null;
+  const handleRevoked = () => {
+    isDisposed = true;
+    if (ws) safeCloseWebSocket(ws);
+  };
+  if (typeof window !== 'undefined') {
+    window.addEventListener('workspace-access-revoked', handleRevoked);
+  }
 
   try {
     ws = new WebSocket(wsUrl);
@@ -150,7 +162,17 @@ export const connectTasksWebSocket = (onMessage, workspaceId) => {
     ws.onmessage = (event) => {
       if (isDisposed) return;
       try {
-        onMessage?.(JSON.parse(event.data));
+        const parsed = JSON.parse(event.data);
+        if (parsed?.event === 'workspace_access_revoked') {
+          isDisposed = true;
+          safeCloseWebSocket(ws);
+          notifyWorkspaceAccessRevoked({
+            code: parsed?.data?.code || 'membership_suspended',
+            message: 'Your workspace access has been suspended or revoked.',
+          });
+          return;
+        }
+        onMessage?.(parsed);
       } catch {}
     };
 
@@ -159,8 +181,25 @@ export const connectTasksWebSocket = (onMessage, workspaceId) => {
       console.warn('Tasks WebSocket error:', err);
     };
 
+    ws.onclose = (event) => {
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('workspace-access-revoked', handleRevoked);
+      }
+      if (isDisposed) return;
+      if (event?.code === 1008 && event?.reason && !event.reason.includes('token')) {
+        isDisposed = true;
+        notifyWorkspaceAccessRevoked({
+          code: event.reason,
+          message: 'Your workspace access has been suspended or revoked.',
+        });
+      }
+    };
+
     ws._dispose = () => {
       isDisposed = true;
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('workspace-access-revoked', handleRevoked);
+      }
     };
 
     return ws;

@@ -1,9 +1,10 @@
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   Check,
   ChevronDown,
   ChevronUp,
+  Columns,
   Filter,
   FolderGit2,
   Info,
@@ -46,6 +47,8 @@ export const RolesPermissionsSection = ({
   const [selectedCategoryId, setSelectedCategoryId] = useState('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [expandedCapabilityIds, setExpandedCapabilityIds] = useState({});
+  const [collapsedCategories, setCollapsedCategories] = useState({});
+  const matrixRef = useRef(null);
 
   const orgRoles = rbacData?.organization_roles || [];
   const projectRoles = rbacData?.project_roles || [];
@@ -71,6 +74,32 @@ export const RolesPermissionsSection = ({
       ...prev,
       [capId]: !prev[capId],
     }));
+  };
+
+  const toggleCategoryCollapse = (catId) => {
+    setCollapsedCategories((prev) => ({
+      ...prev,
+      [catId]: !prev[catId],
+    }));
+  };
+
+  const setAllCategoriesCollapsed = (collapsed) => {
+    if (!collapsed) {
+      setCollapsedCategories({});
+      return;
+    }
+    const next = {};
+    filteredCategories.forEach((cat) => {
+      next[cat.id] = true;
+    });
+    setCollapsedCategories(next);
+  };
+
+  const handleRoleCardClick = (roleId) => {
+    setSelectedRoleId((prev) => (prev === roleId ? 'all' : roleId));
+    if (matrixRef.current && typeof matrixRef.current.scrollIntoView === 'function') {
+      matrixRef.current.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
   };
 
   return (
@@ -199,8 +228,9 @@ export const RolesPermissionsSection = ({
                   <button
                     key={role.id}
                     type="button"
-                    onClick={() => setSelectedRoleId((prev) => (prev === role.id ? 'all' : role.id))}
-                    className={`text-left bg-[#F9F9FB] dark:bg-[#141529] rounded-xl p-4 border transition-all flex flex-col justify-between space-y-3 cursor-pointer ${
+                    onClick={() => handleRoleCardClick(role.id)}
+                    aria-pressed={isSelected}
+                    className={`text-left bg-[#F9F9FB] dark:bg-[#141529] rounded-xl p-4 border transition-all flex flex-col justify-between space-y-3 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#6040F0] ${
                       isSelected
                         ? 'border-[#6040F0] ring-2 ring-[#6040F0]/20 bg-[#eeecff]/30 dark:bg-[#242542]'
                         : 'border-[#E5E5EF] dark:border-[#2e2f41] hover:border-[#6040F0]/50'
@@ -312,9 +342,12 @@ export const RolesPermissionsSection = ({
           )}
 
           {/* Operational Capability Matrix */}
-          <div className="bg-[#F9F9FB] dark:bg-[#141529] rounded-xl border border-[#E5E5EF] dark:border-[#2e2f41] overflow-hidden flex flex-col">
-            {/* Matrix Toolbar: Filters + Search + Legend */}
-            <div className="p-4 bg-white dark:bg-[#1a1b32] border-b border-[#E5E5EF] dark:border-[#2e2f41] space-y-3">
+          <div
+            ref={matrixRef}
+            className="bg-[#F9F9FB] dark:bg-[#141529] rounded-xl border border-[#E5E5EF] dark:border-[#2e2f41] flex flex-col scroll-mt-4"
+          >
+            {/* Sticky Matrix Toolbar: Filters + Compare All Roles + Expand/Collapse + Search + Legend */}
+            <div className="sticky top-0 z-20 p-4 bg-white dark:bg-[#1a1b32] border-b border-[#E5E5EF] dark:border-[#2e2f41] rounded-t-xl space-y-3 shadow-2xs">
               <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
                 <div className="flex flex-wrap items-center gap-2">
                   <div className="flex items-center gap-1.5 bg-[#F5F4FC] dark:bg-[#242542] px-3 py-1.5 rounded-lg border border-[#E5E5EF] dark:border-[#2e2f41]">
@@ -351,6 +384,34 @@ export const RolesPermissionsSection = ({
                     </select>
                   </div>
 
+                  <button
+                    type="button"
+                    onClick={() => setSelectedRoleId('all')}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 border transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#6040F0] ${
+                      selectedRoleId === 'all'
+                        ? 'bg-[#6040F0] text-white border-[#6040F0]'
+                        : 'bg-[#F5F4FC] dark:bg-[#242542] text-[#5C5C70] dark:text-[#cabeff] border-[#E5E5EF] dark:border-[#2e2f41] hover:border-[#6040F0]/50'
+                    }`}
+                  >
+                    <Columns className="w-3.5 h-3.5" />
+                    <span>Compare All Roles</span>
+                  </button>
+
+                  {filteredCategories.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const anyCollapsed = filteredCategories.some((c) => Boolean(collapsedCategories[c.id]));
+                        setAllCategoriesCollapsed(!anyCollapsed);
+                      }}
+                      className="px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-[#F5F4FC] dark:bg-[#242542] text-[#5C5C70] dark:text-[#cabeff] border border-[#E5E5EF] dark:border-[#2e2f41] hover:border-[#6040F0]/50 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#6040F0]"
+                    >
+                      {filteredCategories.some((c) => Boolean(collapsedCategories[c.id]))
+                        ? 'Expand All Categories'
+                        : 'Collapse All Categories'}
+                    </button>
+                  )}
+
                   {(selectedCategoryId !== 'all' || selectedRoleId !== 'all' || searchQuery) && (
                     <button
                       type="button"
@@ -359,7 +420,7 @@ export const RolesPermissionsSection = ({
                         setSelectedRoleId('all');
                         setSearchQuery('');
                       }}
-                      className="px-2.5 py-1.5 rounded-lg text-xs font-semibold text-[#6040F0] hover:bg-[#eeecff] dark:hover:bg-[#2e2f41] transition-colors cursor-pointer"
+                      className="px-2.5 py-1.5 rounded-lg text-xs font-semibold text-[#6040F0] hover:bg-[#eeecff] dark:hover:bg-[#2e2f41] transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#6040F0]"
                     >
                       Reset Filters
                     </button>
@@ -389,7 +450,7 @@ export const RolesPermissionsSection = ({
                   <PermissionStatusPill status="not_allowed" />
                 </div>
                 <span className="text-[#9C9CA9]">
-                  Click any capability row with conditions to view exact rule details
+                  Click any category to collapse or expand; click &quot;Rules&quot; on conditional rows for details
                 </span>
               </div>
             </div>
@@ -400,11 +461,13 @@ export const RolesPermissionsSection = ({
                 No capabilities match the current filter criteria.
               </div>
             ) : (
-              <div className="overflow-x-auto">
+              <div className="max-h-[640px] overflow-auto">
                 <table className="w-full text-left border-collapse">
-                  <thead>
+                  <thead className="sticky top-0 z-10 shadow-2xs">
                     <tr className="bg-[#F5F4FC] dark:bg-[#242542] text-[#5C5C70] dark:text-[#cabeff] text-[11px] uppercase tracking-wider font-bold border-b border-[#E5E5EF] dark:border-[#2e2f41]">
-                      <th className="py-3 px-4 min-w-[260px]">Operational Area / Capability</th>
+                      <th className="sticky left-0 z-20 bg-[#F5F4FC] dark:bg-[#242542] py-3 px-4 min-w-[260px]">
+                        Operational Area / Capability
+                      </th>
                       {visibleRoleColumns.map((role) => (
                         <th key={role.id} className="py-3 px-3 text-center min-w-[110px]">
                           {role.label}
@@ -413,17 +476,33 @@ export const RolesPermissionsSection = ({
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-[#E5E5EF] dark:divide-[#2e2f41] text-xs">
-                    {filteredCategories.map((cat) => (
+                    {filteredCategories.map((cat) => {
+                      const isCatCollapsed = Boolean(collapsedCategories[cat.id]);
+                      return (
                       <React.Fragment key={cat.id}>
                         <tr className="bg-[#eeecff]/45 dark:bg-[#242542]/80">
                           <td
                             colSpan={1 + visibleRoleColumns.length}
-                            className="py-2 px-4 text-xs font-bold text-[#6040F0] dark:text-[#cabeff]"
+                            className="py-0 px-0"
                           >
-                            {cat.label}
+                            <button
+                              type="button"
+                              onClick={() => toggleCategoryCollapse(cat.id)}
+                              aria-expanded={!isCatCollapsed}
+                              className="w-full py-2 px-4 text-xs font-bold text-[#6040F0] dark:text-[#cabeff] flex items-center justify-between gap-2 hover:bg-[#eeecff]/80 dark:hover:bg-[#2e2f41] transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[#6040F0]"
+                            >
+                              <span>
+                                {cat.label} ({cat.capabilities.length})
+                              </span>
+                              {isCatCollapsed ? (
+                                <ChevronDown className="w-4 h-4 shrink-0" />
+                              ) : (
+                                <ChevronUp className="w-4 h-4 shrink-0" />
+                              )}
+                            </button>
                           </td>
                         </tr>
-                        {cat.capabilities.map((cap) => {
+                        {!isCatCollapsed && cat.capabilities.map((cap) => {
                           const conditions = visibleRoleColumns
                             .map((r) => ({
                               roleLabel: r.label,
@@ -503,11 +582,12 @@ export const RolesPermissionsSection = ({
                                   </td>
                                 </tr>
                               )}
-                            </React.Fragment>
-                          );
-                        })}
+                              </React.Fragment>
+                            );
+                          })}
                       </React.Fragment>
-                    ))}
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>

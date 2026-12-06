@@ -154,6 +154,8 @@ class UserRead(UserBase):
     id: str
     organization_id: Optional[str] = None
     organization_required: bool = False
+    membership_status: Optional[str] = None
+    access_revoked_reason: Optional[str] = None
     memberships: List[UserMembershipRead] = []
     created_at: datetime
     operational_velocity: Optional[OperationalVelocity] = None
@@ -168,6 +170,8 @@ class UserRead(UserBase):
             for col in data.__table__.columns.keys():
                 raw_dict[col] = getattr(data, col, None)
             raw_dict["organization_required"] = getattr(data, "organization_required", False)
+            raw_dict["membership_status"] = getattr(data, "membership_status", None)
+            raw_dict["access_revoked_reason"] = getattr(data, "access_revoked_reason", None)
             raw_dict["operational_velocity"] = getattr(data, "operational_velocity", None)
             raw_dict["active_queue"] = getattr(data, "active_queue", None)
             raw_dict["organization_summary"] = getattr(data, "organization_summary", None)
@@ -176,6 +180,8 @@ class UserRead(UserBase):
                 converted = []
                 for m in mems:
                     if hasattr(m, "__table__") and getattr(m, "__tablename__", None) == "memberships":
+                        if (getattr(m, "status", "") or "").strip().lower() != "active":
+                            continue
                         org = getattr(m, "__dict__", {}).get("organization") or getattr(m, "organization", None)
                         converted.append(
                             UserMembershipRead(
@@ -195,6 +201,10 @@ class UserRead(UserBase):
             if "memberships" not in data or data["memberships"] is None:
                 data["memberships"] = []
         return data
+
+
+class SwitchOrganizationRequest(BaseSchema):
+    organization_id: str
 
 
 class UserUpdateProfile(BaseSchema):

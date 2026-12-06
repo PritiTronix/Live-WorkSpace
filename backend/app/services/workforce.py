@@ -211,6 +211,7 @@ async def get_organization_workforce_data(
     team: Optional[str] = None,
     project_id: Optional[str] = None,
     period_start: Optional[datetime] = None,
+    accessible_project_ids: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
     """
     Unified backend query strictly scoped to caller's verified organization.
@@ -258,12 +259,14 @@ async def get_organization_workforce_data(
     pending_invitations = inv_res.scalars().all()
     pending_count = len(pending_invitations)
 
-    # 4. Fetch assigned active tasks scoped to organization
+    # 4. Fetch assigned active tasks scoped to organization (and accessible projects when specified)
     task_stmt = select(Task.assignee_id).where(
         Task.organization_id == organization_id,
         Task.status.notin_(["done", "cancelled"]),
         Task.assignee_id.isnot(None),
     )
+    if accessible_project_ids is not None:
+        task_stmt = task_stmt.where(or_(Task.project_id.is_(None), Task.project_id.in_(accessible_project_ids)))
     if project_id:
         task_stmt = task_stmt.where(Task.project_id == project_id)
     if period_start:
@@ -271,7 +274,7 @@ async def get_organization_workforce_data(
     task_res = await db.execute(task_stmt)
     active_tasks = task_res.scalars().all()
 
-    # 5. Fetch assigned active tickets scoped to organization
+    # 5. Fetch assigned active tickets scoped to organization (and accessible projects when specified)
     ticket_stmt = (
         select(Ticket.assignee_id)
         .join(Project, Ticket.project_id == Project.id)
@@ -281,6 +284,8 @@ async def get_organization_workforce_data(
             Ticket.assignee_id.isnot(None),
         )
     )
+    if accessible_project_ids is not None:
+        ticket_stmt = ticket_stmt.where(Ticket.project_id.in_(accessible_project_ids))
     if project_id:
         ticket_stmt = ticket_stmt.where(Ticket.project_id == project_id)
     if period_start:

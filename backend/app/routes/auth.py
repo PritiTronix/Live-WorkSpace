@@ -15,8 +15,11 @@ from backend.app.dependencies import get_current_active_user
 from backend.app.models import User, Organization, Membership
 from backend.app.schemas import (
     UserCreate, UserRead, Token, TokenRefreshRequest,
-    OnboardingCompleteResponse, UserMembershipRead, OrganizationSummary
+    OnboardingCompleteResponse, UserMembershipRead, OrganizationSummary,
+    SwitchOrganizationRequest,
 )
+from backend.app.services.membership_auth import resolve_user_membership_context
+from backend.app.utils.address_builder import generate_org_logo_signed_url
 from sqlalchemy import inspect as sa_inspect
 from sqlalchemy.orm import selectinload, joinedload 
 from backend.app.middleware.query_counter import get_current_query_count
@@ -50,44 +53,40 @@ class LoginResponse(BaseModel):
 
 
 async def build_user_auth_response(user: User, db: AsyncSession) -> UserRead:
-    """Build standardized user auth response including organization_required and active memberships."""
+    """
+    Build standardized user auth response using authoritative Membership resolution.
+    Ensures suspended/revoked memberships never surface stale User.role or unauthorized org context.
+    """
     insp = sa_inspect(user)
-
-    if "memberships" not in insp.unloaded:
-        memberships = [m for m in (user.memberships or []) if m.status == "active"]
-    else:
-        m_res = await db.execute(
-            select(Membership)
-            .options(joinedload(Membership.organization))
-            .where(Membership.user_id == user.id, Membership.status == "active")
-        )
-        memberships = m_res.unique().scalars().all()
+    auth_ctx = await resolve_user_membership_context(user, db=db, check_pending_invite=True)
 
     user_memberships = [
         UserMembershipRead(
-            id=m.organization_id,
-            name=m.organization.name if m.organization else "",
-            role=m.role,
-            plan=m.organization.plan if m.organization else None,
+            id=org_item["id"],
+            name=org_item["name"],
+            role=org_item["role"],
+            plan=org_item.get("plan"),
         )
-        for m in memberships
+        for org_item in auth_ctx.active_organizations
     ]
 
-    org_required = len(user_memberships) == 0
+    effective_org_id = auth_ctx.organization_id if auth_ctx.authorized else None
+    effective_role = auth_ctx.role if auth_ctx.authorized else "member"
+    org_required = not auth_ctx.authorized
 
     org_summary = None
-    if user.organization_id:
+    if effective_org_id:
         org = None
-        if "organization" not in insp.unloaded and user.organization is not None and user.organization.id == user.organization_id:
+        if "organization" not in insp.unloaded and user.organization is not None and user.organization.id == effective_org_id:
             org = user.organization
-        elif memberships:
-            for m in memberships:
-                if m.organization_id == user.organization_id and m.organization:
+        elif auth_ctx.active_memberships:
+            for m in auth_ctx.active_memberships:
+                if m.organization_id == effective_org_id and m.organization:
                     org = m.organization
                     break
 
         if not org:
-            org_res = await db.execute(select(Organization).where(Organization.id == user.organization_id))
+            org_res = await db.execute(select(Organization).where(Organization.id == effective_org_id))
             org = org_res.scalars().first()
 
         if org:
@@ -95,7 +94,7 @@ async def build_user_auth_response(user: User, db: AsyncSession) -> UserRead:
                 id=org.id,
                 name=org.name,
                 slug=getattr(org, "slug", None),
-                logo_path=getattr(org, "logo_path", None),
+                logo_path=generate_org_logo_signed_url(org.id) if getattr(org, "logo_path", None) else None,
                 plan=org.plan,
                 industry=getattr(org, "industry", None),
                 industry_other=getattr(org, "industry_other", None),
@@ -106,7 +105,7 @@ async def build_user_auth_response(user: User, db: AsyncSession) -> UserRead:
         email=user.email,
         full_name=user.full_name,
         display_name=user.display_name,
-        role=user.role,
+        role=effective_role,
         title=user.title,
         avatar_url=user.avatar_url,
         department=user.department,
@@ -118,8 +117,10 @@ async def build_user_auth_response(user: User, db: AsyncSession) -> UserRead:
         timezone=user.timezone,
         last_active_at=user.last_active_at,
         on_call_role=user.on_call_role,
-        organization_id=user.organization_id,
+        organization_id=effective_org_id,
         organization_required=org_required,
+        membership_status=auth_ctx.membership_status,
+        access_revoked_reason=None if auth_ctx.authorized else auth_ctx.reason_code,
         memberships=user_memberships,
         created_at=user.created_at,
         organization_summary=org_summary,
@@ -196,8 +197,12 @@ async def register(user_in: UserCreate, db: AsyncSession = Depends(get_db)):
 @router.post("/login", response_model=LoginResponse)
 async def login(login_data: LoginRequest, db: AsyncSession = Depends(get_db)):
     """Authenticate with email and password to retrieve a secure JWT access token."""
-    res = await db.execute(select(User).where(User.email == login_data.email.lower().strip()))
-    user = res.scalars().first()
+    res = await db.execute(
+        select(User)
+        .options(joinedload(User.organization), joinedload(User.memberships).joinedload(Membership.organization))
+        .where(User.email == login_data.email.lower().strip())
+    )
+    user = res.unique().scalars().first()
 
     if not user or not verify_password(login_data.password, user.hashed_password):
         raise HTTPException(
@@ -212,10 +217,14 @@ async def login(login_data: LoginRequest, db: AsyncSession = Depends(get_db)):
             detail="Inactive user account. Contact your workspace administrator.",
         )
 
+    auth_ctx = await resolve_user_membership_context(user, db=db, check_pending_invite=True)
+    token_role = auth_ctx.role if auth_ctx.authorized else None
+    token_org_id = auth_ctx.organization_id if auth_ctx.authorized else None
+
     access_token = create_access_token(
         subject=user.id,
-        role=user.role,
-        org_id=user.organization_id,
+        role=token_role,
+        org_id=token_org_id,
         email=user.email,
     )
     refresh_token = create_refresh_token(subject=user.id)
@@ -232,7 +241,8 @@ async def login(login_data: LoginRequest, db: AsyncSession = Depends(get_db)):
 async def refresh_access_token(payload: TokenRefreshRequest, db: AsyncSession = Depends(get_db)):
     """
     Industrial refresh token rotation.
-    Validates cryptographic signature, checks user active status, and returns a new access token.
+    Validates cryptographic signature, checks user active status, resolves active membership,
+    and returns a new access token without restoring revoked or suspended organization privileges.
     """
     try:
         decoded = decode_jwt_token(payload.refresh_token, expected_type="refresh")
@@ -251,8 +261,12 @@ async def refresh_access_token(payload: TokenRefreshRequest, db: AsyncSession = 
             headers={"WWW-Authenticate": "Bearer"},
         )
 
-    res = await db.execute(select(User).where(User.id == user_id))
-    user = res.scalars().first()
+    res = await db.execute(
+        select(User)
+        .options(joinedload(User.organization), joinedload(User.memberships).joinedload(Membership.organization))
+        .where(User.id == user_id)
+    )
+    user = res.unique().scalars().first()
     if not user or not user.is_active:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -260,10 +274,14 @@ async def refresh_access_token(payload: TokenRefreshRequest, db: AsyncSession = 
             headers={"WWW-Authenticate": "Bearer"},
         )
 
+    auth_ctx = await resolve_user_membership_context(user, db=db, check_pending_invite=True)
+    token_role = auth_ctx.role if auth_ctx.authorized else None
+    token_org_id = auth_ctx.organization_id if auth_ctx.authorized else None
+
     new_access_token = create_access_token(
         subject=user.id,
-        role=user.role,
-        org_id=user.organization_id,
+        role=token_role,
+        org_id=token_org_id,
         email=user.email,
     )
     new_refresh_token = create_refresh_token(subject=user.id)
@@ -273,6 +291,67 @@ async def refresh_access_token(payload: TokenRefreshRequest, db: AsyncSession = 
         token_type="bearer",
         refresh_token=new_refresh_token,
         user=await build_user_auth_response(user, db),
+    )
+
+
+@router.post("/switch-organization", response_model=LoginResponse)
+async def switch_organization(
+    payload: SwitchOrganizationRequest,
+    current_user: User = Depends(get_current_active_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Explicitly switch the caller's active organization context to another organization
+    where they hold an active membership. Rejects suspended, revoked, or non-member organizations.
+    """
+    target_org_id = (payload.organization_id or "").strip()
+    if not target_org_id:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={"code": "organization_id_required", "message": "Target organization ID is required."},
+        )
+
+    auth_ctx = await resolve_user_membership_context(
+        current_user,
+        db=db,
+        target_org_id=target_org_id,
+        check_pending_invite=True,
+    )
+    if not auth_ctx.authorized:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "code": auth_ctx.reason_code or "cross_org_denied",
+                "message": auth_ctx.reason_message or "You do not have an active membership in this organization.",
+                "active_organizations": auth_ctx.active_organizations,
+            },
+        )
+
+    current_user.organization_id = auth_ctx.organization_id
+    current_user.role = auth_ctx.role
+    await db.commit()
+    await db.refresh(current_user)
+
+    res = await db.execute(
+        select(User)
+        .options(joinedload(User.organization), joinedload(User.memberships).joinedload(Membership.organization))
+        .where(User.id == current_user.id)
+    )
+    refreshed_user = res.unique().scalars().first() or current_user
+
+    access_token = create_access_token(
+        subject=refreshed_user.id,
+        role=auth_ctx.role,
+        org_id=auth_ctx.organization_id,
+        email=refreshed_user.email,
+    )
+    refresh_token = create_refresh_token(subject=refreshed_user.id)
+
+    return LoginResponse(
+        access_token=access_token,
+        token_type="bearer",
+        refresh_token=refresh_token,
+        user=await build_user_auth_response(refreshed_user, db),
     )
 
 

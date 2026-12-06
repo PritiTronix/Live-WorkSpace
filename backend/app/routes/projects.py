@@ -8,6 +8,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from backend.app.database import get_db
 from backend.app.dependencies import get_current_active_user, get_current_user_id, require_roles
 from backend.app.core.websockets import ws_manager
+from backend.app.services.project_auth import (
+    accessible_project_filter,
+    broadcast_project_ws,
+    get_restricted_project_authorized_user_ids,
+    is_project_accessible,
+    is_restricted_project,
+)
 from backend.app.models import (
     Project,
     ProjectMember,
@@ -158,7 +165,7 @@ async def list_projects(
         selectinload(Project.lead),
         selectinload(Project.members).selectinload(ProjectMember.user),
         selectinload(Project.invitations).selectinload(ProjectInvitation.invited_by),
-    ).where(Project.organization_id == current_user.organization_id)
+    ).where(*accessible_project_filter(current_user, allow_org_admin=False))
 
     if not include_archived and (not status_filter or status_filter.lower() != "archived"):
         query = query.where(Project.is_archived.is_(False))
@@ -343,9 +350,11 @@ async def create_project(
     metrics = await calculate_project_metrics(saved_project.id, db, current_user.organization_id)
     out = ProjectRead.model_validate(saved_project)
     out.metrics = metrics
-    await ws_manager.broadcast_to_workspace(
+    await broadcast_project_ws(
+        db,
+        saved_project,
         org_id,
-        {"event": "project_created", "project_id": saved_project.id},
+        payload={"event": "project_created", "project_id": saved_project.id},
     )
     return out
 
@@ -371,7 +380,7 @@ async def get_project(
     )
     res = await db.execute(query)
     project = res.scalars().first()
-    if not project:
+    if not project or not await is_project_accessible(db, project, current_user, allow_org_admin=False):
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Project with ID '{project_id}' not found",
@@ -400,7 +409,7 @@ async def get_project_activity(
         )
     )
     project = proj_res.scalars().first()
-    if not project:
+    if not project or not await is_project_accessible(db, project, current_user, allow_org_admin=False):
         raise HTTPException(status_code=404, detail="Project not found")
 
     query = (
@@ -421,7 +430,12 @@ async def get_project_activity(
     return res.scalars().all()
 
 
-async def _get_scoped_project(project_id: str, org_id: str, db: AsyncSession) -> Project:
+async def _get_scoped_project(
+    project_id: str,
+    org_id: str,
+    db: AsyncSession,
+    current_user: Optional[User] = None,
+) -> Project:
     query = (
         select(Project)
         .options(
@@ -435,7 +449,10 @@ async def _get_scoped_project(project_id: str, org_id: str, db: AsyncSession) ->
     )
     res = await db.execute(query)
     project = res.scalars().first()
-    if not project:
+    if not project or (
+        current_user is not None
+        and not await is_project_accessible(db, project, current_user, allow_org_admin=False)
+    ):
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Project with ID '{project_id}' not found",
@@ -570,7 +587,7 @@ async def get_project_overview(
     db: AsyncSession = Depends(get_db)
 ):
     """Aggregate real-time metrics, burndown, milestones, workload, and alerts for Screen 40."""
-    project = await _get_scoped_project(project_id, current_user.organization_id, db)
+    project = await _get_scoped_project(project_id, current_user.organization_id, db, current_user=current_user)
 
     metrics = await calculate_project_metrics(project.id, db, current_user.organization_id)
     proj_read = ProjectRead.model_validate(project)
@@ -598,7 +615,7 @@ async def get_overview_burndown(
     current_user: User = Depends(get_current_active_user),
     db: AsyncSession = Depends(get_db)
 ):
-    project = await _get_scoped_project(project_id, current_user.organization_id, db)
+    project = await _get_scoped_project(project_id, current_user.organization_id, db, current_user=current_user)
     return await fetch_burndown(project.id, db)
 
 
@@ -608,7 +625,7 @@ async def get_overview_milestones(
     current_user: User = Depends(get_current_active_user),
     db: AsyncSession = Depends(get_db)
 ):
-    project = await _get_scoped_project(project_id, current_user.organization_id, db)
+    project = await _get_scoped_project(project_id, current_user.organization_id, db, current_user=current_user)
     return await fetch_milestones(project.id, db)
 
 
@@ -618,7 +635,7 @@ async def get_overview_workload(
     current_user: User = Depends(get_current_active_user),
     db: AsyncSession = Depends(get_db)
 ):
-    project = await _get_scoped_project(project_id, current_user.organization_id, db)
+    project = await _get_scoped_project(project_id, current_user.organization_id, db, current_user=current_user)
     return await fetch_workload(project.id, current_user.organization_id, project.members, db)
 
 
@@ -628,7 +645,7 @@ async def get_overview_urgent_tickets(
     current_user: User = Depends(get_current_active_user),
     db: AsyncSession = Depends(get_db)
 ):
-    project = await _get_scoped_project(project_id, current_user.organization_id, db)
+    project = await _get_scoped_project(project_id, current_user.organization_id, db, current_user=current_user)
     return await fetch_urgent_tickets(project.id, db)
 
 
@@ -638,7 +655,7 @@ async def get_overview_activity(
     current_user: User = Depends(get_current_active_user),
     db: AsyncSession = Depends(get_db)
 ):
-    project = await _get_scoped_project(project_id, current_user.organization_id, db)
+    project = await _get_scoped_project(project_id, current_user.organization_id, db, current_user=current_user)
     return await fetch_recent_activity(project.id, db)
 
 
@@ -664,7 +681,7 @@ async def update_project(
     )
     res = await db.execute(query)
     project = res.scalars().first()
-    if not project:
+    if not project or not await is_project_accessible(db, project, current_user, allow_org_admin=True):
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Project with ID '{project_id}' not found",
@@ -717,9 +734,12 @@ async def update_project(
     metrics = await calculate_project_metrics(updated_project.id, db, current_user.organization_id)
     out = ProjectRead.model_validate(updated_project)
     out.metrics = metrics
-    await ws_manager.broadcast_to_workspace(
+    await broadcast_project_ws(
+        db,
+        updated_project,
         current_user.organization_id,
-        {"event": "project_updated", "project_id": updated_project.id},
+        payload={"event": "project_updated", "project_id": updated_project.id},
+        include_admins=True,
     )
     return out
 
@@ -745,7 +765,7 @@ async def archive_project(
     )
     res = await db.execute(query)
     project = res.scalars().first()
-    if not project:
+    if not project or not await is_project_accessible(db, project, current_user, allow_org_admin=True):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found")
 
     project.is_archived = True
@@ -758,9 +778,12 @@ async def archive_project(
     metrics = await calculate_project_metrics(updated_project.id, db, current_user.organization_id)
     out = ProjectRead.model_validate(updated_project)
     out.metrics = metrics
-    await ws_manager.broadcast_to_workspace(
+    await broadcast_project_ws(
+        db,
+        updated_project,
         current_user.organization_id,
-        {"event": "project_updated", "project_id": updated_project.id},
+        payload={"event": "project_updated", "project_id": updated_project.id},
+        include_admins=True,
     )
     return out
 
@@ -786,7 +809,7 @@ async def unarchive_project(
     )
     res = await db.execute(query)
     project = res.scalars().first()
-    if not project:
+    if not project or not await is_project_accessible(db, project, current_user, allow_org_admin=True):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found")
 
     project.is_archived = False
@@ -799,9 +822,12 @@ async def unarchive_project(
     metrics = await calculate_project_metrics(updated_project.id, db, current_user.organization_id)
     out = ProjectRead.model_validate(updated_project)
     out.metrics = metrics
-    await ws_manager.broadcast_to_workspace(
+    await broadcast_project_ws(
+        db,
+        updated_project,
         current_user.organization_id,
-        {"event": "project_updated", "project_id": updated_project.id},
+        payload={"event": "project_updated", "project_id": updated_project.id},
+        include_admins=True,
     )
     return out
 
@@ -826,12 +852,21 @@ async def delete_project(
             detail=f"Project with ID '{project_id}' not found",
         )
 
+    precomputed_recipients = (
+        await get_restricted_project_authorized_user_ids(db, project, include_admins=True)
+        if is_restricted_project(project)
+        else None
+    )
+
     await db.delete(project)
     await db.commit()
 
-    await ws_manager.broadcast_to_workspace(
+    await broadcast_project_ws(
+        db,
+        None,
         current_user.organization_id,
-        {"event": "project_deleted", "project_id": project_id},
+        payload={"event": "project_deleted", "project_id": project_id},
+        precomputed_user_ids=precomputed_recipients,
     )
 
     return {
@@ -858,7 +893,7 @@ async def get_project_members(
         )
     )
     project = p_check.scalars().first()
-    if not project:
+    if not project or not await is_project_accessible(db, project, current_user, allow_org_admin=False):
         raise HTTPException(status_code=404, detail="Project not found")
 
     members_res = await db.execute(

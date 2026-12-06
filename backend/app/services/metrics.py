@@ -6,8 +6,8 @@ for tasks, tickets, completion rates, and user workloads.
 from __future__ import annotations
 
 from datetime import datetime, timezone, timedelta
-from typing import Optional, Dict, Any
-from sqlalchemy import select, func
+from typing import Optional, Dict, Any, List
+from sqlalchemy import select, func, or_
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.app.models import Task, Ticket, Project, User
@@ -22,6 +22,7 @@ async def get_my_tasks_count(
     period_start: Optional[datetime] = None,
     department: Optional[str] = None,
     status: Optional[str] = None,
+    accessible_project_ids: Optional[List[str]] = None,
 ) -> int:
     """
     Unified definition of 'My Tasks':
@@ -33,6 +34,8 @@ async def get_my_tasks_count(
         Task.organization_id == organization_id,
         Task.assignee_id == user_id,
     ]
+    if accessible_project_ids is not None:
+        conditions.append(or_(Task.project_id.is_(None), Task.project_id.in_(accessible_project_ids)))
     if project_id and project_id.lower() != "all":
         conditions.append(Task.project_id == project_id)
     if period_start:
@@ -63,6 +66,7 @@ async def get_my_tasks_stats(
     project_id: Optional[str] = None,
     period_start: Optional[datetime] = None,
     department: Optional[str] = None,
+    accessible_project_ids: Optional[List[str]] = None,
 ) -> Dict[str, int]:
     """
     Comprehensive workflow status breakdown of 'My Tasks':
@@ -76,6 +80,8 @@ async def get_my_tasks_stats(
         Task.organization_id == organization_id,
         Task.assignee_id == user_id,
     ]
+    if accessible_project_ids is not None:
+        conditions.append(or_(Task.project_id.is_(None), Task.project_id.in_(accessible_project_ids)))
     if project_id and project_id.lower() != "all":
         conditions.append(Task.project_id == project_id)
     if period_start:
@@ -118,6 +124,7 @@ async def get_total_tasks_count(
     project_id: Optional[str] = None,
     period_start: Optional[datetime] = None,
     department: Optional[str] = None,
+    accessible_project_ids: Optional[List[str]] = None,
 ) -> int:
     """
     Unified definition of 'Total Tasks':
@@ -125,6 +132,8 @@ async def get_total_tasks_count(
     honoring active project, department, and period filters.
     """
     conditions = [Task.organization_id == organization_id]
+    if accessible_project_ids is not None:
+        conditions.append(or_(Task.project_id.is_(None), Task.project_id.in_(accessible_project_ids)))
     if project_id and project_id.lower() != "all":
         conditions.append(Task.project_id == project_id)
     if period_start:
@@ -146,13 +155,21 @@ async def get_tasks_completion_percentage(
     project_id: Optional[str] = None,
     period_start: Optional[datetime] = None,
     department: Optional[str] = None,
+    accessible_project_ids: Optional[List[str]] = None,
 ) -> Optional[float]:
     """
     Unified definition of 'Tasks Completion %':
     Ratio of tasks with status 'done' over total tasks within the organization,
     expressed as a percentage rounded to 1 decimal place. Returns None if total tasks is 0.
     """
-    total = await get_total_tasks_count(db, organization_id, project_id, period_start, department)
+    total = await get_total_tasks_count(
+        db,
+        organization_id,
+        project_id,
+        period_start,
+        department,
+        accessible_project_ids=accessible_project_ids,
+    )
     if total == 0:
         return None
 
@@ -160,6 +177,8 @@ async def get_tasks_completion_percentage(
         Task.organization_id == organization_id,
         func.lower(Task.status) == "done",
     ]
+    if accessible_project_ids is not None:
+        conditions.append(or_(Task.project_id.is_(None), Task.project_id.in_(accessible_project_ids)))
     if project_id and project_id.lower() != "all":
         conditions.append(Task.project_id == project_id)
     if period_start:
@@ -183,6 +202,7 @@ async def get_open_tickets_count(
     project_id: Optional[str] = None,
     period_start: Optional[datetime] = None,
     department: Optional[str] = None,
+    accessible_project_ids: Optional[List[str]] = None,
 ) -> int:
     """
     Unified definition of 'Open Tickets':
@@ -193,6 +213,8 @@ async def get_open_tickets_count(
         Project.organization_id == organization_id,
         func.lower(Ticket.status).in_(OPEN_TICKET_STATUSES),
     ]
+    if accessible_project_ids is not None:
+        conditions.append(Ticket.project_id.in_(accessible_project_ids))
     if project_id and project_id.lower() != "all":
         conditions.append(Ticket.project_id == project_id)
     if period_start:
@@ -214,6 +236,7 @@ async def get_work_in_progress_count(
     project_id: Optional[str] = None,
     period_start: Optional[datetime] = None,
     department: Optional[str] = None,
+    accessible_project_ids: Optional[List[str]] = None,
 ) -> int:
     """
     Unified definition of 'Work in Progress' (WIP):
@@ -223,6 +246,8 @@ async def get_work_in_progress_count(
         Project.organization_id == organization_id,
         func.lower(Ticket.status).in_(["wip", "in_progress"]),
     ]
+    if accessible_project_ids is not None:
+        conditions.append(Ticket.project_id.in_(accessible_project_ids))
     if project_id and project_id.lower() != "all":
         conditions.append(Ticket.project_id == project_id)
     if period_start:

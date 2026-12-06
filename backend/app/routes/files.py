@@ -1,8 +1,10 @@
 import os
+import json
 import uuid
 from typing import List, Optional, Dict, Any
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import urlparse
 from fastapi import APIRouter, Depends, HTTPException, Query, UploadFile, File, Form, status
 from fastapi.responses import FileResponse
 from sqlalchemy import select, desc, func
@@ -11,14 +13,49 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from backend.app.core.config import settings
 from backend.app.database import get_db
 from backend.app.dependencies import get_current_active_user
-from backend.app.models import ProjectFile, Project, ProjectActivity, User
+from backend.app.models import AuditLog, ProjectFile, Project, ProjectActivity, User
 from backend.app.schemas import ProjectFileCreate, ProjectFileRead
+from backend.app.services.project_auth import (
+    accessible_project_filter,
+    get_accessible_project_or_404,
+    is_project_accessible,
+)
 from backend.app.utils.address_builder import build_file_download_url, build_public_url
 
 router = APIRouter()
 
 FILES_DIR = os.path.abspath(os.path.join(settings.UPLOAD_DIR, "files"))
 os.makedirs(FILES_DIR, exist_ok=True)
+
+
+def _validate_safe_external_file_url(raw_url: Optional[str], safe_name: str) -> str:
+    """Validate optional external metadata file URLs without allowing unsafe schemes or internal download spoofing."""
+    if not raw_url or not str(raw_url).strip():
+        return build_public_url(f"/uploads/{safe_name}")
+
+    candidate = str(raw_url).strip()
+    parsed = urlparse(candidate)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid file_url: external metadata URLs must use http(s) with a valid host.",
+        )
+
+    lower_path = (parsed.path or "").lower()
+    if "/api/v1/files/" in lower_path or lower_path.startswith("/uploads/") or ".." in lower_path:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid file_url: internal file download or upload paths cannot be spoofed via metadata registration.",
+        )
+    return candidate
+
+
+def _is_within_files_dir(candidate_path: str) -> bool:
+    try:
+        Path(candidate_path).resolve().relative_to(Path(FILES_DIR).resolve())
+        return True
+    except ValueError:
+        return False
 
 ALLOWED_FILE_EXTENSIONS = {
     ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg",
@@ -49,11 +86,11 @@ async def get_files_stats(
     current_user: User = Depends(get_current_active_user),
     db: AsyncSession = Depends(get_db)
 ) -> Dict[str, Any]:
-    """Summary statistics of workspace repository storage and file counts scoped to user organization."""
+    """Summary statistics of workspace repository storage and file counts scoped to authorized projects."""
     res = await db.execute(
         select(ProjectFile)
         .join(ProjectFile.project)
-        .where(Project.organization_id == current_user.organization_id)
+        .where(*accessible_project_filter(current_user, allow_org_admin=False))
     )
     files = res.scalars().all()
 
@@ -83,12 +120,12 @@ async def list_files(
     current_user: User = Depends(get_current_active_user),
     db: AsyncSession = Depends(get_db)
 ):
-    """List central workspace or project files scoped to authenticated tenant."""
+    """List central workspace or project files scoped to authenticated tenant and accessible projects."""
     query = (
         select(ProjectFile)
         .options(selectinload(ProjectFile.uploader))
         .join(ProjectFile.project)
-        .where(Project.organization_id == current_user.organization_id)
+        .where(*accessible_project_filter(current_user, allow_org_admin=False))
     )
 
     if project_id and project_id.lower() != "all":
@@ -114,26 +151,18 @@ async def upload_file_multipart(
     db: AsyncSession = Depends(get_db)
 ):
     """Multipart document upload with real file system storage and strict security validation."""
-    target_project_id = project_id
-    if not target_project_id:
-        p_res = await db.execute(
-            select(Project)
-            .where(Project.organization_id == current_user.organization_id)
-            .order_by(Project.created_at)
+    if not project_id or not str(project_id).strip():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Explicit project_id is required when uploading project files.",
         )
-        proj = p_res.scalars().first()
-        if not proj:
-            raise HTTPException(status_code=400, detail="No project available in your organization for upload")
-        target_project_id = proj.id
-    else:
-        p_res = await db.execute(
-            select(Project).where(
-                Project.id == target_project_id,
-                Project.organization_id == current_user.organization_id
-            )
-        )
-        if not p_res.scalars().first():
-            raise HTTPException(status_code=404, detail="Project not found or not in your organization")
+    target_project = await get_accessible_project_or_404(
+        db,
+        str(project_id).strip(),
+        current_user,
+        allow_org_admin=False,
+    )
+    target_project_id = target_project.id
 
     # Sanitize filename and prevent directory traversal
     raw_filename = file.filename or "uploaded_file.bin"
@@ -218,13 +247,13 @@ async def download_file(
         .where(ProjectFile.id == file_id)
     )
     f = res.scalars().first()
-    if not f or not f.project or f.project.organization_id != current_user.organization_id:
+    if not f or not f.project or not await is_project_accessible(db, f.project, current_user, allow_org_admin=False):
         raise HTTPException(status_code=404, detail="File not found")
 
     stored_name = f"{f.id}_{f.name}"
     file_path = os.path.abspath(os.path.join(FILES_DIR, stored_name))
 
-    if not file_path.startswith(FILES_DIR):
+    if not _is_within_files_dir(file_path):
         raise HTTPException(status_code=400, detail="Invalid file path")
 
     if os.path.exists(file_path):
@@ -241,25 +270,24 @@ async def create_project_file(
     current_user: User = Depends(get_current_active_user),
     db: AsyncSession = Depends(get_db)
 ):
-    """Register file metadata linked to project within tenant."""
-    p_res = await db.execute(
-        select(Project).where(
-            Project.id == project_id,
-            Project.organization_id == current_user.organization_id
-        )
+    """Register file metadata linked to an authorized project within tenant."""
+    target_project = await get_accessible_project_or_404(
+        db,
+        project_id,
+        current_user,
+        allow_org_admin=False,
     )
-    if not p_res.scalars().first():
-        raise HTTPException(status_code=404, detail="Project not found or does not belong to your organization")
 
     safe_name = os.path.basename(file_in.name.strip()).replace("..", "")
+    validated_url = _validate_safe_external_file_url(file_in.file_url, safe_name)
     now = datetime.now(timezone.utc)
     new_file = ProjectFile(
-        project_id=project_id,
+        project_id=target_project.id,
         uploader_id=current_user.id,
         name=safe_name,
         file_type=(file_in.file_type or "document").lower(),
         size_bytes=file_in.size_bytes or 1024,
-        file_url=build_public_url(file_in.file_url or f"/uploads/{safe_name}"),
+        file_url=validated_url,
         is_pinned=bool(file_in.is_pinned),
         linked_task_number=file_in.linked_task_number,
         created_at=now,
@@ -268,7 +296,7 @@ async def create_project_file(
     await db.flush()
 
     activity = ProjectActivity(
-        project_id=project_id,
+        project_id=target_project.id,
         actor_id=current_user.id,
         action="file_uploaded",
         category="files",
@@ -300,17 +328,38 @@ async def delete_project_file(
         .where(ProjectFile.id == file_id)
     )
     f = res.scalars().first()
-    if not f or not f.project or f.project.organization_id != current_user.organization_id:
+    if not f or not f.project or not await is_project_accessible(db, f.project, current_user, allow_org_admin=False):
         raise HTTPException(status_code=404, detail="File not found")
 
-    stored_name = f"{f.id}_{f.name}"
+    org_id = f.project.organization_id
+    proj_id = f.project_id
+    file_name = f.name
+    uploader_id = f.uploader_id
+    stored_name = f"{f.id}_{file_name}"
     file_path = os.path.abspath(os.path.join(FILES_DIR, stored_name))
-    if file_path.startswith(FILES_DIR) and os.path.exists(file_path):
+
+    db.add(
+        AuditLog(
+            organization_id=org_id,
+            actor_id=current_user.id,
+            action="project_file_deleted",
+            details=json.dumps(
+                {
+                    "file_id": file_id,
+                    "project_id": proj_id,
+                    "name": file_name,
+                    "uploader_id": uploader_id,
+                }
+            ),
+        )
+    )
+    await db.delete(f)
+    await db.commit()
+
+    if _is_within_files_dir(file_path) and os.path.exists(file_path):
         try:
             os.remove(file_path)
         except Exception:
             pass
 
-    await db.delete(f)
-    await db.commit()
-    return {"success": True, "message": f"File '{f.name}' deleted", "id": file_id}
+    return {"success": True, "message": f"File '{file_name}' deleted", "id": file_id}

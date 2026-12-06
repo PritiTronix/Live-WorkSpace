@@ -238,6 +238,20 @@ export const DashboardLayout = () => {
     window.addEventListener('ticket-updated', handleNotifUpdate);
     window.addEventListener('ticket-deleted', handleNotifUpdate);
 
+    const handleWorkspaceRevoked = () => {
+      if (badgeRefreshTimerRef.current) clearTimeout(badgeRefreshTimerRef.current);
+      if (badgeAbortRef.current) badgeAbortRef.current.abort();
+      setUnreadCount(0);
+      setInboxCount(0);
+      setSlaBreachCount(0);
+      setPriorityIssuesCount(0);
+      setOpenTicketsCount(0);
+      setWorkspaceName('');
+      if (ws) safeCloseWebSocket(ws);
+      if (notifWs) safeCloseWebSocket(notifWs);
+    };
+    window.addEventListener('workspace-access-revoked', handleWorkspaceRevoked);
+
     return () => {
       window.removeEventListener('workspace-settings-updated', handleWorkspaceSettingsUpdated);
       window.removeEventListener('auth-user-updated', handleAuthUserUpdated);
@@ -248,6 +262,7 @@ export const DashboardLayout = () => {
       window.removeEventListener('ticket-created', handleNotifUpdate);
       window.removeEventListener('ticket-updated', handleNotifUpdate);
       window.removeEventListener('ticket-deleted', handleNotifUpdate);
+      window.removeEventListener('workspace-access-revoked', handleWorkspaceRevoked);
       if (taskToastTimerRef.current) clearTimeout(taskToastTimerRef.current);
       if (badgeRefreshTimerRef.current) clearTimeout(badgeRefreshTimerRef.current);
       if (badgeAbortRef.current) badgeAbortRef.current.abort();

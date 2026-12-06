@@ -25,6 +25,7 @@ from backend.app.core.config import settings
 from backend.app.database import get_db
 from backend.app.dependencies import get_current_active_user, oauth2_scheme, require_roles
 from backend.app.models import AuditLog, Membership, Organization, Project, ProjectMember, User, WorkspaceSetting
+from backend.app.services.membership_auth import resolve_user_membership_context
 from backend.app.services.rbac_metadata import build_rbac_metadata_payload
 from backend.app.utils.address_builder import (
     build_public_url,
@@ -124,11 +125,12 @@ def _serialize_workspace_settings(
     status_value: Optional[str] = None,
 ) -> Dict[str, Any]:
     updated = setting.updated_at or org.updated_at
+    logo_url = generate_org_logo_signed_url(org.id) if org.logo_path else None
     payload: Dict[str, Any] = {
         "organization_id": org.id,
         "name": org.name,
         "slug": org.slug,
-        "logo_path": build_public_url(org.logo_path),
+        "logo_path": logo_url,
         "industry": org.industry,
         "industry_other": org.industry_other,
         "size_range": org.size_range,
@@ -481,19 +483,32 @@ async def delete_workspace_logo(
 async def get_workspace_logo_file(
     org_id: str,
     sig: Optional[str] = None,
+    exp: Optional[int] = None,
     token: Optional[str] = None,
     bearer_token: Optional[str] = Depends(oauth2_scheme),
+    db: AsyncSession = Depends(get_db),
 ):
-    """Serve organization logo through a signed or tenant-authorized URL."""
+    """Serve organization logo through an expiring signed URL or active tenant-verified JWT."""
     authorized = False
-    if sig and verify_org_logo_signature(org_id, sig):
+    if sig and verify_org_logo_signature(org_id, sig, exp=exp):
         authorized = True
     elif bearer_token or token:
         chk_token = bearer_token or token
         try:
             payload = jwt.decode(chk_token, settings.JWT_SECRET, algorithms=[settings.ALGORITHM])
-            if payload.get("sub") and payload.get("org_id") == org_id:
-                authorized = True
+            uid = payload.get("sub")
+            if uid and payload.get("type", "access") == "access":
+                u_res = await db.execute(select(User).where(User.id == uid))
+                logo_user = u_res.scalars().first()
+                if logo_user:
+                    auth_ctx = await resolve_user_membership_context(
+                        logo_user,
+                        db=db,
+                        target_org_id=org_id,
+                        check_pending_invite=True,
+                    )
+                    if auth_ctx.authorized:
+                        authorized = True
         except Exception:
             authorized = False
 
@@ -675,11 +690,12 @@ async def get_appearance_settings(
 @router.patch("/appearance")
 async def update_appearance_settings(
     payload: Dict[str, Any],
-    current_user: User = Depends(get_current_active_user),
+    current_user: User = Depends(require_roles(["owner", "admin"])),
     db: AsyncSession = Depends(get_db)
 ) -> Dict[str, Any]:
-    """Update appearance and theme settings."""
-    setting = await _get_or_create_setting(current_user.organization_id, db)
+    """Update organization appearance and theme settings (Requires Admin or Owner role)."""
+    org_id = _require_org_id(current_user)
+    setting = await _get_or_create_setting(org_id, db)
     try:
         cfg = json.loads(setting.appearance_config or "{}")
     except Exception:
@@ -687,7 +703,18 @@ async def update_appearance_settings(
 
     cfg.update(payload)
     setting.appearance_config = json.dumps(cfg)
-    setting.updated_at = datetime.now(timezone.utc)
+    now = datetime.now(timezone.utc)
+    setting.updated_at = now
+    db.add(
+        AuditLog(
+            id=f"aud_{uuid.uuid4().hex[:8]}",
+            organization_id=org_id,
+            actor_id=current_user.id,
+            action="workspace_appearance_updated",
+            details="Updated workspace appearance preferences",
+            created_at=now,
+        )
+    )
     await db.commit()
     return {"status": "success", "config": cfg}
 
@@ -704,27 +731,22 @@ async def get_rbac_metadata(
     """
     org_id = _require_org_id(current_user)
 
-    # Verify active organization membership (never rely on stale User.role if suspended)
-    caller_mem_res = await db.execute(
-        select(Membership).where(
-            Membership.user_id == current_user.id,
-            Membership.organization_id == org_id,
-        )
+    # Verify active organization membership via shared helper (never rely on stale User.role if suspended)
+    auth_ctx = await resolve_user_membership_context(
+        current_user,
+        db=db,
+        target_org_id=org_id,
+        check_pending_invite=True,
     )
-    caller_memberships = caller_mem_res.scalars().all()
-    if caller_memberships:
-        active_caller_mem = next((m for m in caller_memberships if m.status == "active"), None)
-        if not active_caller_mem:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail={
-                    "code": "membership_suspended",
-                    "message": "Your organization membership is suspended or inactive.",
-                },
-            )
-        caller_role = (active_caller_mem.role or "member").strip().lower()
-    else:
-        caller_role = (current_user.role or "member").strip().lower()
+    if not auth_ctx.authorized:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "code": auth_ctx.reason_code or "membership_suspended",
+                "message": auth_ctx.reason_message or "Your organization membership is suspended or inactive.",
+            },
+        )
+    caller_role = auth_ctx.role or "member"
 
     org_res = await db.execute(select(Organization).where(Organization.id == org_id))
     org = org_res.scalars().first()

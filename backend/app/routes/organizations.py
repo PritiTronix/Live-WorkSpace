@@ -34,6 +34,7 @@ from backend.app.schemas import (
 )
 from backend.app.core.config import settings
 from backend.app.core.websockets import ws_manager
+from backend.app.services.membership_auth import resolve_user_membership_context
 
 router = APIRouter()
 
@@ -148,21 +149,8 @@ async def create_organization(
         )
 
     # 2. Prevent user who already has an active organization from creating another one (409 Conflict)
-    has_active_org = False
-    if current_user.organization_id:
-        has_active_org = True
-    elif current_user.memberships:
-        has_active_org = any(m.status == "active" for m in current_user.memberships)
-
-    if not has_active_org:
-        existing_active_m = await db.execute(
-            select(Membership.id).where(
-                Membership.user_id == current_user.id,
-                Membership.status == "active",
-            )
-        )
-        if existing_active_m.scalars().first():
-            has_active_org = True
+    auth_ctx = await resolve_user_membership_context(current_user, db=db, check_pending_invite=True)
+    has_active_org = bool(auth_ctx.authorized)
 
     if has_active_org:
         raise HTTPException(

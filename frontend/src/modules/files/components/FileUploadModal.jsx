@@ -100,6 +100,10 @@ export const FileUploadModal = ({ isOpen, onClose, onFileUploaded, projects = []
   };
 
   const handleUploadAll = async () => {
+    if (!selectedProject) {
+      setError('Please select a project before uploading.');
+      return;
+    }
     if (queue.length === 0) {
       setError('Please select at least one file to upload.');
       return;
@@ -245,10 +249,13 @@ export const FileUploadModal = ({ isOpen, onClose, onFileUploaded, projects = []
                 <div className="relative">
                   <select
                     value={selectedProject}
-                    onChange={(e) => setSelectedProject(e.target.value)}
+                    onChange={(e) => {
+                      setSelectedProject(e.target.value);
+                      if (e.target.value) setError(null);
+                    }}
                     className="w-full bg-canvas-lavender border border-border-subtle text-xs rounded-lg py-2 pl-3 pr-8 focus:ring-1 focus:ring-primary focus:outline-none appearance-none"
                   >
-                    <option value="">Auto-associate to primary project</option>
+                    <option value="">Select a project...</option>
                     {effectiveProjects.map((p) => (
                       <option key={p.id} value={p.id}>
                         {p.name}
@@ -300,7 +307,7 @@ export const FileUploadModal = ({ isOpen, onClose, onFileUploaded, projects = []
           <button
             type="button"
             onClick={handleUploadAll}
-            disabled={isUploading || queue.length === 0 || effectiveProjects.length === 0}
+            disabled={isUploading || queue.length === 0 || !selectedProject || effectiveProjects.length === 0}
             className="px-5 py-2.5 text-xs font-bold bg-btn-primary hover:bg-primary-hover text-on-primary rounded-lg transition shadow-sm flex items-center gap-1.5 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
           >
             <span className="material-symbols-outlined text-sm">file_upload</span>

@@ -66,22 +66,38 @@ def verify_avatar_signature(user_id: str, sig: str) -> bool:
     return hmac.compare_digest(sig, expected_sig)
 
 
-def generate_org_logo_signed_url(org_id: str, base_url: Optional[str] = None) -> str:
+def generate_org_logo_signed_url(
+    org_id: str,
+    base_url: Optional[str] = None,
+    ttl_seconds: int = 86400,
+) -> str:
     """
-    Generate signed logo URL for organization_id with HMAC signature and timestamp version.
-    Returns absolute URL when PUBLIC_API_BASE_URL is configured, else relative URL.
+    Generate expiring HMAC-signed logo URL for organization_id.
+    Binds org_id and expiration timestamp into the HMAC signature.
     """
-    sig = hmac.new(settings.SECRET_KEY.encode(), f"org_logo:{org_id}".encode(), hashlib.sha256).hexdigest()[:16]
-    timestamp = int(datetime.now(timezone.utc).timestamp())
-    rel_path = f"{settings.API_V1_PREFIX}/settings/workspace/logo/{org_id}?sig={sig}&v={timestamp}"
+    now_ts = int(datetime.now(timezone.utc).timestamp())
+    exp = now_ts + max(60, int(ttl_seconds))
+    sig = hmac.new(
+        settings.SECRET_KEY.encode(),
+        f"org_logo:{org_id}:{exp}".encode(),
+        hashlib.sha256,
+    ).hexdigest()[:16]
+    rel_path = f"{settings.API_V1_PREFIX}/settings/workspace/logo/{org_id}?sig={sig}&exp={exp}&v={now_ts}"
     return build_public_url(rel_path, base_url=base_url)
 
 
-def verify_org_logo_signature(org_id: str, sig: str) -> bool:
-    """Verify HMAC signature for organization logo access."""
-    if not sig:
+def verify_org_logo_signature(org_id: str, sig: str, exp: Optional[int] = None) -> bool:
+    """Verify HMAC signature and expiration timestamp for organization logo access."""
+    if not sig or exp is None:
         return False
-    expected_sig = hmac.new(settings.SECRET_KEY.encode(), f"org_logo:{org_id}".encode(), hashlib.sha256).hexdigest()[:16]
+    now_ts = int(datetime.now(timezone.utc).timestamp())
+    if int(exp) < now_ts:
+        return False
+    expected_sig = hmac.new(
+        settings.SECRET_KEY.encode(),
+        f"org_logo:{org_id}:{int(exp)}".encode(),
+        hashlib.sha256,
+    ).hexdigest()[:16]
     return hmac.compare_digest(sig, expected_sig)
 
 

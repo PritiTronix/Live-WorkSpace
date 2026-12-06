@@ -46,7 +46,8 @@ from backend.app.services.metrics import (
     get_open_tickets_count,
     get_work_in_progress_count,
 )
-from backend.app.core.websockets import ws_manager, authenticate_ws
+from backend.app.core.websockets import ws_manager, authenticate_ws, revalidate_ws_membership
+from backend.app.services.project_auth import get_accessible_project_ids
 from backend.app.services.workforce import get_organization_workforce_data
 
 router = APIRouter()
@@ -274,10 +275,20 @@ async def get_dashboard_filters(
             depts.append(d.title())
     depts.sort()
 
-    # 2. Real active projects
+    # 2. Real accessible active projects
+    accessible_project_ids = await get_accessible_project_ids(
+        db,
+        current_user,
+        organization_id=org_id,
+        allow_org_admin=False,
+    )
     proj_res = await db.execute(
         select(Project.id, Project.name, Project.key, Project.color)
-        .where(Project.organization_id == org_id, Project.is_archived.is_(False))
+        .where(
+            Project.organization_id == org_id,
+            Project.id.in_(accessible_project_ids),
+            Project.is_archived.is_(False),
+        )
         .order_by(Project.name.asc())
     )
     projects = [
@@ -338,20 +349,33 @@ async def get_dashboard_metrics(
     month_start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
     today_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
     today_end = today_start + timedelta(days=1)
+    accessible_project_ids = await get_accessible_project_ids(
+        db,
+        current_user,
+        organization_id=org_id,
+        allow_org_admin=False,
+    )
 
     # 1. Projects count & monthly growth in a single query
     proj_q = select(
         func.count(Project.id).label("total"),
         func.count(case((Project.created_at >= month_start, 1))).label("this_month"),
-    ).where(Project.organization_id == org_id, Project.is_archived.is_(False))
+    ).where(
+        Project.organization_id == org_id,
+        Project.id.in_(accessible_project_ids),
+        Project.is_archived.is_(False),
+    )
     if eff_project_id:
         proj_q = proj_q.where(Project.id == eff_project_id)
     proj_row = (await db.execute(proj_q)).one()
     total_projects = int(proj_row.total or 0)
     projects_this_month = int(proj_row.this_month or 0)
 
-    # 2. Load filtered tasks for the organization in one query
-    tasks_q = select(Task).where(Task.organization_id == org_id)
+    # 2. Load filtered tasks for accessible projects in the organization
+    tasks_q = select(Task).where(
+        Task.organization_id == org_id,
+        or_(Task.project_id.is_(None), Task.project_id.in_(accessible_project_ids)),
+    )
     if eff_project_id:
         tasks_q = tasks_q.where(Task.project_id == eff_project_id)
     if period_start:
@@ -377,8 +401,15 @@ async def get_dashboard_metrics(
             if today_start <= due_dt <= today_end:
                 my_tasks_due_today += 1
 
-    # 3. Load filtered tickets scoped to organization in one query
-    tickets_q = select(Ticket).join(Ticket.project).where(Project.organization_id == org_id)
+    # 3. Load filtered tickets scoped to accessible projects in organization
+    tickets_q = (
+        select(Ticket)
+        .join(Ticket.project)
+        .where(
+            Project.organization_id == org_id,
+            Ticket.project_id.in_(accessible_project_ids),
+        )
+    )
     if eff_project_id:
         tickets_q = tickets_q.where(Ticket.project_id == eff_project_id)
     if period_start:
@@ -473,8 +504,17 @@ async def get_tasks_breakdown(
     now = datetime.now(timezone.utc)
     period_start = _get_period_start(period, now)
     org_id = current_user.organization_id
+    accessible_project_ids = await get_accessible_project_ids(
+        db,
+        current_user,
+        organization_id=org_id,
+        allow_org_admin=False,
+    )
 
-    tasks_q = select(Task.status).where(Task.organization_id == org_id)
+    tasks_q = select(Task.status).where(
+        Task.organization_id == org_id,
+        or_(Task.project_id.is_(None), Task.project_id.in_(accessible_project_ids)),
+    )
     if eff_project_id:
         tasks_q = tasks_q.where(Task.project_id == eff_project_id)
     if period_start:
@@ -523,12 +563,19 @@ async def get_tickets_severity(
     period_start = _get_period_start(period, now)
     twenty_four_hours_ago = now - timedelta(hours=24)
     org_id = current_user.organization_id
+    accessible_project_ids = await get_accessible_project_ids(
+        db,
+        current_user,
+        organization_id=org_id,
+        allow_org_admin=False,
+    )
 
     tickets_q = (
         select(Ticket)
         .join(Ticket.project)
         .where(
             Project.organization_id == org_id,
+            Ticket.project_id.in_(accessible_project_ids),
             func.lower(Ticket.status).in_(OPEN_TICKET_STATUSES),
         )
     )
@@ -586,8 +633,21 @@ async def get_sla_performance(
     now = datetime.now(timezone.utc)
     period_start = _get_period_start(period, now)
     org_id = current_user.organization_id
+    accessible_project_ids = await get_accessible_project_ids(
+        db,
+        current_user,
+        organization_id=org_id,
+        allow_org_admin=False,
+    )
 
-    tickets_q = select(Ticket).join(Ticket.project).where(Project.organization_id == org_id)
+    tickets_q = (
+        select(Ticket)
+        .join(Ticket.project)
+        .where(
+            Project.organization_id == org_id,
+            Ticket.project_id.in_(accessible_project_ids),
+        )
+    )
     if eff_project_id:
         tickets_q = tickets_q.where(Ticket.project_id == eff_project_id)
     if period_start:
@@ -719,10 +779,21 @@ async def get_project_progress(
     now = datetime.now(timezone.utc)
     today = now.date()
 
+    accessible_project_ids = await get_accessible_project_ids(
+        db,
+        current_user,
+        organization_id=org_id,
+        allow_org_admin=False,
+    )
+
     query = (
         select(Project)
         .options(selectinload(Project.tasks), selectinload(Project.members))
-        .where(Project.organization_id == org_id, Project.is_archived.is_(False))
+        .where(
+            Project.organization_id == org_id,
+            Project.id.in_(accessible_project_ids),
+            Project.is_archived.is_(False),
+        )
     )
     if eff_project_id:
         query = query.where(Project.id == eff_project_id)
@@ -800,12 +871,19 @@ async def get_team_workload(
     now = datetime.now(timezone.utc)
     period_start = _get_period_start(period, now)
 
+    accessible_project_ids = await get_accessible_project_ids(
+        db,
+        current_user,
+        organization_id=org_id,
+        allow_org_admin=False,
+    )
     wf_data = await get_organization_workforce_data(
         db,
         organization_id=org_id,
         department=eff_department,
         project_id=eff_project_id,
         period_start=period_start,
+        accessible_project_ids=accessible_project_ids,
     )
 
     workloads = []
@@ -846,6 +924,12 @@ async def get_priority_tickets(
     now = datetime.now(timezone.utc)
     period_start = _get_period_start(period, now)
     org_id = current_user.organization_id
+    accessible_project_ids = await get_accessible_project_ids(
+        db,
+        current_user,
+        organization_id=org_id,
+        allow_org_admin=False,
+    )
 
     query = (
         select(Ticket)
@@ -853,6 +937,7 @@ async def get_priority_tickets(
         .join(Ticket.project)
         .where(
             Project.organization_id == org_id,
+            Ticket.project_id.in_(accessible_project_ids),
             func.lower(Ticket.status).in_(OPEN_TICKET_STATUSES),
             Ticket.severity.in_(["blocker", "critical", "major"]),
         )
@@ -943,12 +1028,21 @@ async def get_activity_timeline(
     eff_department = _normalize_filter_val(department or team)
     now = datetime.now(timezone.utc)
     period_start = _get_period_start(period, now)
+    accessible_project_ids = await get_accessible_project_ids(
+        db,
+        current_user,
+        organization_id=org_id,
+        allow_org_admin=False,
+    )
 
     query = (
         select(ProjectActivity)
         .options(selectinload(ProjectActivity.actor), selectinload(ProjectActivity.project))
         .join(ProjectActivity.project)
-        .where(Project.organization_id == org_id)
+        .where(
+            Project.organization_id == org_id,
+            ProjectActivity.project_id.in_(accessible_project_ids),
+        )
     )
     if eff_project_id:
         query = query.where(ProjectActivity.project_id == eff_project_id)
@@ -1090,20 +1184,30 @@ async def export_workspace_summary(
     eff_project_id = _normalize_filter_val(project_id or project)
     eff_department = _normalize_filter_val(department or team)
     period_start = _get_period_start(period, now_utc)
+    accessible_project_ids = await get_accessible_project_ids(
+        db,
+        current_user,
+        organization_id=org_id,
+        allow_org_admin=False,
+    )
 
     filter_desc = []
     if eff_project_id:
-        proj_obj = await db.get(Project, eff_project_id)
-        filter_desc.append(f"Project: {proj_obj.name if proj_obj else eff_project_id}")
+        proj_obj = await db.get(Project, eff_project_id) if eff_project_id in accessible_project_ids else None
+        filter_desc.append(f"Project: {proj_obj.name if proj_obj else 'Unauthorized'}")
     if eff_department:
         filter_desc.append(f"Department: {eff_department}")
     if period:
         filter_desc.append(f"Period: {period}")
     active_filters_str = ", ".join(filter_desc) if filter_desc else "All Data (No filters applied)"
 
-    # 4. Aggregations (SAME queries and figures as dashboard)
+    # 4. Aggregations (SAME queries and figures as dashboard, restricted-project isolated)
     # Projects
-    proj_q = select(Project).where(Project.organization_id == org_id, Project.is_archived.is_(False))
+    proj_q = select(Project).where(
+        Project.organization_id == org_id,
+        Project.id.in_(accessible_project_ids),
+        Project.is_archived.is_(False),
+    )
     if eff_project_id:
         proj_q = proj_q.where(Project.id == eff_project_id)
     proj_res = await db.execute(proj_q.order_by(Project.name.asc()))
@@ -1111,7 +1215,10 @@ async def export_workspace_summary(
     total_projects = len(active_projects)
 
     # Tasks
-    tasks_q = select(Task).where(Task.organization_id == org_id)
+    tasks_q = select(Task).where(
+        Task.organization_id == org_id,
+        or_(Task.project_id.is_(None), Task.project_id.in_(accessible_project_ids)),
+    )
     if eff_project_id:
         tasks_q = tasks_q.where(Task.project_id == eff_project_id)
     if period_start:
@@ -1123,8 +1230,14 @@ async def export_workspace_summary(
         )
     task_res = await db.execute(tasks_q)
     tasks = task_res.scalars().all()
-    total_tasks = await get_total_tasks_count(db, org_id, eff_project_id, period_start, eff_department)
-    tasks_completion_rate = await get_tasks_completion_percentage(db, org_id, eff_project_id, period_start, eff_department)
+    total_tasks = await get_total_tasks_count(
+        db, org_id, eff_project_id, period_start, eff_department,
+        accessible_project_ids=accessible_project_ids,
+    )
+    tasks_completion_rate = await get_tasks_completion_percentage(
+        db, org_id, eff_project_id, period_start, eff_department,
+        accessible_project_ids=accessible_project_ids,
+    )
     completion_rate_str = f"{tasks_completion_rate}%" if tasks_completion_rate is not None else "—"
 
     # Tasks by status
@@ -1134,10 +1247,20 @@ async def export_workspace_summary(
     todo_tasks = sum(1 for t in tasks if (t.status or "").lower() in ("todo", "to_do"))
 
     # My tasks
-    my_tasks = await get_my_tasks_count(db, current_user.id, org_id, eff_project_id, period_start, eff_department)
+    my_tasks = await get_my_tasks_count(
+        db, current_user.id, org_id, eff_project_id, period_start, eff_department,
+        accessible_project_ids=accessible_project_ids,
+    )
 
-    # Tickets scoped to org
-    tickets_q = select(Ticket).join(Ticket.project).where(Project.organization_id == org_id)
+    # Tickets scoped to org & accessible projects
+    tickets_q = (
+        select(Ticket)
+        .join(Ticket.project)
+        .where(
+            Project.organization_id == org_id,
+            Ticket.project_id.in_(accessible_project_ids),
+        )
+    )
     if eff_project_id:
         tickets_q = tickets_q.where(Ticket.project_id == eff_project_id)
     if period_start:
@@ -1150,8 +1273,14 @@ async def export_workspace_summary(
     t_res = await db.execute(tickets_q)
     tickets = t_res.scalars().all()
 
-    open_tickets = await get_open_tickets_count(db, org_id, eff_project_id, period_start, eff_department)
-    wip_tickets = await get_work_in_progress_count(db, org_id, eff_project_id, period_start, eff_department)
+    open_tickets = await get_open_tickets_count(
+        db, org_id, eff_project_id, period_start, eff_department,
+        accessible_project_ids=accessible_project_ids,
+    )
+    wip_tickets = await get_work_in_progress_count(
+        db, org_id, eff_project_id, period_start, eff_department,
+        accessible_project_ids=accessible_project_ids,
+    )
     work_in_progress = wip_tickets
     on_hold = sum(1 for t in tickets if (t.status or "").lower() == "on_hold")
 
@@ -1657,6 +1786,8 @@ async def dashboard_websocket_endpoint(
                 msg = json.loads(raw_data)
                 ev = (msg.get("event") or msg.get("type") or "").lower()
                 if ev in ("heartbeat", "ping"):
+                    if not await revalidate_ws_membership(websocket, user.id, target_ws, db):
+                        break
                     await websocket.send_text(json.dumps({"type": "PONG", "event": "pong", "timestamp": now.isoformat()}))
                 elif ev in ("presence", "set_presence"):
                     new_pres = (msg.get("presence") or msg.get("status") or "").lower()

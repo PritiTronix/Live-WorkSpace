@@ -18,6 +18,11 @@ from backend.app.routes.projects import update_project
 
 
 @pytest.fixture
+def anyio_backend():
+    return "asyncio"
+
+
+@pytest.fixture
 def now_utc():
     return datetime.now(timezone.utc)
 
@@ -123,7 +128,7 @@ def sample_project(org_id, project_lead_user, now_utc):
     return proj
 
 
-@pytest.mark.asyncio
+@pytest.mark.anyio
 async def test_regular_member_cannot_edit_project_settings(regular_member_user, sample_project):
     """A regular member who is not the project lead must receive 403 Forbidden."""
     db_mock = AsyncMock()
@@ -145,7 +150,7 @@ async def test_regular_member_cannot_edit_project_settings(regular_member_user, 
     assert "project lead, organization admin, or owner" in exc_info.value.detail.lower()
 
 
-@pytest.mark.asyncio
+@pytest.mark.anyio
 async def test_project_lead_can_edit_project_settings(project_lead_user, sample_project):
     """Project lead is explicitly authorized to edit project settings."""
     db_mock = AsyncMock()
@@ -166,7 +171,7 @@ async def test_project_lead_can_edit_project_settings(project_lead_user, sample_
     assert db_mock.commit.called
 
 
-@pytest.mark.asyncio
+@pytest.mark.anyio
 async def test_org_admin_can_edit_project_settings(org_admin_user, sample_project):
     """Organization Admin is authorized to edit project settings."""
     db_mock = AsyncMock()
@@ -187,7 +192,7 @@ async def test_org_admin_can_edit_project_settings(org_admin_user, sample_projec
     assert db_mock.commit.called
 
 
-@pytest.mark.asyncio
+@pytest.mark.anyio
 async def test_org_owner_can_edit_project_settings(org_owner_user, sample_project):
     """Organization Owner is authorized to edit project settings."""
     db_mock = AsyncMock()
@@ -208,7 +213,7 @@ async def test_org_owner_can_edit_project_settings(org_owner_user, sample_projec
     assert db_mock.commit.called
 
 
-@pytest.mark.asyncio
+@pytest.mark.anyio
 async def test_project_scoped_to_caller_organization(other_org_user):
     """Accessing a project from another organization returns 404 because query filters by organization_id."""
     db_mock = AsyncMock()

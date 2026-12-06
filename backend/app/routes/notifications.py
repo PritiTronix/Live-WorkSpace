@@ -12,14 +12,15 @@ from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Query, WebSocket, WebSocketDisconnect, status
 from pydantic import BaseModel
-from sqlalchemy import select, func, desc, update
+from sqlalchemy import select, func, desc, update, or_
 from sqlalchemy.orm import selectinload
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.app.database import get_db
 from backend.app.dependencies import get_current_active_user
 from backend.app.models import Notification, User, Membership, Ticket, Project, Task, Discussion
-from backend.app.core.websockets import ws_manager, authenticate_ws
+from backend.app.core.websockets import ws_manager, authenticate_ws, revalidate_ws_membership
+from backend.app.services.project_auth import get_accessible_project_ids
 
 router = APIRouter()
 
@@ -320,6 +321,13 @@ async def list_notifications(
         for u in u_res.scalars().all():
             user_name_map[u.id] = u.display_name or u.full_name or u.email
 
+    accessible_project_ids = await get_accessible_project_ids(
+        db,
+        current_user,
+        organization_id=user_org_id,
+        allow_org_admin=False,
+    )
+
     ticket_map = {}
     if ticket_ids:
         t_res = await db.execute(
@@ -328,6 +336,7 @@ async def list_notifications(
             .where(
                 Ticket.id.in_(ticket_ids),
                 Project.organization_id == user_org_id,
+                Ticket.project_id.in_(accessible_project_ids),
             )
         )
         for tid, tnum in t_res.all():
@@ -341,6 +350,7 @@ async def list_notifications(
             .where(
                 Task.id.in_(task_ids),
                 Task.organization_id == user_org_id,
+                or_(Task.project_id.is_(None), Task.project_id.in_(accessible_project_ids)),
             )
         )
         for tkid, tknum in tk_res.all():
@@ -355,6 +365,7 @@ async def list_notifications(
             .where(
                 Discussion.id.in_(discussion_ids),
                 Project.organization_id == user_org_id,
+                Discussion.project_id.in_(accessible_project_ids),
             )
         )
         for did, dtitle in d_res.all():
@@ -551,6 +562,8 @@ async def notifications_ws(
                 msg = json.loads(raw_data)
                 ev = (msg.get("event") or msg.get("type") or "").lower()
                 if ev in ("heartbeat", "ping"):
+                    if not await revalidate_ws_membership(websocket, user.id, user_org_id, db):
+                        break
                     await websocket.send_text(json.dumps({"event": "pong", "timestamp": now.isoformat()}))
                 elif ev in ("presence", "set_presence"):
                     new_pres = (msg.get("presence") or msg.get("status") or "").lower()

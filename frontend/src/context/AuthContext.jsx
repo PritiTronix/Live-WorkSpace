@@ -17,11 +17,13 @@ export const AuthProvider = ({ children }) => {
     isAuthenticated: false,
     user: null,
     hasPendingJoinRequest: false,
+    revocationNotice: null,
     error: null,
   });
 
   const isMountedRef = useRef(true);
   const autoRetryCountRef = useRef(0);
+  const lastRevocationSyncRef = useRef(0);
 
   /**
    * Refreshes user session from backend GET /auth/me.
@@ -67,13 +69,21 @@ export const AuthProvider = ({ children }) => {
 
       if (isMountedRef.current) {
         autoRetryCountRef.current = 0;
-        setAuthState({
+        const revokedReason = user?.access_revoked_reason || null;
+        setAuthState((prev) => ({
           isLoading: false,
           isAuthenticated: true,
           user,
           hasPendingJoinRequest: hasPending,
+          revocationNotice:
+            revokedReason && revokedReason !== 'organization_required'
+              ? prev.revocationNotice || {
+                  code: revokedReason,
+                  message: 'Your access to the selected organization is suspended or inactive.',
+                }
+              : null,
           error: null,
-        });
+        }));
       }
       return user;
     } catch (err) {
@@ -88,6 +98,7 @@ export const AuthProvider = ({ children }) => {
             isAuthenticated: false,
             user: null,
             hasPendingJoinRequest: false,
+            revocationNotice: null,
             error: null,
           });
         }
@@ -125,22 +136,78 @@ export const AuthProvider = ({ children }) => {
         isAuthenticated: false,
         user: null,
         hasPendingJoinRequest: false,
+        revocationNotice: null,
         error: null,
       });
     }
   }, []);
 
+  const switchOrganization = useCallback(async (organizationId) => {
+    const data = await authService.switchOrganization(organizationId);
+    if (data?.user && isMountedRef.current) {
+      setAuthState((prev) => ({
+        ...prev,
+        isLoading: false,
+        isAuthenticated: true,
+        user: data.user,
+        revocationNotice: null,
+        error: null,
+      }));
+    }
+    return data;
+  }, []);
+
   useEffect(() => {
     isMountedRef.current = true;
     refreshUser();
+
+    const handleWorkspaceRevoked = (event) => {
+      const detail = event?.detail || {};
+      const now = Date.now();
+      if (isMountedRef.current) {
+        setAuthState((prev) => ({
+          ...prev,
+          revocationNotice:
+            detail?.code && detail.code !== 'organization_required'
+              ? {
+                  code: detail.code,
+                  message:
+                    detail.message ||
+                    'Your workspace access has been suspended or revoked.',
+                }
+              : prev.revocationNotice,
+          user: prev.user
+            ? {
+                ...prev.user,
+                organization_id: null,
+                organization: null,
+                organization_required: true,
+                access_revoked_reason: detail?.code || prev.user.access_revoked_reason,
+                memberships:
+                  Array.isArray(detail?.activeOrganizations) && detail.activeOrganizations.length > 0
+                    ? detail.activeOrganizations
+                    : prev.user.memberships,
+              }
+            : prev.user,
+        }));
+      }
+      if (now - lastRevocationSyncRef.current >= 2000) {
+        lastRevocationSyncRef.current = now;
+        refreshUser({ force: true, silent: true });
+      }
+    };
+
+    window.addEventListener('workspace-access-revoked', handleWorkspaceRevoked);
     return () => {
       isMountedRef.current = false;
+      window.removeEventListener('workspace-access-revoked', handleWorkspaceRevoked);
     };
   }, [refreshUser]);
 
   const value = {
     ...authState,
     refreshUser,
+    switchOrganization,
     retry: () => {
       autoRetryCountRef.current = 0;
       return refreshUser({ force: true });

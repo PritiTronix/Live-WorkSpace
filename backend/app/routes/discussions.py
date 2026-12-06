@@ -14,6 +14,14 @@ from sqlalchemy.orm import selectinload
 from sqlalchemy.ext.asyncio import AsyncSession
 from backend.app.core.config import settings
 from backend.app.core.websockets import ws_manager
+from backend.app.services.membership_auth import get_authorized_org_ids_sync
+from backend.app.services.project_auth import (
+    accessible_project_filter as central_accessible_project_filter,
+    broadcast_project_ws,
+    get_restricted_project_authorized_user_ids,
+    is_project_accessible as central_is_project_accessible,
+    is_restricted_project,
+)
 from backend.app.database import get_db
 from backend.app.dependencies import get_current_active_user
 from backend.app.models import (
@@ -84,10 +92,7 @@ def _extract_tags(title: Optional[str], content: Optional[str]) -> List[str]:
 
 
 def _active_org_ids(current_user: User) -> Set[str]:
-    org_ids = {m.organization_id for m in (current_user.memberships or []) if m.status == "active"}
-    if current_user.organization_id:
-        org_ids.add(current_user.organization_id)
-    return org_ids
+    return get_authorized_org_ids_sync(current_user)
 
 
 def _is_org_privileged(current_user: User) -> bool:
@@ -103,39 +108,11 @@ def _is_authorized_org(project: Optional[Project], current_user: User) -> bool:
 
 
 async def _can_access_project(project: Optional[Project], current_user: User, db: AsyncSession) -> bool:
-    if not _is_authorized_org(project, current_user):
-        return False
-    if (project.visibility or "organization").lower() != "restricted":
-        return True
-    if _is_org_privileged(current_user) or project.lead_id == current_user.id:
-        return True
-    mem_res = await db.execute(
-        select(ProjectMember.id).where(
-            ProjectMember.project_id == project.id,
-            ProjectMember.user_id == current_user.id,
-        )
-    )
-    return mem_res.scalars().first() is not None
+    return await central_is_project_accessible(db, project, current_user, allow_org_admin=True)
 
 
 def _accessible_project_filter(current_user: User):
-    org_id = current_user.organization_id
-    base = [Project.organization_id == org_id] if org_id else [Project.organization_id.in_(_active_org_ids(current_user))]
-    if not _is_org_privileged(current_user):
-        base.append(
-            or_(
-                Project.visibility != "restricted",
-                Project.visibility.is_(None),
-                Project.lead_id == current_user.id,
-                exists(
-                    select(ProjectMember.id).where(
-                        ProjectMember.project_id == Project.id,
-                        ProjectMember.user_id == current_user.id,
-                    )
-                ),
-            )
-        )
-    return base
+    return central_accessible_project_filter(current_user, allow_org_admin=True)
 
 
 async def _get_authorized_discussion(
@@ -753,16 +730,19 @@ async def create_discussion(
 
     await db.commit()
 
-    await ws_manager.broadcast(
+    await broadcast_project_ws(
+        db,
+        target_project,
         org_id,
-        "discussion_created",
-        {
+        event_type="discussion_created",
+        data={
             "discussion_id": new_disc.id,
             "project_id": new_disc.project_id,
             "category": new_disc.category,
             "is_pinned": new_disc.is_pinned,
             "organization_id": org_id,
         },
+        include_admins=True,
     )
     await broadcast_notification_events(ws_notif_events)
 
@@ -825,16 +805,19 @@ async def update_discussion(
 
     await db.commit()
 
-    await ws_manager.broadcast(
+    await broadcast_project_ws(
+        db,
+        disc.project,
         org_id,
-        "discussion_updated",
-        {
+        event_type="discussion_updated",
+        data={
             "discussion_id": disc.id,
             "project_id": disc.project_id,
             "category": disc.category,
             "is_pinned": disc.is_pinned,
             "organization_id": org_id,
         },
+        include_admins=True,
     )
 
     refreshed = await _get_authorized_discussion(disc.id, current_user, db, with_details=True)
@@ -875,6 +858,11 @@ async def delete_discussion(
 
     disc_title = disc.title
     proj_id = disc.project_id
+    precomputed_recipients = (
+        await get_restricted_project_authorized_user_ids(db, disc.project, include_admins=True)
+        if is_restricted_project(disc.project)
+        else None
+    )
     await db.delete(disc)
     db.add(
         AuditLog(
@@ -886,14 +874,17 @@ async def delete_discussion(
     )
     await db.commit()
 
-    await ws_manager.broadcast(
+    await broadcast_project_ws(
+        db,
+        None,
         org_id,
-        "discussion_deleted",
-        {
+        event_type="discussion_deleted",
+        data={
             "discussion_id": discussion_id,
             "project_id": proj_id,
             "organization_id": org_id,
         },
+        precomputed_user_ids=precomputed_recipients,
     )
 
     return {"success": True, "id": discussion_id}
@@ -940,14 +931,17 @@ async def toggle_discussion_reaction(
     summary = _build_reaction_summary(disc.reactions, current_user.id, user_map)
     summary_serialized = {k: v.model_dump() for k, v in summary.items()}
 
-    await ws_manager.broadcast(
+    await broadcast_project_ws(
+        db,
+        disc.project,
         org_id,
-        "discussion_reaction_updated",
-        {
+        event_type="discussion_reaction_updated",
+        data={
             "discussion_id": disc.id,
             "project_id": disc.project_id,
             "organization_id": org_id,
         },
+        include_admins=True,
     )
 
     return {
@@ -1062,15 +1056,18 @@ async def add_comment_to_discussion(
 
     await db.commit()
 
-    await ws_manager.broadcast(
+    await broadcast_project_ws(
+        db,
+        disc.project,
         org_id,
-        "discussion_comment_added",
-        {
+        event_type="discussion_comment_added",
+        data={
             "discussion_id": disc.id,
             "comment_id": new_comment.id,
             "project_id": disc.project_id,
             "organization_id": org_id,
         },
+        include_admins=True,
     )
     await broadcast_notification_events(ws_notif_events)
 
@@ -1124,14 +1121,17 @@ async def update_discussion_comment(
     await db.commit()
 
     org_id = disc.project.organization_id
-    await ws_manager.broadcast(
+    await broadcast_project_ws(
+        db,
+        disc.project,
         org_id,
-        "discussion_comment_updated",
-        {
+        event_type="discussion_comment_updated",
+        data={
             "discussion_id": disc.id,
             "comment_id": comment.id,
             "organization_id": org_id,
         },
+        include_admins=True,
     )
     return comment
 
@@ -1177,14 +1177,17 @@ async def delete_discussion_comment(
     await db.delete(comment)
     await db.commit()
 
-    await ws_manager.broadcast(
+    await broadcast_project_ws(
+        db,
+        disc.project,
         org_id,
-        "discussion_comment_deleted",
-        {
+        event_type="discussion_comment_deleted",
+        data={
             "discussion_id": disc.id,
             "comment_id": comment_id,
             "organization_id": org_id,
         },
+        include_admins=True,
     )
     return {"success": True, "id": comment_id}
 

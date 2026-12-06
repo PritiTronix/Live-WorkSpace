@@ -28,7 +28,13 @@ from backend.app.schemas import (
     OperationalVelocity, ActiveOperationalQueue, QueueItem, OrganizationSummary, UserMembershipRead
 )
 from backend.app.core.websockets import ws_manager
-from backend.app.utils.address_builder import generate_avatar_signed_url, verify_avatar_signature, build_public_url
+from backend.app.services.membership_auth import resolve_user_membership_context
+from backend.app.utils.address_builder import (
+    generate_avatar_signed_url,
+    verify_avatar_signature,
+    build_public_url,
+    generate_org_logo_signed_url,
+)
 from backend.app.utils.image_validation import validate_image_signature
 from backend.app.services.workforce import (
     get_organization_workforce_data,
@@ -74,50 +80,51 @@ async def build_user_profile_response(user: User, db: AsyncSession) -> UserRead:
     quarter_label = f"Q{quarter} {now.year}"
     quarter_start = datetime(now.year, 3 * quarter - 2, 1, tzinfo=timezone.utc)
 
+    auth_ctx = await resolve_user_membership_context(user, db=db, check_pending_invite=True)
+    effective_org_id = auth_ctx.organization_id if auth_ctx.authorized else None
+    effective_role = auth_ctx.role if auth_ctx.authorized else "member"
+
     # 1. Organization info
     org_summary = None
-    if user.organization_id:
-        org_res = await db.execute(select(Organization).where(Organization.id == user.organization_id))
+    if effective_org_id:
+        org_res = await db.execute(select(Organization).where(Organization.id == effective_org_id))
         org = org_res.scalars().first()
         if org:
             org_summary = OrganizationSummary(
                 id=org.id,
                 name=org.name,
                 slug=getattr(org, "slug", None),
-                logo_path=getattr(org, "logo_path", None),
+                logo_path=generate_org_logo_signed_url(org.id) if getattr(org, "logo_path", None) else None,
                 plan=getattr(org, "plan", None),
                 industry=getattr(org, "industry", None),
                 industry_other=getattr(org, "industry_other", None),
             )
 
     # 1b. Active Memberships
-    m_res = await db.execute(
-        select(Membership)
-        .options(selectinload(Membership.organization))
-        .where(Membership.user_id == user.id, Membership.status == "active")
-    )
-    memberships = m_res.scalars().all()
     user_memberships = [
         UserMembershipRead(
-            id=m.organization_id,
-            name=m.organization.name if m.organization else "",
-            role=m.role,
-            plan=m.organization.plan if m.organization else None,
+            id=org_item["id"],
+            name=org_item["name"],
+            role=org_item["role"],
+            plan=org_item.get("plan"),
         )
-        for m in memberships
+        for org_item in auth_ctx.active_organizations
     ]
-    org_required = len(user_memberships) == 0
+    org_required = not auth_ctx.authorized
 
-    # 2. Operational Velocity (assigned or resolved by user in current quarter)
-    tk_res = await db.execute(
-        select(Ticket)
-        .join(Project, Ticket.project_id == Project.id)
-        .where(
-            Ticket.assignee_id == user.id,
-            Project.organization_id == user.organization_id
+    # 2. Operational Velocity (assigned or resolved by user in current quarter within authorized org)
+    if effective_org_id:
+        tk_res = await db.execute(
+            select(Ticket)
+            .join(Project, Ticket.project_id == Project.id)
+            .where(
+                Ticket.assignee_id == user.id,
+                Project.organization_id == effective_org_id
+            )
         )
-    )
-    user_tickets = tk_res.scalars().all()
+        user_tickets = tk_res.scalars().all()
+    else:
+        user_tickets = []
 
     # Resolved in current quarter
     resolved_in_q = [
@@ -185,25 +192,28 @@ async def build_user_profile_response(user: User, db: AsyncSession) -> UserRead:
     open_tickets = [t for t in user_tickets if (t.status or "").lower() not in ("resolved", "closed")]
     high_priority_tickets = [t for t in open_tickets if (t.severity or "").lower() in ("blocker", "critical")]
 
-    # Tasks assigned to user
-    task_res = await db.execute(
-        select(Task).where(
-            Task.assignee_id == user.id,
-            Task.organization_id == user.organization_id
+    # Tasks & RCAs assigned to user within authorized organization
+    if effective_org_id:
+        task_res = await db.execute(
+            select(Task).where(
+                Task.assignee_id == user.id,
+                Task.organization_id == effective_org_id
+            )
         )
-    )
-    user_tasks = task_res.scalars().all()
-    open_tasks = [t for t in user_tasks if (t.status or "").lower() not in ("done", "cancelled")]
+        user_tasks = task_res.scalars().all()
+        open_tasks = [t for t in user_tasks if (t.status or "").lower() not in ("done", "cancelled")]
 
-    # RCAs authored by user or in review
-    rca_res = await db.execute(
-        select(RCARecord).where(
-            RCARecord.author_id == user.id,
-            RCARecord.organization_id == user.organization_id
+        rca_res = await db.execute(
+            select(RCARecord).where(
+                RCARecord.author_id == user.id,
+                RCARecord.organization_id == effective_org_id
+            )
         )
-    )
-    user_rcas = rca_res.scalars().all()
-    active_rcas = [r for r in user_rcas if (r.status or "").lower() in ("draft", "under_review")]
+        user_rcas = rca_res.scalars().all()
+        active_rcas = [r for r in user_rcas if (r.status or "").lower() in ("draft", "under_review")]
+    else:
+        open_tasks = []
+        active_rcas = []
 
     # Top items across queue
     top_items: List[QueueItem] = []
@@ -256,7 +266,7 @@ async def build_user_profile_response(user: User, db: AsyncSession) -> UserRead:
         full_name=user.full_name,
         display_name=user.display_name,
         is_active=user.is_active,
-        role=user.role,
+        role=effective_role,
         title=user.title,
         avatar_url=user.avatar_url,
         department=user.department,
@@ -267,8 +277,10 @@ async def build_user_profile_response(user: User, db: AsyncSession) -> UserRead:
         timezone=user.timezone,
         last_active_at=user.last_active_at,
         on_call_role=user.on_call_role,
-        organization_id=user.organization_id,
+        organization_id=effective_org_id,
         organization_required=org_required,
+        membership_status=auth_ctx.membership_status,
+        access_revoked_reason=None if auth_ctx.authorized else auth_ctx.reason_code,
         memberships=user_memberships,
         created_at=user.created_at,
         operational_velocity=op_velocity,
@@ -573,23 +585,21 @@ async def _verify_caller_org_admin_or_owner(current_user: User, db: AsyncSession
             detail={"code": "organization_required", "message": "User has no associated organization workspace."},
         )
 
-    mem_res = await db.execute(
-        select(Membership).where(
-            Membership.user_id == current_user.id,
-            Membership.organization_id == org_id,
-        )
+    auth_ctx = await resolve_user_membership_context(
+        current_user,
+        db=db,
+        target_org_id=org_id,
+        check_pending_invite=True,
     )
-    memberships = mem_res.scalars().all()
-    if memberships:
-        active_mem = next((m for m in memberships if m.status == "active"), None)
-        if not active_mem:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail={"code": "membership_suspended", "message": "Your organization membership is suspended or inactive."},
-            )
-        caller_role = (active_mem.role or "member").strip().lower()
-    else:
-        caller_role = (current_user.role or "member").strip().lower()
+    if not auth_ctx.authorized:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "code": auth_ctx.reason_code or "membership_suspended",
+                "message": auth_ctx.reason_message or "Your organization membership is suspended or inactive.",
+            },
+        )
+    caller_role = auth_ctx.role or "member"
 
     if caller_role not in ("owner", "admin"):
         raise HTTPException(
@@ -1285,26 +1295,33 @@ async def update_member_role(
     if current_user.id == target_user.id and caller_role != "owner":
         raise HTTPException(status_code=403, detail="Self-escalation of roles is forbidden")
 
-    # Prevent demoting the last owner
+    # Prevent demoting the last owner (lock active owner memberships to guard against concurrent races)
     if old_role == "owner" and new_role != "owner":
-        owner_count_res = await db.execute(
-            select(func.count(Membership.id)).where(
+        other_owner_mem_res = await db.execute(
+            select(Membership.id)
+            .where(
                 Membership.organization_id == org_id,
                 Membership.role == "owner",
-                Membership.status == "active"
+                Membership.status == "active",
+                Membership.user_id != target_user.id,
             )
+            .with_for_update()
         )
-        owner_count = owner_count_res.scalar() or 0
-        if owner_count <= 1:
-            u_owner_res = await db.execute(
-                select(func.count(User.id)).where(
+        other_active_owners = other_owner_mem_res.scalars().all()
+        if len(other_active_owners) == 0:
+            # Also check legacy owners without Membership rows excluding target_user
+            other_legacy_res = await db.execute(
+                select(User.id).where(
                     User.organization_id == org_id,
                     User.role == "owner",
-                    User.is_active.is_(True)
+                    User.is_active.is_(True),
+                    User.id != target_user.id,
+                    ~User.id.in_(
+                        select(Membership.user_id).where(Membership.organization_id == org_id)
+                    ),
                 )
             )
-            u_count = u_owner_res.scalar() or 0
-            if max(owner_count, u_count) <= 1:
+            if len(other_legacy_res.scalars().all()) == 0:
                 raise HTTPException(status_code=400, detail="Cannot demote the last organization owner")
 
     if target_membership:

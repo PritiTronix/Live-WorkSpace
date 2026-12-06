@@ -18,6 +18,11 @@ from backend.app.database import get_db
 from backend.app.dependencies import get_current_active_user, require_roles
 from backend.app.models import Ticket, Project, RCARecord, User
 from backend.app.core.websockets import ws_manager
+from backend.app.services.project_auth import (
+    accessible_project_filter,
+    broadcast_project_ws,
+    is_project_accessible,
+)
 
 router = APIRouter()
 
@@ -114,11 +119,16 @@ async def list_rca_records(
     current_user: User = Depends(get_current_active_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """List all Root Cause Analysis documents within user's organization."""
+    """List all Root Cause Analysis documents within accessible projects of user's organization."""
     query = (
         select(RCARecord)
         .options(selectinload(RCARecord.ticket))
-        .where(RCARecord.organization_id == current_user.organization_id)
+        .join(RCARecord.ticket)
+        .join(Ticket.project)
+        .where(
+            RCARecord.organization_id == current_user.organization_id,
+            *accessible_project_filter(current_user, allow_org_admin=False),
+        )
         .order_by(desc(RCARecord.created_at))
     )
     res = await db.execute(query)
@@ -135,7 +145,7 @@ async def get_rca_record(
     """Get a single RCA record by ID."""
     query = (
         select(RCARecord)
-        .options(selectinload(RCARecord.ticket))
+        .options(selectinload(RCARecord.ticket).selectinload(Ticket.project))
         .where(
             and_(
                 RCARecord.id == rca_id,
@@ -145,7 +155,11 @@ async def get_rca_record(
     )
     res = await db.execute(query)
     record = res.scalars().first()
-    if not record:
+    if (
+        not record
+        or not record.ticket
+        or not await is_project_accessible(db, record.ticket.project, current_user, allow_org_admin=False)
+    ):
         raise HTTPException(status_code=404, detail="RCA record not found")
     return _format_rca_record(record)
 
@@ -164,7 +178,7 @@ async def create_rca_record(
         .where(Ticket.id == payload.ticket_id)
     )
     ticket = t_res.scalars().first()
-    if not ticket or not ticket.project or ticket.project.organization_id != current_user.organization_id:
+    if not ticket or not await is_project_accessible(db, ticket.project, current_user, allow_org_admin=False):
         raise HTTPException(status_code=404, detail="Referenced ticket not found in your organization")
 
     # Check if RCA record already exists for ticket
@@ -198,9 +212,11 @@ async def create_rca_record(
 
     await db.commit()
     await db.refresh(rca)
-    await ws_manager.broadcast_to_workspace(
+    await broadcast_project_ws(
+        db,
+        ticket.project,
         current_user.organization_id,
-        {"event": "rca_updated", "ticket_id": payload.ticket_id, "rca_id": rca.id},
+        payload={"event": "rca_updated", "ticket_id": payload.ticket_id, "rca_id": rca.id},
     )
     return _format_rca_record(rca, ticket_number=ticket.ticket_number)
 
@@ -214,11 +230,15 @@ async def approve_rca_record(
     """Sign off and approve formal RCA (Requires Lead, Admin, or Owner)."""
     res = await db.execute(
         select(RCARecord)
-        .options(selectinload(RCARecord.ticket))
+        .options(selectinload(RCARecord.ticket).selectinload(Ticket.project))
         .where(RCARecord.id == rca_id, RCARecord.organization_id == current_user.organization_id)
     )
     rca = res.scalars().first()
-    if not rca:
+    if (
+        not rca
+        or not rca.ticket
+        or not await is_project_accessible(db, rca.ticket.project, current_user, allow_org_admin=False)
+    ):
         raise HTTPException(status_code=404, detail="RCA record not found")
 
     rca.status = "approved"
@@ -226,9 +246,11 @@ async def approve_rca_record(
     rca.approved_at = datetime.now(timezone.utc)
     rca.updated_at = rca.approved_at
     await db.commit()
-    await ws_manager.broadcast_to_workspace(
+    await broadcast_project_ws(
+        db,
+        rca.ticket.project,
         current_user.organization_id,
-        {"event": "rca_updated", "ticket_id": rca.ticket_id, "rca_id": rca.id},
+        payload={"event": "rca_updated", "ticket_id": rca.ticket_id, "rca_id": rca.id},
     )
     return _format_rca_record(rca)
 
@@ -250,7 +272,7 @@ async def get_ticket_rca(
         .where(Ticket.id == ticket_id)
     )
     ticket = res.scalars().first()
-    if not ticket or not ticket.project or ticket.project.organization_id != current_user.organization_id:
+    if not ticket or not await is_project_accessible(db, ticket.project, current_user, allow_org_admin=False):
         raise HTTPException(status_code=404, detail="Ticket not found")
 
     return RCAResponse(
@@ -278,7 +300,7 @@ async def submit_ticket_rca(
         .where(Ticket.id == ticket_id)
     )
     ticket = res.scalars().first()
-    if not ticket or not ticket.project or ticket.project.organization_id != current_user.organization_id:
+    if not ticket or not await is_project_accessible(db, ticket.project, current_user, allow_org_admin=False):
         raise HTTPException(status_code=404, detail="Ticket not found")
 
     ticket.rca_trigger = payload.rca_trigger.strip()
@@ -289,9 +311,11 @@ async def submit_ticket_rca(
 
     await db.commit()
     await db.refresh(ticket)
-    await ws_manager.broadcast_to_workspace(
+    await broadcast_project_ws(
+        db,
+        ticket.project,
         current_user.organization_id,
-        {"event": "rca_updated", "ticket_id": ticket.id},
+        payload={"event": "rca_updated", "ticket_id": ticket.id},
     )
 
     return RCAResponse(

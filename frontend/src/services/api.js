@@ -5,6 +5,34 @@ export { resolveApiUrl };
 
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || 'http://localhost:8000/api/v1';
 
+export const MEMBERSHIP_REVOCATION_CODES = new Set([
+  'membership_suspended',
+  'membership_revoked',
+  'membership_pending',
+  'invitation_pending',
+  'organization_required',
+]);
+
+let lastRevocationDispatchAt = 0;
+
+export const clearWorkspaceAuthCache = () => {
+  inFlightMePromise = null;
+  if (typeof window !== 'undefined') {
+    localStorage.removeItem('user');
+  }
+};
+
+export const notifyWorkspaceAccessRevoked = (payload = {}) => {
+  clearWorkspaceAuthCache();
+  if (typeof window === 'undefined') return;
+  const now = Date.now();
+  if (now - lastRevocationDispatchAt < 1000) {
+    return;
+  }
+  lastRevocationDispatchAt = now;
+  window.dispatchEvent(new CustomEvent('workspace-access-revoked', { detail: payload }));
+};
+
 export const apiClient = axios.create({
   baseURL: API_BASE_URL,
   headers: {
@@ -95,9 +123,25 @@ apiClient.interceptors.response.use(
       error.retryAfter = retryAfter;
     }
 
-    // Treat 403 whose error code is 'organization_required' by redirecting to /onboarding
-    if (status === 403 && errorCode === 'organization_required') {
+    // Clear cached workspace data and notify AuthContext + WebSockets when membership/org access is revoked
+    if (status === 403 && MEMBERSHIP_REVOCATION_CODES.has(errorCode)) {
+      const activeOrgs =
+        data?.detail?.active_organizations ||
+        data?.error?.active_organizations ||
+        [];
+      const message =
+        data?.detail?.message ||
+        data?.error?.message ||
+        'Your access to this workspace is no longer active.';
+
+      notifyWorkspaceAccessRevoked({
+        code: errorCode,
+        message,
+        activeOrganizations: activeOrgs,
+      });
+
       if (
+        errorCode === 'organization_required' &&
         typeof window !== 'undefined' &&
         !window.location.pathname.startsWith('/onboarding') &&
         !window.location.pathname.startsWith('/auth')
@@ -397,6 +441,25 @@ export const authService = {
     localStorage.removeItem('access_token');
     localStorage.removeItem('refresh_token');
     localStorage.removeItem('user');
+  },
+  switchOrganization: async (organizationId) => {
+    inFlightMePromise = null;
+    const response = await apiClient.post('/auth/switch-organization', {
+      organization_id: organizationId,
+    });
+    if (response.data?.access_token) {
+      localStorage.setItem('access_token', response.data.access_token);
+    }
+    if (response.data?.refresh_token) {
+      localStorage.setItem('refresh_token', response.data.refresh_token);
+    }
+    if (response.data?.user) {
+      localStorage.setItem('user', JSON.stringify(response.data.user));
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('auth-user-updated', { detail: response.data.user }));
+      }
+    }
+    return response.data;
   },
 };
 
@@ -802,6 +865,19 @@ export const connectDashboardWebSocket = (onMessage, onError, onStatusChange) =>
         if (isDisposed || currentWs !== socket) return;
         try {
           const data = JSON.parse(event.data);
+          if (data?.event === 'workspace_access_revoked') {
+            isDisposed = true;
+            clearTimers();
+            onStatusChange?.('offline');
+            try {
+              socket.close(1000, 'Workspace access revoked');
+            } catch (_) {}
+            notifyWorkspaceAccessRevoked({
+              code: data?.data?.code || 'membership_suspended',
+              message: 'Your workspace access has been suspended or revoked.',
+            });
+            return;
+          }
           if (onMessage) onMessage(data);
         } catch (err) {
           console.error('WebSocket parse error:', err);
@@ -822,7 +898,18 @@ export const connectDashboardWebSocket = (onMessage, onError, onStatusChange) =>
         if (isDisposed || currentWs !== socket) return;
         if (closeEvent?.code === 1008) {
           // Authentication / tenant policy failure — do not spin reconnect loop
+          isDisposed = true;
           onStatusChange?.('offline');
+          if (
+            closeEvent?.reason &&
+            closeEvent.reason !== 'Invalid or expired token' &&
+            closeEvent.reason !== 'Invalid token claims'
+          ) {
+            notifyWorkspaceAccessRevoked({
+              code: closeEvent.reason,
+              message: 'Your workspace access has been suspended or revoked.',
+            });
+          }
           return;
         }
         scheduleReconnect();
@@ -834,6 +921,10 @@ export const connectDashboardWebSocket = (onMessage, onError, onStatusChange) =>
     }
   };
 
+  const handleRevoked = () => {
+    controller.close(1000, 'Workspace access revoked');
+  };
+
   const controller = {
     get readyState() {
       return currentWs ? currentWs.readyState : WebSocket.CLOSED;
@@ -841,6 +932,9 @@ export const connectDashboardWebSocket = (onMessage, onError, onStatusChange) =>
     close(code = 1000, reason = 'Normal component unmount') {
       isDisposed = true;
       clearTimers();
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('workspace-access-revoked', handleRevoked);
+      }
       if (currentWs) {
         try {
           if (currentWs.readyState === WebSocket.OPEN) {
@@ -869,9 +963,15 @@ export const connectDashboardWebSocket = (onMessage, onError, onStatusChange) =>
     _dispose() {
       isDisposed = true;
       clearTimers();
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('workspace-access-revoked', handleRevoked);
+      }
     },
   };
 
+  if (typeof window !== 'undefined') {
+    window.addEventListener('workspace-access-revoked', handleRevoked);
+  }
   connect();
   return controller;
 };
@@ -913,6 +1013,14 @@ export const connectNotificationsWebSocket = (onMessage, onError, onStatusChange
 
   let isDisposed = false;
   let ws = null;
+  const handleRevoked = () => {
+    isDisposed = true;
+    if (onStatusChange) onStatusChange('closed');
+    if (ws) safeCloseWebSocket(ws);
+  };
+  if (typeof window !== 'undefined') {
+    window.addEventListener('workspace-access-revoked', handleRevoked);
+  }
 
   try {
     ws = new WebSocket(wsUrl);
@@ -931,6 +1039,16 @@ export const connectNotificationsWebSocket = (onMessage, onError, onStatusChange
       if (isDisposed) return;
       try {
         const data = JSON.parse(event.data);
+        if (data?.event === 'workspace_access_revoked') {
+          isDisposed = true;
+          if (onStatusChange) onStatusChange('closed');
+          safeCloseWebSocket(ws);
+          notifyWorkspaceAccessRevoked({
+            code: data?.data?.code || 'membership_suspended',
+            message: 'Your workspace access has been suspended or revoked.',
+          });
+          return;
+        }
         if (onMessage) onMessage(data);
       } catch (err) {
         console.error('Notifications WS parse error:', err);
@@ -944,13 +1062,25 @@ export const connectNotificationsWebSocket = (onMessage, onError, onStatusChange
       else console.warn('Notifications WebSocket error:', err);
     };
 
-    ws.onclose = () => {
+    ws.onclose = (closeEvent) => {
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('workspace-access-revoked', handleRevoked);
+      }
       if (isDisposed) return;
       if (onStatusChange) onStatusChange('closed');
+      if (closeEvent?.code === 1008 && closeEvent?.reason && !closeEvent.reason.includes('token')) {
+        notifyWorkspaceAccessRevoked({
+          code: closeEvent.reason,
+          message: 'Your workspace access has been suspended or revoked.',
+        });
+      }
     };
 
     ws._dispose = () => {
       isDisposed = true;
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('workspace-access-revoked', handleRevoked);
+      }
     };
 
     return ws;
