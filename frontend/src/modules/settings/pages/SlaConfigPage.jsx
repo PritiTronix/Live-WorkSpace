@@ -33,10 +33,11 @@ import {
   AlertCircle
 } from 'lucide-react';
 import { settingsService } from '../../../services/settingsService';
-import { authService, getApiErrorMessage } from '../../../services/api';
+import { authService, connectNotificationsWebSocket, getApiErrorMessage } from '../../../services/api';
 import AuthContext from '../../../context/AuthContext';
 import WorkspaceSettingsSection from '../components/WorkspaceSettingsSection';
 import { RolesPermissionsSection } from '../../roles-permissions';
+import { MemberManagementSection } from '../../members';
 
 const TIMEZONE_OPTIONS = [
   'UTC',
@@ -300,6 +301,8 @@ export const SlaConfigPage = ({ initialTab = 'sla' }) => {
       setActiveTab('workspace');
     } else if (location.pathname.includes('/settings/roles')) {
       setActiveTab('roles');
+    } else if (location.pathname.includes('/settings/members')) {
+      setActiveTab('members');
     } else if (location.pathname.includes('/notifications')) {
       setActiveTab('notifications');
     } else if (location.pathname.includes('/appearance')) {
@@ -351,6 +354,42 @@ export const SlaConfigPage = ({ initialTab = 'sla' }) => {
   useEffect(() => {
     fetchRbacMetadata();
   }, [fetchRbacMetadata, currentUser?.organization_id]);
+
+  // Synchronize RBAC role counts and user privileges across role-change events and WebSocket updates
+  useEffect(() => {
+    const handleMemberRoleUpdated = (e) => {
+      fetchRbacMetadata();
+      if (e?.detail?.userId && e.detail.userId === currentUser?.id) {
+        authContext?.refreshUser?.();
+      }
+    };
+    window.addEventListener('member-role-updated', handleMemberRoleUpdated);
+
+    let ws = null;
+    try {
+      ws = connectNotificationsWebSocket((event) => {
+        if (event?.event === 'member_role_updated' || event?.type === 'member_role_updated') {
+          fetchRbacMetadata();
+          if (event.data?.user_id && event.data.user_id === currentUser?.id) {
+            authContext?.refreshUser?.();
+          }
+        }
+      });
+    } catch {
+      // Ignore WS initialization errors in settings view
+    }
+
+    return () => {
+      window.removeEventListener('member-role-updated', handleMemberRoleUpdated);
+      if (ws) {
+        try {
+          ws.close();
+        } catch {
+          // Ignore close errors
+        }
+      }
+    };
+  }, [fetchRbacMetadata, currentUser?.id, authContext]);
 
   useEffect(() => {
     const fetchData = async () => {
@@ -828,8 +867,12 @@ export const SlaConfigPage = ({ initialTab = 'sla' }) => {
               <span>Roles &amp; Permissions</span>
             </button>
             <button
-              onClick={() => handleTabSwitch('members', '/workspace/members')}
-              className="px-4 py-2.5 min-h-[44px] rounded-lg text-sm font-medium transition-all flex items-center gap-2 text-[#5C5C70] dark:text-[#a0a0b8] hover:bg-[#F5F4FC] dark:hover:bg-[#23243d] cursor-pointer"
+              onClick={() => handleTabSwitch('members', '/workspace/settings/members')}
+              className={`px-4 py-2.5 min-h-[44px] rounded-lg text-sm font-medium transition-all flex items-center gap-2 cursor-pointer ${
+                activeTab === 'members'
+                  ? 'bg-[#eeecff] dark:bg-[#2e2f41] text-[#6040F0] font-bold shadow-xs'
+                  : 'text-[#5C5C70] dark:text-[#a0a0b8] hover:bg-[#F5F4FC] dark:hover:bg-[#23243d]'
+              }`}
             >
               <Users className="w-4 h-4" />
               <span>Member Management</span>
@@ -905,6 +948,18 @@ export const SlaConfigPage = ({ initialTab = 'sla' }) => {
           loading={rbacLoading}
           loadError={rbacLoadError}
           onRetryLoad={fetchRbacMetadata}
+        />
+
+        {/* SECTION 0C: Member Management */}
+        <MemberManagementSection
+          isActive={activeTab === 'members' || activeTab === 'all'}
+          currentUser={currentUser}
+          rbacData={rbacData}
+          onMembersOrRolesChanged={() => {
+            fetchRbacMetadata();
+            authContext?.refreshUser?.();
+          }}
+          onNotify={triggerToast}
         />
 
         {/* SECTION 1: SLA Configuration Settings */}

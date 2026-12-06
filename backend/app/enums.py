@@ -28,7 +28,10 @@ class AccountState(str, Enum):
 class MembershipRole(str, Enum):
     owner = "owner"
     admin = "admin"
+    manager = "manager"
+    lead = "lead"
     member = "member"
+    viewer = "viewer"
 
 
 class MembershipStatus(str, Enum):

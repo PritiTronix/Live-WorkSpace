@@ -290,9 +290,19 @@ async def test_rbac_metadata_roles_matrix_and_org_isolation(rbac_env):
     creator_gov = caps_by_id["tickets_creator_governance"]
     assert creator_gov["roles"]["owner"]["status"] == "allowed"
     assert creator_gov["roles"]["manager"]["status"] == "conditional"
-    assert "non-creator" in creator_gov["roles"]["manager"]["condition"].lower()
+    assert "originally created" in creator_gov["roles"]["manager"]["condition"].lower()
     assert creator_gov["roles"]["lead"]["status"] == "conditional"
     assert creator_gov["roles"]["member"]["status"] == "not_allowed"
+
+    # Lead cannot assign roles and customer payload omits internal diagnostic notes
+    assert data_a["assignable_roles"] == []
+    assert "role_identifier_notes" not in data_a
+
+    # Owner receives all 6 canonical assignable roles
+    res_owner_a = await client.get("/api/v1/settings/rbac", headers=headers["owner_a"])
+    assert res_owner_a.status_code == 200
+    owner_assignable_ids = [r["id"] for r in res_owner_a.json()["assignable_roles"]]
+    assert owner_assignable_ids == ["owner", "admin", "manager", "lead", "member", "viewer"]
 
     # Org B sees only Org B data (strict tenant isolation)
     res_b = await client.get("/api/v1/settings/rbac", headers=headers["owner_b"])

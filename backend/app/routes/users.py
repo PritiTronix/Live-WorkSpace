@@ -20,7 +20,7 @@ from backend.app.database import get_db
 from backend.app.dependencies import get_current_active_user, get_current_user_id, require_roles, oauth2_scheme
 from backend.app.core.security import verify_password, get_password_hash
 from backend.app.models import (
-    User, Ticket, Task, ProjectMember, Project, UserInvitation,
+    AuditLog, User, Ticket, Task, ProjectMember, Project, UserInvitation,
     ProjectActivity, Organization, RCARecord, Membership
 )
 from backend.app.schemas import (
@@ -561,6 +561,44 @@ async def change_password(
     return {"success": True, "message": "Password credentials updated successfully"}
 
 
+async def _verify_caller_org_admin_or_owner(current_user: User, db: AsyncSession) -> tuple[str, str]:
+    """
+    Verify caller belongs to an active organization and holds Owner or Admin authority
+    via active Membership (never falling back to stale User.role when membership is suspended).
+    """
+    org_id = current_user.organization_id
+    if not org_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={"code": "organization_required", "message": "User has no associated organization workspace."},
+        )
+
+    mem_res = await db.execute(
+        select(Membership).where(
+            Membership.user_id == current_user.id,
+            Membership.organization_id == org_id,
+        )
+    )
+    memberships = mem_res.scalars().all()
+    if memberships:
+        active_mem = next((m for m in memberships if m.status == "active"), None)
+        if not active_mem:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail={"code": "membership_suspended", "message": "Your organization membership is suspended or inactive."},
+            )
+        caller_role = (active_mem.role or "member").strip().lower()
+    else:
+        caller_role = (current_user.role or "member").strip().lower()
+
+    if caller_role not in ("owner", "admin"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Operation requires Owner or Administrator permissions in this organization.",
+        )
+    return org_id, caller_role
+
+
 @router.post("/invite")
 async def invite_member(
     payload: UserInviteRequest,
@@ -572,9 +610,26 @@ async def invite_member(
     Protected by RBAC: only owner and admin can invite members.
     Generates single-use cryptographically secure invitation token and sets tenant organization.
     """
+    org_id, caller_role = await _verify_caller_org_admin_or_owner(current_user, db)
+    invite_role = (payload.role or "member").strip().lower()
+    allowed_invite_roles = {
+        "owner", "admin", "manager", "lead", "member", "viewer",
+        "employee", "developer", "project_manager",
+    }
+    if invite_role not in allowed_invite_roles:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Invalid invitation role '{payload.role}'.",
+        )
+    if invite_role == "owner" and caller_role != "owner":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only workspace owners can invite members with the Owner role.",
+        )
+
     email_clean = str(payload.email).lower().strip()
     u_res = await db.execute(
-        select(User).where(User.email == email_clean, User.organization_id == current_user.organization_id)
+        select(User).where(User.email == email_clean, User.organization_id == org_id)
     )
     existing_user = u_res.scalars().first()
 
@@ -585,8 +640,8 @@ async def invite_member(
     # Record secure invitation in database
     invitation = UserInvitation(
         email=email_clean,
-        organization_id=current_user.organization_id,
-        role=payload.role.lower(),
+        organization_id=org_id,
+        role=invite_role,
         token=invitation_token,
         invited_by_id=current_user.id,
         status="pending",
@@ -603,11 +658,11 @@ async def invite_member(
             email=email_clean,
             hashed_password=get_password_hash(temp_random_secret),
             full_name=derived_name,
-            role=payload.role.lower(),
+            role=invite_role,
             department="Engineering",
             is_active=True,
             email_verified=False,
-            organization_id=current_user.organization_id,
+            organization_id=org_id,
             created_at=now,
         )
         db.add(new_user)
@@ -1156,12 +1211,15 @@ async def update_member_role(
 ):
     """
     Update a team member's role with strict RBAC rules:
-    - Caller must be 'owner' or 'admin'.
-    - Self-escalation is blocked (admin cannot promote themselves to owner, nor change their own role to owner).
-    - Only an 'owner' can assign the 'owner' role.
+    - Caller must have an active Owner or Admin membership in the organization.
+    - Target user must belong actively to the same organization.
+    - Self-escalation is blocked (admin cannot change their own role or promote themselves).
+    - Only an 'owner' can assign the 'owner' role or modify an existing owner's role.
     - Demoting the last active owner of the organization is strictly forbidden.
-    - An audit activity log entry is written.
+    - An AuditLog record is written and a workspace WebSocket event is broadcast.
     """
+    org_id, caller_role = await _verify_caller_org_admin_or_owner(current_user, db)
+
     new_role = (payload.role or "").strip().lower()
     valid_roles = {"owner", "admin", "manager", "lead", "developer", "member", "viewer", "employee"}
     if new_role not in valid_roles:
@@ -1170,16 +1228,15 @@ async def update_member_role(
             detail=f"Invalid role '{payload.role}'. Must be one of: {', '.join(sorted(valid_roles))}"
         )
 
-    # Fetch target user in same organization (via active membership or users.organization_id)
+    # Fetch target user in same organization (via Membership or legacy User.organization_id)
     u_res = await db.execute(
         select(User).where(
             User.id == user_id,
             or_(
-                User.organization_id == current_user.organization_id,
+                User.organization_id == org_id,
                 User.id.in_(
                     select(Membership.user_id).where(
-                        Membership.organization_id == current_user.organization_id,
-                        Membership.status == "active"
+                        Membership.organization_id == org_id,
                     )
                 )
             )
@@ -1189,32 +1246,50 @@ async def update_member_role(
     if not target_user:
         raise HTTPException(status_code=404, detail="User not found in this organization")
 
-    caller_role = (current_user.role or "").lower()
+    # Verify target membership status in this organization
+    m_all_res = await db.execute(
+        select(Membership).where(
+            Membership.user_id == target_user.id,
+            Membership.organization_id == org_id,
+        )
+    )
+    target_memberships = m_all_res.scalars().all()
+    if target_memberships:
+        target_membership = next((m for m in target_memberships if m.status == "active"), None)
+        if not target_membership:
+            raise HTTPException(
+                status_code=400,
+                detail="Cannot update role for a suspended or inactive organization membership.",
+            )
+        old_role = (target_membership.role or "member").strip().lower()
+    else:
+        if target_user.organization_id != org_id:
+            raise HTTPException(status_code=404, detail="User not found in this organization")
+        target_membership = None
+        old_role = (target_user.role or "member").strip().lower()
 
-    # Disallow non-owners from promoting anyone to owner
+    if not target_user.is_active:
+        raise HTTPException(
+            status_code=400,
+            detail="Cannot update role for an inactive user account.",
+        )
+
+    # Disallow non-owners from promoting anyone to owner or modifying an existing owner's role
     if new_role == "owner" and caller_role != "owner":
         raise HTTPException(status_code=403, detail="Only workspace owners can promote members to owner")
+
+    if old_role == "owner" and caller_role != "owner":
+        raise HTTPException(status_code=403, detail="Only workspace owners can modify an owner's role")
 
     # Disallow self-escalation / self role changes by admin
     if current_user.id == target_user.id and caller_role != "owner":
         raise HTTPException(status_code=403, detail="Self-escalation of roles is forbidden")
 
-    # Check effective old role in organization
-    m_check = await db.execute(
-        select(Membership).where(
-            Membership.user_id == target_user.id,
-            Membership.organization_id == current_user.organization_id,
-            Membership.status == "active"
-        )
-    )
-    target_membership = m_check.scalars().first()
-    old_role = (target_membership.role if target_membership else target_user.role or "").lower()
-
     # Prevent demoting the last owner
     if old_role == "owner" and new_role != "owner":
         owner_count_res = await db.execute(
             select(func.count(Membership.id)).where(
-                Membership.organization_id == current_user.organization_id,
+                Membership.organization_id == org_id,
                 Membership.role == "owner",
                 Membership.status == "active"
             )
@@ -1223,7 +1298,7 @@ async def update_member_role(
         if owner_count <= 1:
             u_owner_res = await db.execute(
                 select(func.count(User.id)).where(
-                    User.organization_id == current_user.organization_id,
+                    User.organization_id == org_id,
                     User.role == "owner",
                     User.is_active.is_(True)
                 )
@@ -1232,19 +1307,36 @@ async def update_member_role(
             if max(owner_count, u_count) <= 1:
                 raise HTTPException(status_code=400, detail="Cannot demote the last organization owner")
 
-    target_user.role = new_role
     if target_membership:
         target_membership.role = new_role
+    if target_user.organization_id == org_id:
+        target_user.role = new_role
+
+    now = datetime.now(timezone.utc)
 
     # Audit logging
     logger.info(
-        "AUDIT: Member role changed. Target user: %s, Old role: %s, New role: %s, Actor: %s (%s)",
-        target_user.id, old_role, new_role, current_user.id, current_user.email
+        "AUDIT: Member role changed. Target user: %s, Org: %s, Old role: %s, New role: %s, Actor: %s (%s)",
+        target_user.id, org_id, old_role, new_role, current_user.id, current_user.email
+    )
+
+    db.add(
+        AuditLog(
+            id=f"aud_{uuid.uuid4().hex[:8]}",
+            organization_id=org_id,
+            actor_id=current_user.id,
+            action="member_role_updated",
+            details=(
+                f"Role changed for {target_user.full_name} ({target_user.email}) "
+                f"from '{old_role}' to '{new_role}'"
+            ),
+            created_at=now,
+        )
     )
 
     # If there is a project in the organization, record ProjectActivity
     p_res = await db.execute(
-        select(Project.id).where(Project.organization_id == current_user.organization_id).limit(1)
+        select(Project.id).where(Project.organization_id == org_id).limit(1)
     )
     proj_id = p_res.scalars().first()
     if proj_id:
@@ -1263,13 +1355,27 @@ async def update_member_role(
     await db.commit()
     await db.refresh(target_user)
 
+    await ws_manager.broadcast(
+        org_id,
+        "member_role_updated",
+        {
+            "user_id": target_user.id,
+            "old_role": old_role,
+            "new_role": new_role,
+            "actor_id": current_user.id,
+            "updated_at": now.isoformat(),
+        },
+    )
+
     return {
         "success": True,
         "message": f"Updated role to {new_role}",
+        "previous_role": old_role,
+        "updated_role": new_role,
         "user": {
             "id": target_user.id,
             "full_name": target_user.full_name,
             "email": target_user.email,
-            "role": target_user.role,
+            "role": new_role,
         }
     }

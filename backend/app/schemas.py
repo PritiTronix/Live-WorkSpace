@@ -253,7 +253,7 @@ class UserChangePassword(BaseSchema):
 
 class UserInviteRequest(BaseSchema):
     email: EmailStr
-    role: str = "employee"
+    role: str = "member"
     project_id: Optional[str] = None
     note: Optional[str] = None
 

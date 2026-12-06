@@ -17,9 +17,9 @@ import {
 } from 'lucide-react';
 import {
   filterPermissionCategories,
-  formatRoleBadgeLabel,
   getPermissionStatusMeta,
 } from '../utils/rbacHelpers';
+import { getOrgRoleMeta } from '../constants/roleDefinitions';
 
 const PermissionStatusPill = ({ status }) => {
   const meta = getPermissionStatusMeta(status);
@@ -46,12 +46,10 @@ export const RolesPermissionsSection = ({
   const [selectedCategoryId, setSelectedCategoryId] = useState('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [expandedCapabilityIds, setExpandedCapabilityIds] = useState({});
-  const [showIdentifierNotes, setShowIdentifierNotes] = useState(false);
 
   const orgRoles = rbacData?.organization_roles || [];
   const projectRoles = rbacData?.project_roles || [];
   const categories = rbacData?.permission_categories || [];
-  const identifierNotes = rbacData?.role_identifier_notes || [];
 
   const visibleRoleColumns = useMemo(() => {
     if (selectedRoleId === 'all') return orgRoles;
@@ -93,7 +91,7 @@ export const RolesPermissionsSection = ({
             Roles &amp; Permissions
           </h2>
           <p className="text-sm text-[#5C5C70] dark:text-[#a0a0b8] mt-1">
-            Read-only overview of backend-enforced organization roles, project roles, and conditional access rules
+            Overview of workspace roles, project-level access roles, and conditional governance policies
             {rbacData?.organization_name ? ` for ${rbacData.organization_name}` : ''}.
           </p>
         </div>
@@ -101,15 +99,15 @@ export const RolesPermissionsSection = ({
         <div className="flex flex-wrap items-center gap-2 self-start">
           {rbacData?.caller_role && (
             <span className="px-3 py-1.5 rounded-lg bg-[#F5F4FC] dark:bg-[#242542] text-xs font-semibold text-[#5C5C70] dark:text-[#cabeff]">
-              Your Active Role:{' '}
+              Your Role:{' '}
               <strong className="text-[#6040F0] dark:text-white">
-                {formatRoleBadgeLabel(rbacData.caller_role)}
+                {getOrgRoleMeta(rbacData.caller_role, orgRoles).label}
               </strong>
             </span>
           )}
           <div className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#eeecff] dark:bg-[#2e2f41] text-[#6040F0] dark:text-[#cabeff] text-xs font-bold">
             <Lock className="w-3.5 h-3.5" />
-            <span>Read-Only System Policy</span>
+            <span>Managed Access Policy</span>
           </div>
         </div>
       </div>
@@ -219,9 +217,13 @@ export const RolesPermissionsSection = ({
                               : 'bg-white dark:bg-[#1a1b32] text-[#5C5C70] dark:text-[#a0a0b8] border border-[#E5E5EF] dark:border-[#2e2f41]'
                           }`}
                         >
-                          {role.tier} • Rank {role.hierarchy_rank}
+                          {role.tier}
                         </span>
-                        <span className="text-[11px] font-mono text-[#9C9CA9]">{role.id}</span>
+                        {isSelected && (
+                          <span className="text-[11px] font-semibold text-[#6040F0] dark:text-[#cabeff]">
+                            Filtered
+                          </span>
+                        )}
                       </div>
 
                       <h4 className="text-base font-bold text-[#141529] dark:text-white">
@@ -239,11 +241,9 @@ export const RolesPermissionsSection = ({
                           {role.member_count} Assigned {role.member_count === 1 ? 'Member' : 'Members'}
                         </span>
                       </span>
-                      {role.aliases?.length > 0 && (
-                        <span className="text-[11px] text-[#9C9CA9]">
-                          Includes: {role.aliases.join(', ')}
-                        </span>
-                      )}
+                      <span className="text-[11px] text-[#9C9CA9]">
+                        {isSelected ? 'Click to show all' : 'Filter matrix'}
+                      </span>
                     </div>
                   </button>
                 );
@@ -261,7 +261,7 @@ export const RolesPermissionsSection = ({
                 </h3>
               </div>
               <span className="text-xs text-[#9C9CA9]">
-                Scoped per project via <code className="font-mono">project_members</code> &amp; <code className="font-mono">project.lead_id</code>
+                Applies specifically within assigned projects
               </span>
             </div>
 
@@ -276,7 +276,6 @@ export const RolesPermissionsSection = ({
                       <span className="text-xs font-bold text-[#141529] dark:text-white">
                         {pr.label}
                       </span>
-                      <span className="text-[11px] font-mono text-[#9C9CA9]">{pr.id}</span>
                     </div>
                     <p className="text-[11px] text-[#5C5C70] dark:text-[#a0a0b8] leading-relaxed">
                       {pr.description}
@@ -443,7 +442,7 @@ export const RolesPermissionsSection = ({
                                       <span className="font-semibold text-[#141529] dark:text-white block">
                                         {cap.name}
                                       </span>
-                                      <span className="text-[11px] font-mono text-[#9C9CA9] block mt-0.5">
+                                      <span className="text-[11px] text-[#9C9CA9] block mt-0.5">
                                         {cap.enforcement}
                                       </span>
                                     </div>
@@ -519,47 +518,11 @@ export const RolesPermissionsSection = ({
               <span className="flex items-center gap-2">
                 <Lock className="w-3.5 h-3.5 text-[#6040F0]" />
                 <span>
-                  Enforced authoritatively by FastAPI backend dependencies and service-level organization/project checks.
+                  Permissions are securely enforced by the system across your organization and authorized projects.
                 </span>
               </span>
-              {identifierNotes.length > 0 && (
-                <button
-                  type="button"
-                  onClick={() => setShowIdentifierNotes((p) => !p)}
-                  className="text-xs font-semibold text-[#6040F0] hover:underline self-start sm:self-auto cursor-pointer"
-                >
-                  {showIdentifierNotes ? 'Hide Role Identifier Notes' : 'View Role Identifier Notes'}
-                </button>
-              )}
             </div>
           </div>
-
-          {/* Role Identifier Notes (Batch 1C documentation transparency) */}
-          {showIdentifierNotes && identifierNotes.length > 0 && (
-            <div className="bg-[#F9F9FB] dark:bg-[#141529] rounded-xl p-4 border border-[#E5E5EF] dark:border-[#2e2f41] space-y-2.5">
-              <h4 className="text-xs font-bold uppercase tracking-wider text-[#141529] dark:text-white">
-                Persisted Role Identifier Alignment Notes
-              </h4>
-              <div className="space-y-2">
-                {identifierNotes.map((note) => (
-                  <div
-                    key={note.identifier}
-                    className="p-3 bg-white dark:bg-[#1a1b32] rounded-lg border border-[#E5E5EF] dark:border-[#2e2f41] text-xs"
-                  >
-                    <div className="flex flex-wrap items-center gap-2 mb-1">
-                      <code className="px-1.5 py-0.5 rounded bg-[#eeecff] dark:bg-[#2e2f41] text-[#6040F0] dark:text-[#cabeff] font-mono font-bold">
-                        {note.identifier}
-                      </code>
-                      <span className="text-[11px] font-semibold text-[#5C5C70] dark:text-[#a0a0b8]">
-                        {note.status}
-                      </span>
-                    </div>
-                    <p className="text-[#5C5C70] dark:text-[#a0a0b8]">{note.detail}</p>
-                  </div>
-                ))}
-              </div>
-            </div>
-          )}
         </div>
       )}
     </section>

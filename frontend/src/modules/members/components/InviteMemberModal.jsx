@@ -3,13 +3,16 @@ import { createPortal } from 'react-dom';
 import { X, UserPlus, Mail, Shield, CheckCircle2, AlertCircle, Send, FolderGit2 } from 'lucide-react';
 import { membersService } from '../../../services/membersService';
 import { projectsService } from '../../../services/projectsService';
+import { authService, getApiErrorMessage } from '../../../services/api';
 import { lockScroll, unlockScroll } from '../../../utils/scrollLock';
+import { getInvitableOrgRoles } from '../../roles-permissions/constants/roleDefinitions';
 
 export const InviteMemberModal = ({ isOpen, onClose, onMemberInvited }) => {
   const triggerRef = useRef(null);
   const modalRef = useRef(null);
+  const [currentUser, setCurrentUser] = useState(() => authService.getCurrentUserSync());
   const [email, setEmail] = useState('');
-  const [role, setRole] = useState('employee');
+  const [role, setRole] = useState('member');
   const [selectedProjects, setSelectedProjects] = useState([]);
   const [availableProjects, setAvailableProjects] = useState([]);
   const [note, setNote] = useState('');
@@ -53,9 +56,10 @@ export const InviteMemberModal = ({ isOpen, onClose, onMemberInvited }) => {
   useEffect(() => {
     if (isOpen) {
       setEmail('');
-      setRole('employee');
+      setRole('member');
       setNote('');
       setError(null);
+      authService.getCurrentUser().then((u) => u && setCurrentUser(u)).catch(() => {});
       // Fetch projects to allow access allocation
       const loadProjects = async () => {
         try {
@@ -109,7 +113,7 @@ export const InviteMemberModal = ({ isOpen, onClose, onMemberInvited }) => {
       onClose();
     } catch (err) {
       console.error('Failed to invite member:', err);
-      setError(err?.response?.data?.detail || 'Failed to dispatch workspace invitation.');
+      setError(getApiErrorMessage(err, 'Failed to dispatch workspace invitation.'));
     } finally {
       setSaving(false);
     }
@@ -141,9 +145,6 @@ export const InviteMemberModal = ({ isOpen, onClose, onMemberInvited }) => {
                 <h3 className="text-lg font-bold text-[#141529] dark:text-white">
                   Invite Team Member
                 </h3>
-                <span className="text-[10px] font-bold text-[#6848E8] bg-[#eeecff] dark:bg-[#2e2f41] px-2 py-0.5 rounded-full">
-                  RBAC SEC-04 Active
-                </span>
               </div>
               <p className="text-xs text-[#9C9CA9]">
                 Grant access to Live Workspace and allocate project permissions
@@ -201,121 +202,50 @@ export const InviteMemberModal = ({ isOpen, onClose, onMemberInvited }) => {
             <div className="flex flex-col gap-2">
               <label className="text-xs font-bold text-[#141529] dark:text-white flex items-center justify-between">
                 <span>Workspace Role</span>
-                <span className="text-[11px] text-[#6040F0] font-normal cursor-pointer hover:underline">
-                  Learn permissions
+                <span className="text-[11px] text-[#9C9CA9] font-normal">
+                  Canonical organization roles
                 </span>
               </label>
 
               <div className="grid grid-cols-1 gap-2">
-                {/* Admin */}
-                <label
-                  className={`flex items-start gap-3 p-3 rounded-xl border cursor-pointer transition-all ${
-                    role === 'admin'
-                      ? 'bg-[#eeecff]/40 dark:bg-[#2e2f41] border-[#6040F0]'
-                      : 'bg-white dark:bg-[#141529] border-[#E5E5EF] dark:border-[#2e2f41] hover:bg-[#F5F4FC] dark:hover:bg-[#242542]'
-                  }`}
-                >
-                  <input
-                    type="radio"
-                    name="role"
-                    className="mt-1 accent-[#6040F0]"
-                    checked={role === 'admin'}
-                    onChange={() => setRole('admin')}
-                  />
-                  <div className="flex-1">
-                    <div className="flex items-center justify-between">
-                      <span className="text-sm font-bold text-[#141529] dark:text-white">
-                        Administrator
-                      </span>
-                      <span className="text-[10px] font-bold bg-[#F55354]/10 text-[#F55354] px-1.5 py-0.5 rounded">
-                        Elevated
-                      </span>
+                {getInvitableOrgRoles(currentUser?.role || 'admin').map((roleOpt) => (
+                  <label
+                    key={roleOpt.id}
+                    className={`flex items-start gap-3 p-3 rounded-xl border cursor-pointer transition-all ${
+                      role === roleOpt.id
+                        ? 'bg-[#eeecff]/40 dark:bg-[#2e2f41] border-[#6040F0]'
+                        : 'bg-white dark:bg-[#141529] border-[#E5E5EF] dark:border-[#2e2f41] hover:bg-[#F5F4FC] dark:hover:bg-[#242542]'
+                    }`}
+                  >
+                    <input
+                      type="radio"
+                      name="role"
+                      className="mt-1 accent-[#6040F0]"
+                      checked={role === roleOpt.id}
+                      onChange={() => setRole(roleOpt.id)}
+                    />
+                    <div className="flex-1">
+                      <div className="flex items-center justify-between">
+                        <span className="text-sm font-bold text-[#141529] dark:text-white">
+                          {roleOpt.label}
+                        </span>
+                        {roleOpt.id === 'admin' && (
+                          <span className="text-[10px] font-bold bg-[#F55354]/10 text-[#F55354] px-1.5 py-0.5 rounded">
+                            Elevated
+                          </span>
+                        )}
+                        {roleOpt.id === 'member' && (
+                          <span className="text-[10px] font-bold bg-[#6040F0]/10 text-[#6040F0] px-2 py-0.5 rounded-full">
+                            Default
+                          </span>
+                        )}
+                      </div>
+                      <p className="text-xs text-[#5C5C70] dark:text-[#a0a0b8] mt-0.5">
+                        {roleOpt.description}
+                      </p>
                     </div>
-                    <p className="text-xs text-[#5C5C70] dark:text-[#a0a0b8] mt-0.5">
-                      Full workspace configuration, billing, security policies, and member administration.
-                    </p>
-                  </div>
-                </label>
-
-                {/* Project Manager */}
-                <label
-                  className={`flex items-start gap-3 p-3 rounded-xl border cursor-pointer transition-all ${
-                    role === 'project_manager'
-                      ? 'bg-[#eeecff]/40 dark:bg-[#2e2f41] border-[#6040F0]'
-                      : 'bg-white dark:bg-[#141529] border-[#E5E5EF] dark:border-[#2e2f41] hover:bg-[#F5F4FC] dark:hover:bg-[#242542]'
-                  }`}
-                >
-                  <input
-                    type="radio"
-                    name="role"
-                    className="mt-1 accent-[#6040F0]"
-                    checked={role === 'project_manager'}
-                    onChange={() => setRole('project_manager')}
-                  />
-                  <div className="flex-1">
-                    <span className="text-sm font-bold text-[#141529] dark:text-white">
-                      Project Manager
-                    </span>
-                    <p className="text-xs text-[#5C5C70] dark:text-[#a0a0b8] mt-0.5">
-                      Create and edit projects, assign tasks, triage tickets, and manage sprint milestones.
-                    </p>
-                  </div>
-                </label>
-
-                {/* Employee */}
-                <label
-                  className={`flex items-start gap-3 p-3 rounded-xl border cursor-pointer transition-all ${
-                    role === 'employee'
-                      ? 'bg-[#eeecff]/40 dark:bg-[#2e2f41] border-[#6040F0]'
-                      : 'bg-white dark:bg-[#141529] border-[#E5E5EF] dark:border-[#2e2f41] hover:bg-[#F5F4FC] dark:hover:bg-[#242542]'
-                  }`}
-                >
-                  <input
-                    type="radio"
-                    name="role"
-                    className="mt-1 accent-[#6040F0]"
-                    checked={role === 'employee'}
-                    onChange={() => setRole('employee')}
-                  />
-                  <div className="flex-1">
-                    <div className="flex items-center justify-between">
-                      <span className="text-sm font-bold text-[#141529] dark:text-white">
-                        Employee
-                      </span>
-                      <span className="text-[10px] font-bold bg-[#6040F0]/10 text-[#6040F0] px-2 py-0.5 rounded-full">
-                        Default
-                      </span>
-                    </div>
-                    <p className="text-xs text-[#5C5C70] dark:text-[#a0a0b8] mt-0.5">
-                      View and edit assigned tasks, report tickets, participate in discussions, and collaborate.
-                    </p>
-                  </div>
-                </label>
-
-                {/* Viewer */}
-                <label
-                  className={`flex items-start gap-3 p-3 rounded-xl border cursor-pointer transition-all ${
-                    role === 'viewer'
-                      ? 'bg-[#eeecff]/40 dark:bg-[#2e2f41] border-[#6040F0]'
-                      : 'bg-white dark:bg-[#141529] border-[#E5E5EF] dark:border-[#2e2f41] hover:bg-[#F5F4FC] dark:hover:bg-[#242542]'
-                  }`}
-                >
-                  <input
-                    type="radio"
-                    name="role"
-                    className="mt-1 accent-[#6040F0]"
-                    checked={role === 'viewer'}
-                    onChange={() => setRole('viewer')}
-                  />
-                  <div className="flex-1">
-                    <span className="text-sm font-bold text-[#141529] dark:text-white">
-                      Viewer / Guest
-                    </span>
-                    <p className="text-xs text-[#5C5C70] dark:text-[#a0a0b8] mt-0.5">
-                      Read-only access to approved projects, documentation, and discussion threads.
-                    </p>
-                  </div>
-                </label>
+                  </label>
+                ))}
               </div>
             </div>
 
