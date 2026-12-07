@@ -1,7 +1,11 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useContext } from 'react';
 import { useParams, useOutletContext, useNavigate, Link } from 'react-router-dom';
+import { AuthContext } from '../../context/AuthContext';
+import { authService } from '../../services/api';
 import ticketsService from '../../services/ticketsService';
 import CreateTicketModal from '../tickets/components/CreateTicketModal';
+import TicketActionModals from '../tickets/components/TicketActionModals';
+import TicketQuickActions from '../tickets/components/TicketQuickActions';
 import Avatar from '../../components/common/Avatar';
 import { SlaTimerPill, useSlaClock, formatTimestampInTz } from '../sla';
 
@@ -31,10 +35,14 @@ export const ProjectTicketsTab = () => {
   const onProjectUpdated = outletContext?.onProjectUpdated;
   const navigate = useNavigate();
 
+  const authContext = useContext(AuthContext);
+  const currentUser = authContext?.user || authService.getCurrentUserSync();
   const [tickets, setTickets] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
   const [showCreateModal, setShowCreateModal] = useState(false);
+  const [activeModal, setActiveModal] = useState(null);
+  const [modalTicket, setModalTicket] = useState(null);
   const slaNowMs = useSlaClock(tickets.length > 0, 1000);
 
   // Filter states
@@ -253,14 +261,15 @@ export const ProjectTicketsTab = () => {
                       </div>
                     </td>
                     <td className="py-3.5 px-4 text-right">
-                      <button
-                        type="button"
-                        onClick={() => navigate(`/workspace/tickets/${ticket.id}`)}
-                        className="p-1 rounded hover:bg-canvas-lavender text-text-muted hover:text-primary transition-colors"
-                        title="View details"
-                      >
-                        <span className="material-symbols-outlined text-[18px]">open_in_new</span>
-                      </button>
+                      <TicketQuickActions
+                        currentUser={currentUser}
+                        ticket={ticket}
+                        onOpenModal={(type, targetTicket) => {
+                          setActiveModal(type);
+                          setModalTicket(targetTicket);
+                        }}
+                        onNavigateDetails={(targetTicket) => navigate(`/workspace/tickets/${targetTicket.id}`)}
+                      />
                     </td>
                   </tr>
                 ))}
@@ -283,6 +292,20 @@ export const ProjectTicketsTab = () => {
           }}
         />
       )}
+
+      {/* Shared Ticket Workflow Modals (Prompts 42-45) */}
+      <TicketActionModals
+        activeModal={activeModal}
+        modalTicket={modalTicket}
+        onClose={() => {
+          setActiveModal(null);
+          setModalTicket(null);
+        }}
+        onUpdated={() => {
+          fetchTickets();
+          if (onProjectUpdated) onProjectUpdated();
+        }}
+      />
     </div>
   );
 };

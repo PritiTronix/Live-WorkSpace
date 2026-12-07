@@ -1,14 +1,17 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useContext } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
+import { AuthContext } from '../../../context/AuthContext';
 import { useTickets } from '../hooks/useTickets';
 import TicketViewSwitcher from '../components/TicketViewSwitcher';
 import CreateTicketModal from '../components/CreateTicketModal';
+import TicketActionModals from '../components/TicketActionModals';
+import TicketQuickActions from '../components/TicketQuickActions';
 import { STATUS_CONFIG, SEVERITY_CONFIG } from '../constants/ticketConstants';
 import ErrorState from '../../design-system/components/ErrorState';
 import Avatar from '../../../components/common/Avatar';
 import { taskService } from '../../tasks/services/taskService';
 import ticketsService from '../../../services/ticketsService';
-import { getApiErrorMessage } from '../../../services/api';
+import { authService, getApiErrorMessage } from '../../../services/api';
 import {
   SlaTimerPill,
   SlaAlertBanner,
@@ -71,7 +74,11 @@ export const TicketsDashboardPage = () => {
   });
 
   // Modal & Workspace Tasks for filter
+  const authContext = useContext(AuthContext);
+  const currentUser = authContext?.user || authService.getCurrentUserSync();
   const [showCreateModal, setShowCreateModal] = useState(false);
+  const [activeModal, setActiveModal] = useState(null);
+  const [modalTicket, setModalTicket] = useState(null);
   const [tasks, setTasks] = useState([]);
   const [inspectAlert, setInspectAlert] = useState(null);
   const [dismissedAlertIds, setDismissedAlertIds] = useState(() => new Set());
@@ -793,14 +800,15 @@ export const TicketsDashboardPage = () => {
 
                       {/* Actions */}
                       <td className="py-3 px-4 text-right" onClick={(e) => e.stopPropagation()}>
-                        <button
-                          type="button"
-                          onClick={() => navigate(`/workspace/tickets/${t.id}`)}
-                          className="text-text-muted hover:text-text-primary p-1 rounded hover:bg-canvas-lavender"
-                          aria-label={`View details for ticket ${t.ticket_number}`}
-                        >
-                          <span className="material-symbols-outlined text-lg">chevron_right</span>
-                        </button>
+                        <TicketQuickActions
+                          currentUser={currentUser}
+                          ticket={t}
+                          onOpenModal={(type, targetTicket) => {
+                            setActiveModal(type);
+                            setModalTicket(targetTicket);
+                          }}
+                          onNavigateDetails={(targetTicket) => navigate(`/workspace/tickets/${targetTicket.id}`)}
+                        />
                       </td>
                     </tr>
                   );
@@ -822,6 +830,20 @@ export const TicketsDashboardPage = () => {
           }}
         />
       )}
+
+      {/* Shared Ticket Workflow Modals (Prompts 42-45) */}
+      <TicketActionModals
+        activeModal={activeModal}
+        modalTicket={modalTicket}
+        onClose={() => {
+          setActiveModal(null);
+          setModalTicket(null);
+        }}
+        onUpdated={() => {
+          refetch();
+          if (isMyTicketsFilter) fetchMyAssignedTickets();
+        }}
+      />
 
       {/* SLA Alert Inspection Modal */}
       <SlaAlertDetailModal

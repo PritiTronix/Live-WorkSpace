@@ -110,6 +110,7 @@ from backend.app.services.project_auth import (
     ensure_project_write_access,
     get_accessible_project_or_404,
     get_restricted_project_authorized_user_ids,
+    is_effective_project_viewer,
     is_project_accessible,
     is_restricted_project,
 )
@@ -1398,6 +1399,11 @@ async def update_ticket(
                 if not new_u:
                     raise HTTPException(status_code=400, detail="Assignee does not belong to your organization")
                 await _verify_project_member(db, ticket.project, new_assignee)
+                if await is_effective_project_viewer(db, ticket.project, new_u):
+                    raise HTTPException(
+                        status_code=status.HTTP_403_FORBIDDEN,
+                        detail={"code": "target_user_viewer", "message": "Cannot assign a ticket to a read-only viewer."},
+                    )
                 new_name = new_u.display_name or new_u.full_name or "Unknown User"
 
             act = TicketActivity(
@@ -2788,6 +2794,11 @@ async def change_ticket_status(
                     status_code=status.HTTP_403_FORBIDDEN,
                     detail=denial_detail,
                 )
+            if not (payload.reason and payload.reason.strip()):
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail={"code": "missing_reason", "message": "Reason is mandatory when reopening a ticket."}
+                )
 
         if new_status == "on_hold":
             if ticket.assignee_id != current_user.id:
@@ -2802,6 +2813,11 @@ async def change_ticket_status(
                 )
 
         if new_status in ("in_progress", "wip"):
+            if (ticket.ack_status or "").lower() == "declined":
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail={"code": "invalid_transition", "message": "Declined ticket must be reassigned before it can be accepted."}
+                )
             if old_status == "open":
                 if ticket.assignee_id and ticket.assignee_id != current_user.id:
                     raise HTTPException(
@@ -2833,6 +2849,15 @@ async def change_ticket_status(
             created_at=now,
         )
         db.add(act)
+        if new_status == "closed":
+            ticket.resolved_at = now
+            ticket.paused_at = None
+        elif new_status == "open" and old_status in ("closed", "resolved"):
+            ticket.resolved_at = None
+            ticket.paused_at = None
+            ticket.sla_cycle_version = (ticket.sla_cycle_version or 1) + 1
+        elif new_status == "on_hold":
+            ticket.paused_at = now
         ticket.status = new_status
         ticket.version = (ticket.version or 0) + 1
         ticket.updated_at = now
@@ -2905,6 +2930,12 @@ async def change_ticket_severity(
         )
     await ensure_project_write_access(db, ticket.project, current_user, action_label="edit tickets")
 
+    if (ticket.status or "").lower() == "closed":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"code": "ticket_closed", "message": "Cannot change severity of a closed ticket. Reopen it first."},
+        )
+
     new_sev = payload.severity.lower().strip()
     valid_severities = {"blocker", "critical", "major", "minor"}
     if new_sev not in valid_severities:
@@ -2919,11 +2950,19 @@ async def change_ticket_severity(
             detail="A justification reason is required when changing ticket severity."
         )
 
-    old_sev = ticket.severity.lower()
+    old_sev = (ticket.severity or "").lower()
+    if new_sev == old_sev:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"code": "duplicate_severity", "message": "Ticket is already set to this severity."},
+        )
+
     now = datetime.now(timezone.utc)
-    act_parts = [f"Severity changed to {new_sev}", f"Reason: {payload.reason.strip()}"]
-    if payload.operational_notes:
-        act_parts.append(f"Notes: {payload.operational_notes.strip()}")
+    clean_reason = payload.reason.strip()
+    clean_notes = payload.operational_notes.strip() if payload.operational_notes and payload.operational_notes.strip() else None
+    act_parts = [f"Severity changed to {new_sev}", f"Reason: {clean_reason}"]
+    if clean_notes:
+        act_parts.append(f"Notes: {clean_notes}")
 
     act = TicketActivity(
         ticket_id=ticket.id,
@@ -2934,6 +2973,22 @@ async def change_ticket_severity(
         created_at=now,
     )
     db.add(act)
+    db.add(
+        AuditLog(
+            organization_id=ticket.project.organization_id,
+            actor_id=current_user.id,
+            action="ticket_severity_changed",
+            details=json.dumps({
+                "ticket_id": ticket.id,
+                "ticket_number": ticket.ticket_number,
+                "old_severity": old_sev,
+                "new_severity": new_sev,
+                "reason": clean_reason,
+                "operational_notes": clean_notes,
+                "sla_cycle_version": ticket.sla_cycle_version or 1,
+            }),
+        )
+    )
     ticket.severity = new_sev
     ticket.updated_at = now
     ws_notif_events = await _auto_accept_if_pending(db, ticket, current_user, now)
@@ -4556,7 +4611,19 @@ async def reassign_ticket_endpoint(
 
     await _verify_project_member(db, ticket.project, target_user.id)
 
-    msg = (payload.message or "").strip()
+    if await is_effective_project_viewer(db, ticket.project, target_user):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={"code": "target_user_viewer", "message": "Cannot reassign a ticket to a read-only viewer."},
+        )
+
+    if ticket.assignee_id and target_user.id == ticket.assignee_id:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"code": "duplicate_reassignment", "message": "Ticket is already assigned to this member."},
+        )
+
+    msg = (payload.message or payload.reason or "").strip()
     if len(msg) < 10 or len(msg) > 1000:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
@@ -4578,6 +4645,39 @@ async def reassign_ticket_endpoint(
     next_ack_status = "accepted" if is_self_assign else "pending"
     next_ack_at = now if is_self_assign else None
 
+    updated_deadline = ticket.deadline
+    updated_response_deadline = ticket.response_deadline
+    total_paused_accum = ticket.total_paused_seconds or 0
+    if old_status == "on_hold":
+        ws_setting_r = await _load_org_workspace_setting(db, org_id)
+        proj_sla_r = (
+            await db.execute(select(ProjectSLAPolicy).where(ProjectSLAPolicy.project_id == ticket.project_id))
+        ).scalars().first()
+        policy_r = resolve_effective_sla_policy_for_ticket(
+            ticket,
+            workspace_setting=ws_setting_r,
+            project_sla_policy=proj_sla_r,
+        )
+        hold_start = _as_utc(ticket.paused_at)
+        if policy_r.pause_on_hold and hold_start and now > hold_start:
+            paused_working_sec = calculate_working_seconds_between(
+                hold_start, now, sla_config=policy_r, workspace_setting=ws_setting_r
+            )
+            if paused_working_sec > 0:
+                total_paused_accum += paused_working_sec
+                if ticket.deadline:
+                    dl_utc = _as_utc(ticket.deadline)
+                    if dl_utc and hold_start < dl_utc:
+                        updated_deadline = add_working_seconds(
+                            dl_utc, paused_working_sec, sla_config=policy_r, workspace_setting=ws_setting_r
+                        )
+                if ticket.response_deadline and ticket.first_response_at is None:
+                    resp_dl_utc = _as_utc(ticket.response_deadline)
+                    if resp_dl_utc and hold_start < resp_dl_utc:
+                        updated_response_deadline = add_working_seconds(
+                            resp_dl_utc, paused_working_sec, sla_config=policy_r, workspace_setting=ws_setting_r
+                        )
+
     res_update = await db.execute(
         update(Ticket)
         .where(Ticket.id == ticket.id, Ticket.version == ticket.version)
@@ -4590,6 +4690,10 @@ async def reassign_ticket_endpoint(
             ack_at=next_ack_at,
             decline_reason=None,
             ack_overdue_notified_at=None,
+            paused_at=None,
+            total_paused_seconds=total_paused_accum,
+            deadline=updated_deadline,
+            response_deadline=updated_response_deadline,
             version=new_v,
             updated_at=now,
         )
@@ -4607,7 +4711,7 @@ async def reassign_ticket_endpoint(
         to_user_id=target_user.id,
         message=msg,
         status_before=old_status,
-        status_after="passed",
+        status_after=next_status,
         kind="reassign",
         created_at=now,
     )
@@ -4733,7 +4837,7 @@ async def reassign_ticket_endpoint(
             "from_user_id": current_user.id,
             "to_user_id": target_user.id,
             "status_before": old_status,
-            "status_after": "passed",
+            "status_after": next_status,
         },
     )
 

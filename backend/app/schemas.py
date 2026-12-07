@@ -837,9 +837,18 @@ class TicketResumeRequest(BaseSchema):
 
 class TicketOwnerReassignRequest(BaseSchema):
     assignee_id: str
-    message: str = Field(..., min_length=10, max_length=1000)
+    message: Optional[str] = Field(default=None, max_length=1000)
+    reason: Optional[str] = Field(default=None, max_length=1000)
     attachment_ids: Optional[List[str]] = None
     version: Optional[int] = None
+
+    @model_validator(mode="after")
+    def validate_reassign_message_or_reason(self) -> "TicketOwnerReassignRequest":
+        msg = (self.message or self.reason or "").strip()
+        if len(msg) < 10 or len(msg) > 1000:
+            raise ValueError("Reassignment reason/message must be between 10 and 1000 characters.")
+        self.message = msg
+        return self
 
 
 class TicketReopenRequest(BaseSchema):

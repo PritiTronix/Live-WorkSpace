@@ -10,15 +10,8 @@ import {
   useSlaAlerts,
   useSlaClock,
 } from '../../sla';
-import EditTicketModal from '../components/EditTicketModal';
-import SeverityChangeModal from '../components/SeverityChangeModal';
-import ChangeDeadlineModal from '../components/ChangeDeadlineModal';
-import ReopenTicketModal from '../components/ReopenTicketModal';
-import CloseTicketModal from '../components/CloseTicketModal';
-import {
-  canUserVerifyOrCloseTicket,
-  canUserGovernTicket,
-} from '../utils/ticketPermissions';
+import TicketActionModals from '../components/TicketActionModals';
+import TicketQuickActions from '../components/TicketQuickActions';
 
 export const PriorityIssuesPage = () => {
   const navigate = useNavigate();
@@ -467,56 +460,14 @@ export const PriorityIssuesPage = () => {
                     </div>
                   </div>
 
-                  <div className="flex items-center gap-space-xs">
-                    <button
-                      type="button"
-                      onClick={() => openModal('edit', ticket)}
-                      className="h-8 px-2.5 bg-canvas-main hover:bg-surface-container rounded font-label-sm text-label-sm text-text-secondary"
-                    >
-                      Edit
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => navigate(`/workspace/tickets/${ticket.id}`)}
-                      className="h-8 px-2.5 bg-canvas-main hover:bg-surface-container rounded font-label-sm text-label-sm text-text-secondary"
-                      title="Manage ticket lifecycle on detail page"
-                    >
-                      Lifecycle
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => openModal('severity', ticket)}
-                      className="h-8 px-2.5 bg-canvas-main hover:bg-surface-container rounded font-label-sm text-label-sm text-text-secondary"
-                    >
-                      Severity
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => openModal('deadline', ticket)}
-                      className="h-8 px-2.5 bg-canvas-main hover:bg-surface-container rounded font-label-sm text-label-sm text-text-secondary"
-                    >
-                      Deadline
-                    </button>
-                    {ticket.status === 'closed' || ticket.status === 'resolved'
-                      ? canUserGovernTicket(currentUser, ticket) && (
-                          <button
-                            type="button"
-                            onClick={() => openModal('reopen', ticket)}
-                            className="h-8 px-2.5 bg-canvas-main hover:bg-surface-container rounded font-label-sm text-label-sm text-primary"
-                          >
-                            Reopen
-                          </button>
-                        )
-                      : canUserVerifyOrCloseTicket(currentUser, ticket) && (
-                          <button
-                            type="button"
-                            onClick={() => openModal('close', ticket)}
-                            className="h-8 px-2.5 bg-canvas-main hover:bg-surface-container rounded font-label-sm text-label-sm text-text-muted hover:text-severity-blocker"
-                          >
-                            Close
-                          </button>
-                        )}
-                  </div>
+                  <TicketQuickActions
+                    currentUser={currentUser}
+                    ticket={ticket}
+                    variant="pill"
+                    showCloseReopen={true}
+                    onOpenModal={openModal}
+                    onNavigateDetails={(t) => navigate(`/workspace/tickets/${t.id}`)}
+                  />
                 </div>
               </div>
             ))
@@ -602,56 +553,14 @@ export const PriorityIssuesPage = () => {
                     </div>
                   </div>
 
-                  <div className="flex items-center gap-space-xs">
-                    <button
-                      type="button"
-                      onClick={() => openModal('edit', ticket)}
-                      className="h-8 px-2.5 bg-canvas-main hover:bg-surface-container rounded font-label-sm text-label-sm text-text-secondary"
-                    >
-                      Edit
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => navigate(`/workspace/tickets/${ticket.id}`)}
-                      className="h-8 px-2.5 bg-canvas-main hover:bg-surface-container rounded font-label-sm text-label-sm text-text-secondary"
-                      title="Manage ticket lifecycle on detail page"
-                    >
-                      Lifecycle
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => openModal('severity', ticket)}
-                      className="h-8 px-2.5 bg-canvas-main hover:bg-surface-container rounded font-label-sm text-label-sm text-text-secondary"
-                    >
-                      Severity
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => openModal('deadline', ticket)}
-                      className="h-8 px-2.5 bg-canvas-main hover:bg-surface-container rounded font-label-sm text-label-sm text-text-secondary"
-                    >
-                      Deadline
-                    </button>
-                    {ticket.status === 'closed' || ticket.status === 'resolved'
-                      ? canUserGovernTicket(currentUser, ticket) && (
-                          <button
-                            type="button"
-                            onClick={() => openModal('reopen', ticket)}
-                            className="h-8 px-2.5 bg-canvas-main hover:bg-surface-container rounded font-label-sm text-label-sm text-primary"
-                          >
-                            Reopen
-                          </button>
-                        )
-                      : canUserVerifyOrCloseTicket(currentUser, ticket) && (
-                          <button
-                            type="button"
-                            onClick={() => openModal('close', ticket)}
-                            className="h-8 px-2.5 bg-canvas-main hover:bg-surface-container rounded font-label-sm text-label-sm text-text-muted hover:text-severity-blocker"
-                          >
-                            Close
-                          </button>
-                        )}
-                  </div>
+                  <TicketQuickActions
+                    currentUser={currentUser}
+                    ticket={ticket}
+                    variant="pill"
+                    showCloseReopen={true}
+                    onOpenModal={openModal}
+                    onNavigateDetails={(t) => navigate(`/workspace/tickets/${t.id}`)}
+                  />
                 </div>
               </div>
             ))
@@ -659,35 +568,11 @@ export const PriorityIssuesPage = () => {
         </div>
       </div>
 
-      {/* Render Contextual Modals */}
-      <EditTicketModal
-        isOpen={activeModal === 'edit'}
+      {/* Centralized Contextual Modals (Prompts 42-48) */}
+      <TicketActionModals
+        activeModal={activeModal}
+        modalTicket={modalTicket}
         onClose={closeModal}
-        ticket={modalTicket}
-        onUpdated={onTicketUpdated}
-      />
-      <SeverityChangeModal
-        isOpen={activeModal === 'severity'}
-        onClose={closeModal}
-        ticket={modalTicket}
-        onUpdated={onTicketUpdated}
-      />
-      <ChangeDeadlineModal
-        isOpen={activeModal === 'deadline'}
-        onClose={closeModal}
-        ticket={modalTicket}
-        onUpdated={onTicketUpdated}
-      />
-      <ReopenTicketModal
-        isOpen={activeModal === 'reopen'}
-        onClose={closeModal}
-        ticket={modalTicket}
-        onUpdated={onTicketUpdated}
-      />
-      <CloseTicketModal
-        isOpen={activeModal === 'close'}
-        onClose={closeModal}
-        ticket={modalTicket}
         onUpdated={() => {
           onTicketUpdated();
           refetchAlerts({ silent: true });

@@ -4,6 +4,9 @@ import {
   canUserDeleteTicket,
   canUserVerifyOrCloseTicket,
   canUserGovernTicket,
+  canUserEditTicket,
+  canUserChangeTicketSeverity,
+  getValidStatusTransitions,
   getVerifyCloseActionState,
   getTicketGovernanceActionState,
   getReviewerRoleLabel,
@@ -243,4 +246,68 @@ test('canUserDeleteTicket and project-level viewer enforce final Batch 1 policie
     ),
     false
   );
+});
+
+test('canUserEditTicket and canUserChangeTicketSeverity enforce Viewer, restricted project, and closed rules', () => {
+  const openTicket = { id: 't_e1', status: 'open', project: baseProject };
+  const closedTicket = { id: 't_e2', status: 'closed', project: baseProject };
+  const restrictedTicket = {
+    id: 't_e3',
+    status: 'wip',
+    project: { ...baseProject, visibility: 'restricted', members: [{ user_id: 'u_mem', role: 'member' }] },
+  };
+
+  assert.equal(canUserEditTicket({ id: 'u_mem', role: 'member' }, openTicket), true);
+  assert.equal(canUserEditTicket({ id: 'u_vw', role: 'viewer' }, openTicket), false);
+  assert.equal(canUserEditTicket({ id: 'u_mgr', role: 'manager' }, restrictedTicket), false);
+  assert.equal(canUserEditTicket({ id: 'u_mem', role: 'member' }, restrictedTicket), true);
+  assert.equal(canUserEditTicket({ id: 'u_own', role: 'owner' }, restrictedTicket), true);
+
+  assert.equal(canUserChangeTicketSeverity({ id: 'u_mem', role: 'member' }, openTicket), true);
+  assert.equal(canUserChangeTicketSeverity({ id: 'u_mem', role: 'member' }, closedTicket), false);
+  assert.equal(canUserChangeTicketSeverity({ id: 'u_vw', role: 'viewer' }, openTicket), false);
+});
+
+test('getValidStatusTransitions returns strictly authorized lifecycle transitions', () => {
+  const member = { id: 'u_mem', role: 'member' };
+  const mgrCreator = { id: 'u_mgr', role: 'manager' };
+  const nonCreatorMgr = { id: 'u_mgr2', role: 'manager' };
+  const viewer = { id: 'u_vw', role: 'viewer' };
+
+  // Open assigned to member -> can accept to wip
+  const openAssigned = { id: 't1', status: 'open', assignee_id: 'u_mem', project: baseProject };
+  assert.deepEqual(
+    getValidStatusTransitions(member, openAssigned).map((t) => t.key),
+    ['wip']
+  );
+  assert.deepEqual(getValidStatusTransitions(nonCreatorMgr, openAssigned), []);
+  assert.deepEqual(getValidStatusTransitions(viewer, openAssigned), []);
+
+  // WIP assigned to mgrCreator -> can hold, pass, and verify & close
+  const wipCreator = {
+    id: 't2',
+    status: 'wip',
+    assignee_id: 'u_mgr',
+    reporter_id: 'u_mgr',
+    project: baseProject,
+  };
+  assert.deepEqual(
+    getValidStatusTransitions(mgrCreator, wipCreator).map((t) => t.key),
+    ['on_hold', 'passed', 'closed']
+  );
+
+  // On hold assigned to member -> only resume to wip
+  const onHold = { id: 't3', status: 'on_hold', assignee_id: 'u_mem', project: baseProject };
+  assert.deepEqual(
+    getValidStatusTransitions(member, onHold).map((t) => t.key),
+    ['wip']
+  );
+
+  // Closed ticket -> only Owner or creator Manager/Lead can reopen
+  const closed = { id: 't4', status: 'closed', reporter_id: 'u_mgr', project: baseProject };
+  assert.deepEqual(
+    getValidStatusTransitions(mgrCreator, closed).map((t) => t.key),
+    ['open']
+  );
+  assert.deepEqual(getValidStatusTransitions(nonCreatorMgr, closed), []);
 });

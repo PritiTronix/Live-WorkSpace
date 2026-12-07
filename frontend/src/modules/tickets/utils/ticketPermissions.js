@@ -245,3 +245,309 @@ export function getReviewerRoleLabel(currentUser, ticket) {
   }
   return 'Authorized Reviewer';
 }
+
+export function hasActiveTicketOrgMembership(currentUser, ticket) {
+  if (!currentUser || typeof currentUser !== 'object') return false;
+  const targetOrgId =
+    ticket?.project?.organization_id ||
+    ticket?.project?.organization?.id ||
+    currentUser.organization_id;
+
+  if (Array.isArray(currentUser.memberships) && targetOrgId) {
+    const orgMemberships = currentUser.memberships.filter(
+      (m) => m && (m.organization_id === targetOrgId || m.id === targetOrgId)
+    );
+    if (orgMemberships.length > 0) {
+      return orgMemberships.some(
+        (m) => !m.status || String(m.status).toLowerCase() === 'active'
+      );
+    }
+  }
+  return currentUser.is_active !== false;
+}
+
+/**
+ * Check whether user is permitted to edit ticket metadata (title, description, task, deadline, attachments).
+ * Aligns with backend `ensure_project_write_access` + restricted-project isolation + active membership.
+ */
+export function canUserEditTicket(currentUser, ticket) {
+  if (!currentUser || !ticket) return false;
+  if (!hasActiveTicketOrgMembership(currentUser, ticket)) return false;
+  if (isOrganizationOwner(currentUser, ticket)) return true;
+  if (ticket.project && !isProjectAccessibleToUser(currentUser, ticket.project)) {
+    return false;
+  }
+  return !isEffectiveProjectViewer(currentUser, ticket.project || null);
+}
+
+/**
+ * Check whether user is permitted to change ticket severity via the Severity Change modal.
+ */
+export function canUserChangeTicketSeverity(currentUser, ticket) {
+  if (!canUserEditTicket(currentUser, ticket)) return false;
+  const currentStatus = String(ticket?.status || 'open').toLowerCase();
+  return currentStatus !== 'closed';
+}
+
+/**
+ * Resolve whether `currentUser` is the intended recipient of the latest handoff on `ticket`.
+ */
+export function isUserLatestHandoffRecipient(currentUser, ticket) {
+  const currentUserId = currentUser?.id || currentUser?.sub;
+  if (!currentUserId || !ticket) return false;
+  if (Array.isArray(ticket.handoffs) && ticket.handoffs.length > 0) {
+    const latest = [...ticket.handoffs].sort(
+      (a, b) => new Date(b.created_at) - new Date(a.created_at)
+    )[0];
+    return Boolean(latest?.to_user_id && latest.to_user_id === currentUserId);
+  }
+  return Boolean(ticket.assignee_id && ticket.assignee_id === currentUserId);
+}
+
+/**
+ * Compute valid, authorized lifecycle transitions for the Status Change modal.
+ * Strictly mirrors backend endpoints: /accept, /hold, /resume, /pass, /decline, /close, /reopen.
+ */
+export function getValidStatusTransitions(
+  currentUser,
+  ticket,
+  { isHandoffRecipient } = {}
+) {
+  if (!currentUser || !ticket) return [];
+  if (!canUserEditTicket(currentUser, ticket)) return [];
+
+  const currentUserId = currentUser.id || currentUser.sub;
+  const currentStatus = String(ticket.status || 'open').toLowerCase();
+  const ackStatus = String(ticket.ack_status || 'accepted').toLowerCase();
+  const isAssignee = Boolean(currentUserId && ticket.assignee_id === currentUserId);
+  const isUnassigned = !ticket.assignee_id;
+  const recipientFlag =
+    typeof isHandoffRecipient === 'boolean'
+      ? isHandoffRecipient
+      : isUserLatestHandoffRecipient(currentUser, ticket);
+
+  const {
+    canVerifyOrClose,
+    isVerifyCloseEligible,
+    closeEnabled,
+  } = getVerifyCloseActionState(currentUser, ticket, {
+    isHandoffRecipient: recipientFlag,
+  });
+
+  const {
+    canGovern,
+    reopenEnabled,
+  } = getTicketGovernanceActionState(currentUser, ticket);
+
+  const transitions = [];
+
+  if (currentStatus === 'open') {
+    if (ackStatus !== 'declined' && (isUnassigned || isAssignee)) {
+      transitions.push({
+        key: 'wip',
+        action: 'accept',
+        targetStatus: 'wip',
+        label: 'Work in Progress',
+        actionLabel: 'Accept & Start Work',
+        subtitle: isUnassigned ? 'Claim & start active work' : 'Accept & begin resolution',
+        dotClass: 'bg-status-wip',
+        badgeTextClass: 'text-status-wip',
+        selectedBgClass: 'bg-status-wip/10',
+        buttonClass: 'bg-btn-primary hover:bg-primary-hover text-on-primary',
+        icon: 'play_circle',
+        requiresReason: false,
+      });
+    }
+  } else if (currentStatus === 'in_progress' || currentStatus === 'wip') {
+    if (ackStatus === 'pending' && isAssignee) {
+      transitions.push({
+        key: 'acknowledge',
+        action: 'accept',
+        targetStatus: 'wip',
+        label: 'Acknowledge Assignment',
+        actionLabel: 'Acknowledge Ticket',
+        subtitle: 'Confirm receipt & first response',
+        dotClass: 'bg-status-resolved',
+        badgeTextClass: 'text-status-resolved',
+        selectedBgClass: 'bg-status-resolved/10',
+        buttonClass: 'bg-status-resolved hover:opacity-95 text-on-primary',
+        icon: 'check_circle',
+        requiresReason: false,
+      });
+    }
+    if (isAssignee) {
+      transitions.push({
+        key: 'on_hold',
+        action: 'hold',
+        targetStatus: 'on_hold',
+        label: 'On Hold',
+        actionLabel: 'Put on Hold',
+        subtitle: 'Temporarily blocked / pause SLA',
+        dotClass: 'bg-status-on-hold',
+        badgeTextClass: 'text-status-on-hold',
+        selectedBgClass: 'bg-status-on-hold/10',
+        buttonClass: 'bg-status-on-hold hover:opacity-95 text-on-primary',
+        icon: 'pause_circle',
+        requiresReason: true,
+        minReasonLen: 3,
+        maxReasonLen: 500,
+      });
+      transitions.push({
+        key: 'passed',
+        action: 'pass',
+        targetStatus: 'passed',
+        label: 'Pass to Colleague',
+        actionLabel: 'Pass Ticket',
+        subtitle: 'Hand over with context note',
+        dotClass: 'bg-purple-500',
+        badgeTextClass: 'text-purple-600 dark:text-purple-400',
+        selectedBgClass: 'bg-purple-500/10',
+        buttonClass: 'bg-btn-primary hover:bg-primary-hover text-on-primary',
+        icon: 'forward',
+        requiresTargetUser: true,
+        requiresMessage: true,
+        minMessageLen: 10,
+        maxMessageLen: 1000,
+      });
+    }
+    if (canVerifyOrClose && isVerifyCloseEligible && closeEnabled) {
+      transitions.push({
+        key: 'closed',
+        action: 'close',
+        targetStatus: 'closed',
+        label: 'Closed (Verify & Close)',
+        actionLabel: 'Verify & Close',
+        subtitle: 'Confirm fix & finalize SLA',
+        dotClass: 'bg-status-closed',
+        badgeTextClass: 'text-status-resolved',
+        selectedBgClass: 'bg-status-resolved/10',
+        buttonClass: 'bg-emerald-600 hover:bg-emerald-700 text-white',
+        icon: 'verified',
+        isVerifyClose: true,
+        requiresReason: false,
+      });
+    }
+  } else if (currentStatus === 'passed') {
+    if (recipientFlag && ackStatus !== 'declined') {
+      transitions.push({
+        key: 'wip',
+        action: 'accept',
+        targetStatus: 'wip',
+        label: 'Work in Progress',
+        actionLabel: 'Accept Handover',
+        subtitle: 'Accept handover & start work',
+        dotClass: 'bg-status-wip',
+        badgeTextClass: 'text-status-wip',
+        selectedBgClass: 'bg-status-wip/10',
+        buttonClass: 'bg-btn-primary hover:bg-primary-hover text-on-primary',
+        icon: 'check_circle',
+        requiresReason: false,
+      });
+    }
+    if (ackStatus === 'pending' && isAssignee && ackStatus !== 'declined') {
+      transitions.push({
+        key: 'decline',
+        action: 'decline',
+        targetStatus: 'open',
+        label: 'Decline Handover',
+        actionLabel: 'Decline Handover',
+        subtitle: 'Return ticket to assigner',
+        dotClass: 'bg-severity-blocker',
+        badgeTextClass: 'text-severity-blocker',
+        selectedBgClass: 'bg-severity-blocker/10',
+        buttonClass: 'bg-severity-blocker hover:opacity-95 text-on-error',
+        icon: 'cancel',
+        requiresReason: true,
+        minReasonLen: 3,
+        maxReasonLen: 300,
+      });
+    }
+    if (canVerifyOrClose && isVerifyCloseEligible && closeEnabled) {
+      transitions.push({
+        key: 'closed',
+        action: 'close',
+        targetStatus: 'closed',
+        label: 'Closed (Verify & Close)',
+        actionLabel: 'Verify & Close',
+        subtitle: 'Verify handover & close',
+        dotClass: 'bg-status-closed',
+        badgeTextClass: 'text-status-resolved',
+        selectedBgClass: 'bg-status-resolved/10',
+        buttonClass: 'bg-emerald-600 hover:bg-emerald-700 text-white',
+        icon: 'verified',
+        isVerifyClose: true,
+        requiresReason: false,
+      });
+    }
+  } else if (currentStatus === 'on_hold') {
+    if (isAssignee) {
+      transitions.push({
+        key: 'wip',
+        action: 'resume',
+        targetStatus: 'wip',
+        label: 'Work in Progress',
+        actionLabel: 'Resume Work',
+        subtitle: 'Resume work & extend SLA',
+        dotClass: 'bg-status-wip',
+        badgeTextClass: 'text-status-wip',
+        selectedBgClass: 'bg-status-wip/10',
+        buttonClass: 'bg-btn-primary hover:bg-primary-hover text-on-primary',
+        icon: 'play_arrow',
+        requiresReason: false,
+      });
+    }
+  } else if (currentStatus === 'resolved') {
+    if (canVerifyOrClose && closeEnabled) {
+      transitions.push({
+        key: 'closed',
+        action: 'close',
+        targetStatus: 'closed',
+        label: 'Closed',
+        actionLabel: 'Close Ticket',
+        subtitle: 'Finalize legacy resolved ticket',
+        dotClass: 'bg-status-closed',
+        badgeTextClass: 'text-status-closed',
+        selectedBgClass: 'bg-status-closed/10',
+        buttonClass: 'bg-btn-primary hover:bg-primary-hover text-on-primary',
+        icon: 'check_circle',
+        isVerifyClose: false,
+        requiresReason: false,
+      });
+    }
+    if (canGovern && reopenEnabled) {
+      transitions.push({
+        key: 'open',
+        action: 'reopen',
+        targetStatus: 'open',
+        label: 'Open (Reopen)',
+        actionLabel: 'Reopen Ticket',
+        subtitle: 'Return to active triage',
+        dotClass: 'bg-status-open',
+        badgeTextClass: 'text-status-open',
+        selectedBgClass: 'bg-status-open/10',
+        buttonClass: 'bg-btn-primary hover:bg-primary-hover text-on-primary',
+        icon: 'restart_alt',
+        requiresReason: true,
+      });
+    }
+  } else if (currentStatus === 'closed') {
+    if (canGovern && reopenEnabled) {
+      transitions.push({
+        key: 'open',
+        action: 'reopen',
+        targetStatus: 'open',
+        label: 'Open (Reopen)',
+        actionLabel: 'Reopen Ticket',
+        subtitle: 'Return closed ticket to triage',
+        dotClass: 'bg-status-open',
+        badgeTextClass: 'text-status-open',
+        selectedBgClass: 'bg-status-open/10',
+        buttonClass: 'bg-btn-primary hover:bg-primary-hover text-on-primary',
+        icon: 'restart_alt',
+        requiresReason: true,
+      });
+    }
+  }
+
+  return transitions;
+}

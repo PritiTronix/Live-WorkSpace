@@ -1,26 +1,51 @@
 import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import { Modal } from '../../../components/common/Modal';
-import { membersService } from '../../../services/membersService';
-import { projectsService } from '../../../services/projectsService';
 import { ticketsService } from '../../../services/ticketsService';
 import { authService } from '../../../services/api';
 import { PRESENCE_CONFIG, PRESENCE_STATUS } from '../../../constants/presence';
-import { getReviewerRoleLabel, isOrganizationOwner } from '../utils/ticketPermissions';
-
-const formatBytes = (bytes, decimals = 1) => {
-  if (!bytes || bytes === 0) return '0 B';
-  const k = 1024;
-  const dm = decimals < 0 ? 0 : decimals;
-  const sizes = ['B', 'KB', 'MB', 'GB'];
-  const i = Math.floor(Math.log(bytes) / Math.log(k));
-  return `${parseFloat((bytes / Math.pow(k, i)).toFixed(dm))} ${sizes[i]}`;
-};
+import ReassignTicketModal from './ReassignTicketModal';
+import {
+  extractApiErrorMessage,
+  fetchEligibleTicketMembers,
+  formatAttachmentBytes,
+} from '../utils/ticketModalHelpers';
 
 export const PassOrReassignModal = ({
   isOpen,
   onClose,
   ticket,
   mode = 'pass', // 'pass' | 'reassign'
+  onSuccess,
+  onError,
+}) => {
+  // Keep manual handover strictly separate from governance reassignment
+  if (mode === 'reassign') {
+    return (
+      <ReassignTicketModal
+        isOpen={isOpen}
+        onClose={onClose}
+        ticket={ticket}
+        onSuccess={onSuccess}
+        onError={onError}
+      />
+    );
+  }
+
+  return (
+    <PassTicketModalInner
+      isOpen={isOpen}
+      onClose={onClose}
+      ticket={ticket}
+      onSuccess={onSuccess}
+      onError={onError}
+    />
+  );
+};
+
+const PassTicketModalInner = ({
+  isOpen,
+  onClose,
+  ticket,
   onSuccess,
   onError,
 }) => {
@@ -51,37 +76,20 @@ export const PassOrReassignModal = ({
   const fetchMembers = useCallback(async () => {
     setLoadingMembers(true);
     setLocalError(null);
-    const projectId = latestTicketRef.current?.project_id || ticket?.project_id;
+    const activeTicket = latestTicketRef.current || ticket;
     try {
-      let rawList = [];
-      if (projectId) {
-        const data = await projectsService.getProjectMembers(projectId);
-        const membersArray = Array.isArray(data) ? data : (data?.members || data?.items || data?.users || data?.data || []);
-        rawList = membersArray
-          .map((m) => {
-            const u = m?.user || m;
-            if (!u || !u.id) return null;
-            return {
-              ...u,
-              role: u.role || m.role,
-            };
-          })
-          .filter(Boolean);
-      } else {
-        const data = await membersService.listMembers();
-        rawList = Array.isArray(data) ? data : (data?.users || data?.items || data?.members || data?.data || []);
-      }
-
-      const uniqueMap = new Map();
-      for (const member of rawList) {
-        if (member?.id && !uniqueMap.has(member.id)) {
-          uniqueMap.set(member.id, member);
-        }
-      }
-      setMembers(Array.from(uniqueMap.values()));
+      const list = await fetchEligibleTicketMembers(activeTicket, { excludeViewers: true });
+      setMembers(list);
     } catch (err) {
       console.error('Failed to load project members:', err);
-      setLocalError(projectId ? 'Failed to load members of this ticket project.' : 'Failed to load active organization members.');
+      setLocalError(
+        extractApiErrorMessage(
+          err,
+          activeTicket?.project_id
+            ? 'Failed to load members of this ticket project.'
+            : 'Failed to load active organization members.'
+        )
+      );
       setMembers([]);
     } finally {
       setLoadingMembers(false);
@@ -116,7 +124,7 @@ export const PassOrReassignModal = ({
       if (m.is_active === false || m.status === 'suspended' || m.account_state === 'inactive') return false;
       // If pass mode: cannot pass to self
       const memberId = m.id || m.user_id;
-      if (mode === 'pass' && currentUserId && memberId === currentUserId) return false;
+      if (currentUserId && memberId === currentUserId) return false;
       // Search query filter
       if (searchQuery.trim()) {
         const q = searchQuery.toLowerCase();
@@ -127,7 +135,7 @@ export const PassOrReassignModal = ({
       }
       return true;
     });
-  }, [members, mode, currentUserId, searchQuery]);
+  }, [members, currentUserId, searchQuery]);
 
   // File upload logic
   const uploadSingleFile = useCallback(async (fileItem) => {
@@ -246,34 +254,18 @@ export const PassOrReassignModal = ({
 
     try {
       const currentVersion = latestTicketRef.current?.version ?? ticket?.version;
-      let updatedTicket;
-      if (mode === 'pass') {
-        updatedTicket = await ticketsService.passTicket(ticket.id, {
-          to_user_id: selectedUserId,
-          message: trimmedMessage,
-          attachment_ids: successfulAttachmentIds.length > 0 ? successfulAttachmentIds : undefined,
-          version: currentVersion,
-        });
-      } else {
-        // mode === 'reassign'
-        updatedTicket = await ticketsService.reassignTicketByOwner(ticket.id, {
-          assignee_id: selectedUserId,
-          message: trimmedMessage,
-          attachment_ids: successfulAttachmentIds.length > 0 ? successfulAttachmentIds : undefined,
-          version: currentVersion,
-        });
-      }
+      const updatedTicket = await ticketsService.passTicket(ticket.id, {
+        to_user_id: selectedUserId,
+        message: trimmedMessage,
+        attachment_ids: successfulAttachmentIds.length > 0 ? successfulAttachmentIds : undefined,
+        version: currentVersion,
+      });
 
       onSuccess?.(updatedTicket);
       onClose();
     } catch (err) {
-      console.error('Failed to handoff/reassign ticket:', err);
-      const errMsg =
-        err.response?.data?.error?.message ||
-        err.response?.data?.detail?.message ||
-        err.response?.data?.detail ||
-        err.message ||
-        'Action failed. Please refresh the ticket and try again.';
+      console.error('Failed to handoff ticket:', err);
+      const errMsg = extractApiErrorMessage(err, 'Action failed. Please refresh the ticket and try again.');
       setLocalError(errMsg);
       onError?.(errMsg);
     } finally {
@@ -281,18 +273,8 @@ export const PassOrReassignModal = ({
     }
   };
 
-  const isReassign = mode === 'reassign';
-  const isOwnerActor = isOrganizationOwner(currentUser, ticket);
-  const actorRoleLabel = getReviewerRoleLabel(currentUser, ticket);
-  const shortRoleLabel = isOwnerActor
-    ? 'Owner'
-    : actorRoleLabel === 'Authorized Reviewer'
-    ? 'Governance'
-    : actorRoleLabel;
-  const modalTitle = isReassign ? `Reassign Ticket (${shortRoleLabel})` : 'Pass to Colleague';
-  const modalSubtitle = isReassign
-    ? 'Transfer ticket ownership directly to another active member. The current holder will be notified.'
-    : 'Pass operational ownership and context to an active team member.';
+  const modalTitle = 'Pass to Colleague';
+  const modalSubtitle = 'Pass operational ownership and context to an active team member.';
 
   const selectedMember = members.find((m) => m.id === selectedUserId);
 
@@ -335,10 +317,8 @@ export const PassOrReassignModal = ({
                 </>
               ) : (
                 <>
-                  <span className="material-symbols-outlined text-sm">
-                    {isReassign ? 'assignment_ind' : 'forward'}
-                  </span>
-                  <span>{isReassign ? 'Confirm Reassignment' : 'Pass Ticket'}</span>
+                  <span className="material-symbols-outlined text-sm">forward</span>
+                  <span>Pass Ticket</span>
                 </>
               )}
             </button>
@@ -374,20 +354,6 @@ export const PassOrReassignModal = ({
               >
                 <span className="material-symbols-outlined text-sm">close</span>
               </button>
-            </div>
-          </div>
-        )}
-
-        {/* Reassign notification banner */}
-        {isReassign && (
-          <div className="p-3 rounded-lg bg-status-wip/10 border border-status-wip/30 flex items-start gap-2.5">
-            <span className="material-symbols-outlined text-status-wip text-lg mt-0.5 shrink-0">info</span>
-            <div className="text-body-sm text-text-secondary">
-              <strong className="text-text-primary">{shortRoleLabel} Reassignment Notice:</strong> Current holder{' '}
-              <strong className="text-text-primary">
-                {ticket?.assignee?.full_name || ticket?.assignee?.email || 'unassigned'}
-              </strong>{' '}
-              and the newly assigned member will both receive immediate notifications with your message.
             </div>
           </div>
         )}
@@ -515,8 +481,7 @@ export const PassOrReassignModal = ({
         <div className="space-y-1.5">
           <div className="flex items-center justify-between font-label-md text-label-md">
             <label htmlFor="handoff-message" className="text-text-primary">
-              {isReassign ? 'Reassignment Context & Instructions' : 'Handoff Message'}{' '}
-              <span className="text-severity-blocker">*</span>
+              Handoff Message <span className="text-severity-blocker">*</span>
             </label>
             <span
               className={`font-mono text-xs ${
@@ -539,11 +504,7 @@ export const PassOrReassignModal = ({
             value={message}
             onChange={(e) => setMessage(e.target.value)}
             onPaste={handlePaste}
-            placeholder={
-              isReassign
-                ? 'Provide detailed operational reason and directives for reassigning this ticket (min 10 characters)...'
-                : 'Provide handover notes, findings, relevant logs, and next steps for your colleague (min 10 characters)...'
-            }
+            placeholder="Provide handover notes, findings, relevant logs, and next steps for your colleague (min 10 characters)..."
             className={`w-full p-3 bg-canvas-main rounded-lg border font-body-sm text-body-sm text-text-primary placeholder:text-text-muted outline-none transition-colors resize-y ${
               trimmedMessage.length > 0 && trimmedMessage.length < 10
                 ? 'border-severity-blocker focus:border-severity-blocker'
@@ -616,7 +577,7 @@ export const PassOrReassignModal = ({
                       description
                     </span>
                     <span className="truncate font-medium text-text-primary">{item.name}</span>
-                    <span className="text-text-muted font-mono shrink-0">({formatBytes(item.size)})</span>
+                    <span className="text-text-muted font-mono shrink-0">({formatAttachmentBytes(item.size)})</span>
 
                     {/* Progress bar */}
                     {item.status === 'uploading' && (

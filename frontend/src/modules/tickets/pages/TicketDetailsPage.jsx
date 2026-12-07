@@ -9,6 +9,9 @@ import {
   getUserRoleInTicketOrg,
   getVerifyCloseActionState,
   getTicketGovernanceActionState,
+  canUserEditTicket,
+  canUserChangeTicketSeverity,
+  getValidStatusTransitions,
 } from '../utils/ticketPermissions';
 import { isEffectiveProjectViewer } from '../../roles-permissions/constants/roleDefinitions';
 import { TicketCommentBox } from '../components/TicketCommentBox';
@@ -19,6 +22,10 @@ import { PassOrReassignModal } from '../components/PassOrReassignModal';
 import { HoldTicketModal } from '../components/HoldTicketModal';
 import { CloseTicketModal } from '../components/CloseTicketModal';
 import { ReopenTicketModal } from '../components/ReopenTicketModal';
+import { EditTicketModal } from '../components/EditTicketModal';
+import { StatusChangeModal } from '../components/StatusChangeModal';
+import { SeverityChangeModal } from '../components/SeverityChangeModal';
+import { ReassignTicketModal } from '../components/ReassignTicketModal';
 import { RelatedTaskCard } from '../components/RelatedTaskCard';
 import { Modal } from '../../../components/common/Modal';
 import { RcaFormModal } from '../../rca/components/RcaFormModal';
@@ -43,13 +50,15 @@ export const TicketDetailsPage = () => {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
 
-  // Status & Severity menu toggles
+  // Status & Modal toggles
   const [isActionMenuOpen, setIsActionMenuOpen] = useState(false);
-  const [isSeverityMenuOpen, setIsSeverityMenuOpen] = useState(false);
   const [isEditingTitle, setIsEditingTitle] = useState(false);
   const [titleInput, setTitleInput] = useState('');
 
   // Modals state
+  const [isEditModalOpen, setIsEditModalOpen] = useState(false);
+  const [isStatusModalOpen, setIsStatusModalOpen] = useState(false);
+  const [isSeverityModalOpen, setIsSeverityModalOpen] = useState(false);
   const [isPassModalOpen, setIsPassModalOpen] = useState(false);
   const [isReassignModalOpen, setIsReassignModalOpen] = useState(false);
   const [isHoldModalOpen, setIsHoldModalOpen] = useState(false);
@@ -69,7 +78,6 @@ export const TicketDetailsPage = () => {
   const [isAccepting, setIsAccepting] = useState(false);
 
   const actionMenuRef = useRef(null);
-  const severityMenuRef = useRef(null);
   const isAcceptingRef = useRef(false);
   const ticketRef = useRef(null);
   ticketRef.current = ticket;
@@ -102,14 +110,10 @@ export const TicketDetailsPage = () => {
       if (actionMenuRef.current && !actionMenuRef.current.contains(e.target)) {
         setIsActionMenuOpen(false);
       }
-      if (severityMenuRef.current && !severityMenuRef.current.contains(e.target)) {
-        setIsSeverityMenuOpen(false);
-      }
     };
     const handleKeyDown = (e) => {
       if (e.key === 'Escape') {
         setIsActionMenuOpen(false);
-        setIsSeverityMenuOpen(false);
       }
     };
     document.addEventListener('mousedown', handleClickOutside);
@@ -327,20 +331,6 @@ export const TicketDetailsPage = () => {
     }
   };
 
-  // Update Severity
-  const handleSeverityChange = async (newSeverity) => {
-    setIsSeverityMenuOpen(false);
-    if (!ticket || ticket.severity === newSeverity) return;
-    try {
-      setTicket(prev => ({ ...prev, severity: newSeverity }));
-      await ticketsService.updateTicket(id, { severity: newSeverity });
-      fetchTicket();
-    } catch (err) {
-      console.error('Failed to update severity:', err);
-      fetchTicket();
-    }
-  };
-
   // Update Title
   const handleSaveTitle = async () => {
     if (!titleInput.trim() || titleInput === ticket.title) {
@@ -408,18 +398,11 @@ export const TicketDetailsPage = () => {
       minute: '2-digit',
     });
   }, [ticket?.assigned_at]);
-  const isTicketViewer = isEffectiveProjectViewer(currentUser, ticket?.project);
-  const callerOrgRole = getUserRoleInTicketOrg(currentUser, ticket);
-  const canEditTicket = Boolean(
-    currentUser &&
-      !isTicketViewer &&
-      (
-        isOwner ||
-        canGovernTicket ||
-        callerOrgRole === 'admin' ||
-        isAssignee ||
-        ticket?.reporter_id === currentUserId
-      )
+  const canEditTicket = canUserEditTicket(currentUser, ticket);
+  const canChangeSeverity = canUserChangeTicketSeverity(currentUser, ticket);
+  const validStatusTransitions = useMemo(
+    () => getValidStatusTransitions(currentUser, ticket),
+    [currentUser, ticket]
   );
 
   // Latest handoff determination
@@ -870,7 +853,29 @@ export const TicketDetailsPage = () => {
             </div>
 
             {/* Quick Top Actions */}
-            <div className="flex items-center gap-space-xs relative">
+            <div className="flex flex-wrap items-center gap-space-xs relative">
+              {canEditTicket && (
+                <button
+                  type="button"
+                  onClick={() => setIsEditModalOpen(true)}
+                  className="h-9 px-3.5 rounded-lg bg-canvas-lavender hover:bg-surface-container text-text-primary font-label-md text-label-md flex items-center gap-1.5 transition-colors shadow-sm"
+                >
+                  <span className="material-symbols-outlined text-base">edit</span>
+                  <span>Edit</span>
+                </button>
+              )}
+
+              {validStatusTransitions.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setIsStatusModalOpen(true)}
+                  className="h-9 px-3.5 rounded-lg bg-canvas-lavender hover:bg-surface-container text-text-primary font-label-md text-label-md flex items-center gap-1.5 transition-colors shadow-sm"
+                >
+                  <span className="material-symbols-outlined text-base">published_with_changes</span>
+                  <span>Status</span>
+                </button>
+              )}
+
               {/* Lifecycle Actions Dropdown (Replaces free Change Status dropdown) */}
               <div className="relative inline-block" ref={actionMenuRef}>
                 <button
@@ -1003,32 +1008,17 @@ export const TicketDetailsPage = () => {
                 )}
               </div>
 
-              {/* Change Severity Dropdown */}
-              <div className="relative inline-block" ref={severityMenuRef}>
+              {/* Change Severity Modal Trigger (No direct dropdown bypass) */}
+              {canChangeSeverity && (
                 <button
                   type="button"
-                  onClick={() => setIsSeverityMenuOpen(prev => !prev)}
+                  onClick={() => setIsSeverityModalOpen(true)}
                   className="h-9 px-3.5 rounded-lg bg-canvas-lavender hover:bg-surface-container text-text-primary font-label-md text-label-md flex items-center gap-1.5 transition-colors shadow-sm"
                 >
                   <span className="material-symbols-outlined text-base">priority_high</span>
                   <span>Severity</span>
-                  <span className="material-symbols-outlined text-xs">expand_more</span>
                 </button>
-                {isSeverityMenuOpen && (
-                  <div className="absolute right-0 mt-1 w-40 bg-surface-card rounded-xl shadow-lg border border-border-subtle py-1 z-30 animate-in fade-in">
-                    {TICKET_SEVERITIES.map(sev => (
-                      <button
-                        key={sev}
-                        onClick={() => handleSeverityChange(sev)}
-                        className={`w-full text-left px-3 py-2 text-label-sm font-label-sm flex items-center justify-between hover:bg-canvas-lavender ${ticket.severity === sev ? 'text-primary font-bold' : 'text-text-primary'}`}
-                      >
-                        <span>{SEVERITY_CONFIG[sev]?.shortLabel}</span>
-                        {ticket.severity === sev && <span className="material-symbols-outlined text-sm">check</span>}
-                      </button>
-                    ))}
-                  </div>
-                )}
-              </div>
+              )}
 
               {/* Back to list */}
               <button
@@ -1450,7 +1440,48 @@ export const TicketDetailsPage = () => {
       {/* Action Modals */}
       {/* ===================================================================== */}
 
-      {/* Pass to Colleague Modal */}
+      {/* Edit Ticket Modal (Prompt 42) */}
+      <EditTicketModal
+        isOpen={isEditModalOpen}
+        onClose={() => setIsEditModalOpen(false)}
+        ticket={ticket}
+        onUpdated={(updated) => {
+          setTicket(updated);
+          fetchTicket();
+        }}
+      />
+
+      {/* Status Change Modal (Prompt 43) */}
+      <StatusChangeModal
+        isOpen={isStatusModalOpen}
+        onClose={() => setIsStatusModalOpen(false)}
+        ticket={ticket}
+        onUpdated={(updated) => {
+          setTicket(updated);
+          fetchTicket();
+        }}
+        onError={(msg) => {
+          setActionError(msg);
+          fetchTicket();
+        }}
+      />
+
+      {/* Severity Change Modal (Prompt 44) */}
+      <SeverityChangeModal
+        isOpen={isSeverityModalOpen}
+        onClose={() => setIsSeverityModalOpen(false)}
+        ticket={ticket}
+        onUpdated={(updated) => {
+          setTicket(updated);
+          fetchTicket();
+        }}
+        onError={(msg) => {
+          setActionError(msg);
+          fetchTicket();
+        }}
+      />
+
+      {/* Pass to Colleague Modal (Manual Handover) */}
       <PassOrReassignModal
         isOpen={isPassModalOpen}
         onClose={() => setIsPassModalOpen(false)}
@@ -1465,12 +1496,11 @@ export const TicketDetailsPage = () => {
         }}
       />
 
-      {/* Owner Reassign Modal */}
-      <PassOrReassignModal
+      {/* Governance Reassign Modal (Prompt 45) */}
+      <ReassignTicketModal
         isOpen={isReassignModalOpen}
         onClose={() => setIsReassignModalOpen(false)}
         ticket={ticket}
-        mode="reassign"
         onSuccess={(updated) => {
           setTicket(updated);
           fetchTicket();
