@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom';
 import { useNavigate } from 'react-router-dom';
 import axios from 'axios';
 import { searchService } from '../../services/api';
+import EmptyState from '../../modules/design-system/components/EmptyState';
 
 /**
  * Builds the canonical path for an entity within the workspace.
@@ -989,29 +990,24 @@ export const GlobalSearchOverlay = ({ isOpen, onClose, onSelectResult }) => {
 
             {/* EMPTY SEARCH RESULTS FALLBACK */}
             {query.trim().length >= 2 && !error && !isLoading && !hasResults && (
-              <div className="py-space-xl flex flex-col items-center justify-center text-center space-y-space-md">
-                <div className="w-14 h-14 rounded-full bg-surface-container flex items-center justify-center text-text-muted">
-                  <span className="material-symbols-outlined text-[28px]">search_off</span>
-                </div>
-                <div className="space-y-1">
-                  <span className="font-headline-md text-headline-md text-text-primary">
-                    No matches found for "{query}"
-                  </span>
-                  <p className="font-body-md text-body-md text-text-secondary max-w-sm">
-                    We couldn't find anything matching your search in {activeCategory === 'all' ? 'the workspace' : activeCategory}. Check for typos or reset filters.
-                  </p>
-                </div>
-                <button
-                  onClick={() => {
-                    setQuery('');
-                    setActiveCategory('all');
+              <div className="py-4">
+                <EmptyState
+                  variant="search"
+                  icon="search_off"
+                  title={`No matches found for "${query}"`}
+                  description={`We couldn't find anything matching your search in ${
+                    activeCategory === 'all' ? 'the workspace' : activeCategory
+                  }. Check for typos or reset filters.`}
+                  secondaryAction={{
+                    label: 'Clear Filters & Reset',
+                    onClick: () => {
+                      setQuery('');
+                      setActiveCategory('all');
+                    },
                   }}
-                  className="h-9 px-4 rounded-lg bg-surface-container hover:bg-surface-container-high text-primary font-label-md text-label-md flex items-center gap-1.5 transition-colors cursor-pointer"
-                  type="button"
-                >
-                  <span className="material-symbols-outlined text-[16px]">restart_alt</span>
-                  <span>Clear Filters & Reset</span>
-                </button>
+                  compact
+                  className="border-0 shadow-none"
+                />
               </div>
             )}
           </div>

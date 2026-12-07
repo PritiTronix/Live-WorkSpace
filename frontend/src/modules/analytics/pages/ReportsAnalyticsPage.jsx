@@ -3,6 +3,8 @@ import { analyticsService } from '../../../services/analyticsService';
 import { projectsService } from '../../../services/projectsService';
 import AnalyticsExportModal from '../components/AnalyticsExportModal';
 import { resolveApiUrl } from '../../../utils/apiUrl';
+import { EmptyState, ErrorState } from '../../design-system';
+import { useToast } from '../../../context/ToastContext';
 
 export const ReportsAnalyticsPage = () => {
   // Filters state (Misleading squad filter removed F-08)
@@ -14,9 +16,11 @@ export const ReportsAnalyticsPage = () => {
   const [dashboardData, setDashboardData] = useState(null);
   const [projectsList, setProjectsList] = useState([]);
   const [isLoading, setIsLoading] = useState(true);
+  const [loadError, setLoadError] = useState(null);
   const [lastFetchedAt, setLastFetchedAt] = useState(null);
   const [isExportModalOpen, setIsExportModalOpen] = useState(false);
   const [activeTooltipIndex, setActiveTooltipIndex] = useState(null);
+  const toast = useToast();
 
   // Load projects for filter dropdown
   useEffect(() => {
@@ -31,6 +35,7 @@ export const ReportsAnalyticsPage = () => {
   // Fetch telemetry dashboard data
   const fetchDashboard = () => {
     setIsLoading(true);
+    setLoadError(null);
     analyticsService
       .getDashboard({
         time_horizon: timeHorizon,
@@ -44,6 +49,8 @@ export const ReportsAnalyticsPage = () => {
       })
       .catch((err) => {
         console.error('Failed to load analytics telemetry:', err);
+        setLoadError('Unable to load analytics telemetry. Please retry.');
+        toast.apiError(err, 'Unable to load analytics telemetry.');
         setIsLoading(false);
       });
   };
@@ -421,10 +428,27 @@ export const ReportsAnalyticsPage = () => {
 
           {/* SVG Area Chart */}
           <div className="relative w-full overflow-hidden pt-2">
-            {trendItems.length === 0 ? (
-              <div className="h-52 flex items-center justify-center text-body-sm text-text-muted">
-                No ticket activity in the selected window.
-              </div>
+            {loadError ? (
+              <ErrorState
+                variant="500"
+                title="Unable to Load Analytics"
+                description={loadError}
+                onRetry={fetchDashboard}
+              />
+            ) : trendItems.length === 0 ? (
+              <EmptyState
+                variant={projectId !== 'all' || severity !== 'all' ? 'filtered' : 'default'}
+                icon="monitoring"
+                title="No ticket activity in the selected window"
+                description="No telemetry events match the active date horizon or filters."
+                secondaryAction={
+                  projectId !== 'all' || severity !== 'all'
+                    ? { label: 'Reset Filters', onClick: handleResetFilters }
+                    : null
+                }
+                compact
+                className="border-0 shadow-none"
+              />
             ) : (
               <svg
                 viewBox={`0 0 ${chartWidth} ${chartHeight}`}
@@ -773,8 +797,15 @@ export const ReportsAnalyticsPage = () => {
             <tbody className="divide-y divide-border-subtle text-body-sm">
               {employees.length === 0 ? (
                 <tr>
-                  <td colSpan={6} className="py-8 text-center text-text-muted">
-                    No active engineer records available for this filter horizon.
+                  <td colSpan={6} className="p-4">
+                    <EmptyState
+                      variant={projectId !== 'all' || severity !== 'all' ? 'filtered' : 'default'}
+                      icon="group_off"
+                      title="No engineer workload records"
+                      description="No active engineer records available for this filter horizon."
+                      compact
+                      className="border-0 shadow-none"
+                    />
                   </td>
                 </tr>
               ) : (

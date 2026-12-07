@@ -16,6 +16,7 @@ export const useTickets = ({
   initialStatus = 'all',
   initialSla = 'all',
   initialTaskId = 'all',
+  initialAck = 'all',
   autoConnectWs = true,
 } = {}) => {
   const [search, setSearch] = useState(initialSearch);
@@ -23,6 +24,7 @@ export const useTickets = ({
   const [statusFilter, setStatusFilter] = useState(initialStatus);
   const [slaFilter, setSlaFilter] = useState(initialSla);
   const [taskFilter, setTaskFilter] = useState(initialTaskId);
+  const [ackFilter, setAckFilter] = useState(initialAck);
 
   const [tickets, setTickets] = useState([]);
   const [stats, setStats] = useState(null);
@@ -50,6 +52,7 @@ export const useTickets = ({
       if (statusFilter !== 'all') params.status = statusFilter.toLowerCase();
       if (slaFilter !== 'all') params.sla = slaFilter.toLowerCase();
       if (taskFilter && taskFilter !== 'all') params.task_id = taskFilter;
+      if (ackFilter && ackFilter !== 'all') params.ack = ackFilter.toLowerCase();
 
       const [statsData, ticketsData] = await Promise.all([
         ticketsService.getStats().catch((err) => {
@@ -85,7 +88,7 @@ export const useTickets = ({
       setLoading(false);
       setIsRetrying(false);
     }
-  }, [search, severityFilter, statusFilter, slaFilter, taskFilter]);
+  }, [search, severityFilter, statusFilter, slaFilter, taskFilter, ackFilter]);
 
   useEffect(() => {
     fetchTicketsData();
@@ -228,9 +231,9 @@ export const useTickets = ({
       return false;
     }
 
-    // Direct transition to closed requires owner verification
+    // Direct transition to closed requires verification by Owner, Manager, or Team Lead
     if (normalizedTarget === 'closed') {
-      setActionError("Closing a ticket requires owner verification. Open the ticket to verify & close.");
+      setActionError("Closing a ticket requires verification by an Owner, Manager, or Team Lead. Open the ticket to verify & close.");
       return false;
     }
 
@@ -239,7 +242,7 @@ export const useTickets = ({
       if (['wip', 'in_progress'].includes(currentStatus)) {
         setActionError("Tickets in progress cannot be moved back to open. Pass it on with a message instead.");
       } else {
-        setActionError("Reopening a ticket requires owner authorization and a message. Open the ticket to reopen.");
+        setActionError("Reopening a ticket requires authorization from an Owner or creator Manager/Team Lead and a message. Open the ticket to reopen.");
       }
       return false;
     }
@@ -277,6 +280,7 @@ export const useTickets = ({
     setStatusFilter('all');
     setSlaFilter('all');
     setTaskFilter('all');
+    setAckFilter('all');
   }, []);
 
   return {
@@ -300,6 +304,8 @@ export const useTickets = ({
     setSlaFilter,
     taskFilter,
     setTaskFilter,
+    ackFilter,
+    setAckFilter,
     hasResolvedTickets,
     updateTicketStatus,
     fetchTicketsData,

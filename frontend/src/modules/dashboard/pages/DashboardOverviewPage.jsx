@@ -1,9 +1,11 @@
-import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
-import { dashboardService, connectDashboardWebSocket, safeCloseWebSocket, authService, resolveApiUrl } from '../../../services/api';
+import { dashboardService, connectDashboardWebSocket, safeCloseWebSocket, authService, resolveApiUrl, getApiErrorMessage } from '../../../services/api';
 import { useClock } from '../../../utils/greeting';
 import { pluralize } from '../../../utils/pluralize';
 import WelcomeModal from '../components/WelcomeModal';
+import EmptyState from '../../design-system/components/EmptyState';
+import { useToast } from '../../../context/ToastContext';
 import {
   TASK_STATUS_FILTER,
   TICKET_STATUS_FILTER,
@@ -11,6 +13,58 @@ import {
   SLA_FILTER,
   DASHBOARD_ROUTES,
 } from '../../../constants/navigation';
+
+const isFiniteNonNegNumber = (val) => typeof val === 'number' && Number.isFinite(val) && val >= 0;
+
+const isValidDashboardMetrics = (data) => {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return false;
+  return (
+    isFiniteNonNegNumber(data.total_projects) &&
+    isFiniteNonNegNumber(data.total_tasks) &&
+    isFiniteNonNegNumber(data.my_tasks) &&
+    isFiniteNonNegNumber(data.my_tickets) &&
+    isFiniteNonNegNumber(data.open_tickets) &&
+    isFiniteNonNegNumber(data.work_in_progress) &&
+    isFiniteNonNegNumber(data.on_hold) &&
+    isFiniteNonNegNumber(data.sla_breached)
+  );
+};
+
+const isValidTasksBreakdown = (data) => {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return false;
+  return (
+    isFiniteNonNegNumber(data.total) &&
+    isFiniteNonNegNumber(data.done) &&
+    isFiniteNonNegNumber(data.in_progress) &&
+    isFiniteNonNegNumber(data.in_review) &&
+    isFiniteNonNegNumber(data.to_do) &&
+    isFiniteNonNegNumber(data.completion_rate)
+  );
+};
+
+const isValidTicketsSeverity = (data) => {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return false;
+  return (
+    isFiniteNonNegNumber(data.total_active) &&
+    isFiniteNonNegNumber(data.blocker) &&
+    isFiniteNonNegNumber(data.critical) &&
+    isFiniteNonNegNumber(data.major) &&
+    isFiniteNonNegNumber(data.minor) &&
+    isFiniteNonNegNumber(data.violations_24h)
+  );
+};
+
+const isValidSlaPerformance = (data) => {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return false;
+  return (
+    isFiniteNonNegNumber(data.resolved_rolling_total) &&
+    Array.isArray(data.rolling_days) &&
+    typeof data.average_mttr === 'string'
+  );
+};
+
+const isRequestCanceled = (err) =>
+  err?.name === 'CanceledError' || err?.code === 'ERR_CANCELED' || err?.name === 'AbortError';
 
 export const DashboardOverviewPage = () => {
   const navigate = useNavigate();
@@ -28,50 +82,15 @@ export const DashboardOverviewPage = () => {
   // Real-time clock and dynamic greeting (per-user, accurate time bands, localized date)
   const { greeting, formattedDate } = useClock(currentUser);
 
-  // Metrics states (defaults with no fake numbers)
-  const [metrics, setMetrics] = useState({
-    total_projects: 0,
-    projects_this_month: null,
-    total_tasks: 0,
-    tasks_completion_rate: null,
-    my_tasks: 0,
-    my_tasks_due_today: null,
-    open_tickets: 0,
-    triage_count: null,
-    work_in_progress: 0,
-    active_squads_count: null,
-    on_hold: 0,
-    on_hold_subtext: null,
-    sla_breached: 0,
-    sla_compliance_rate: null,
-  });
+  // Authoritative backend data states (null until validated response is received for active scope)
+  const [metrics, setMetrics] = useState(null);
+  const [tasksBreakdown, setTasksBreakdown] = useState(null);
+  const [ticketsSeverity, setTicketsSeverity] = useState(null);
+  const [slaPerformance, setSlaPerformance] = useState(null);
 
-  const [tasksBreakdown, setTasksBreakdown] = useState({
-    total: 0,
-    done: 0,
-    in_progress: 0,
-    in_review: 0,
-    to_do: 0,
-    completion_rate: 0.0,
-  });
-
-  const [ticketsSeverity, setTicketsSeverity] = useState({
-    total_active: 0,
-    blocker: 0,
-    critical: 0,
-    major: 0,
-    minor: 0,
-    violations_24h: 0,
-  });
-
-  const [slaPerformance, setSlaPerformance] = useState({
-    adherence_rate: null,
-    adherence_delta: null,
-    average_mttr: '—',
-    mttr_delta: null,
-    resolved_rolling_total: 0,
-    rolling_days: [],
-  });
+  const [isInitialLoading, setIsInitialLoading] = useState(true);
+  const [isRefreshing, setIsRefreshing] = useState(false);
+  const [summaryError, setSummaryError] = useState(null);
 
   const [projectProgress, setProjectProgress] = useState([]);
   const [teamWorkload, setTeamWorkload] = useState([]);
@@ -84,7 +103,25 @@ export const DashboardOverviewPage = () => {
   const [isExporting, setIsExporting] = useState(false);
   const [isExportMenuOpen, setIsExportMenuOpen] = useState(false);
   const [exportToast, setExportToast] = useState(null);
-  const exportMenuRef = React.useRef(null);
+  const exportMenuRef = useRef(null);
+  const fetchDashboardDataRef = useRef(null);
+  const syncRefreshTimerRef = useRef(null);
+  const abortControllerRef = useRef(null);
+  const requestSeqRef = useRef(0);
+  const loadedScopeRef = useRef(null);
+  const metricsRef = useRef(null);
+  const currentUserRef = useRef(currentUser);
+  const prevWsStatusRef = useRef('offline');
+  const hasConnectedWsOnceRef = useRef(false);
+
+  metricsRef.current = metrics;
+  currentUserRef.current = currentUser;
+
+  const currentUserId = currentUser?.id || '';
+  const currentOrgId = currentUser?.organization_id || '';
+  const scopeKey = `${currentUserId}:${currentOrgId}:${selectedTeam}:${selectedProject}:${selectedPeriod}`;
+  const activeScopeRef = useRef(scopeKey);
+  activeScopeRef.current = scopeKey;
 
   // Close export menu on outside click
   useEffect(() => {
@@ -169,9 +206,31 @@ export const DashboardOverviewPage = () => {
     }
   };
 
-  // Helper to fetch data with current filter
-  const fetchDashboardData = useCallback(async (paramsToUse) => {
-    const params = paramsToUse !== undefined ? paramsToUse : getFilterParams();
+  // Helper to fetch data with current filter, strict scope validation, and abort/stale protection
+  const fetchDashboardData = useCallback(async ({ paramsOverride, background = false } = {}) => {
+    const params = paramsOverride !== undefined ? paramsOverride : getFilterParams();
+    const requestScope = activeScopeRef.current;
+
+    if (abortControllerRef.current) {
+      abortControllerRef.current.abort();
+    }
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+
+    requestSeqRef.current += 1;
+    const requestId = requestSeqRef.current;
+
+    const hasValidSameScopeData =
+      background && loadedScopeRef.current === requestScope && metricsRef.current !== null;
+
+    if (hasValidSameScopeData) {
+      setIsRefreshing(true);
+    } else {
+      setIsInitialLoading(true);
+      setSummaryError(null);
+    }
+
+    const reqConfig = { signal: controller.signal };
 
     try {
       const [
@@ -183,33 +242,127 @@ export const DashboardOverviewPage = () => {
         twRes,
         ptRes,
         actRes,
-      ] = await Promise.all([
-        dashboardService.getMetrics(params),
-        dashboardService.getTasksBreakdown(params),
-        dashboardService.getTicketsSeverity(params),
-        dashboardService.getSlaPerformance(params),
-        dashboardService.getProjectProgress(params),
-        dashboardService.getTeamWorkload(params),
-        dashboardService.getPriorityTickets(params),
-        dashboardService.getActivityTimeline(params),
+      ] = await Promise.allSettled([
+        dashboardService.getMetrics(params, reqConfig),
+        dashboardService.getTasksBreakdown(params, reqConfig),
+        dashboardService.getTicketsSeverity(params, reqConfig),
+        dashboardService.getSlaPerformance(params, reqConfig),
+        dashboardService.getProjectProgress(params, reqConfig),
+        dashboardService.getTeamWorkload(params, reqConfig),
+        dashboardService.getPriorityTickets(params, reqConfig),
+        dashboardService.getActivityTimeline(params, reqConfig),
       ]);
 
-      if (mRes) setMetrics(mRes);
-      if (tbRes) setTasksBreakdown(tbRes);
-      if (tsRes) setTicketsSeverity(tsRes);
-      if (slaRes) setSlaPerformance(slaRes);
-      if (ppRes) setProjectProgress(ppRes);
-      if (twRes) setTeamWorkload(twRes);
-      if (ptRes) setPriorityTickets(ptRes);
-      if (actRes) setTimeline(actRes);
-    } catch (err) {
-      console.error('Failed to load dashboard data:', err);
+      // Discard aborted, superseded, or cross-scope responses
+      if (
+        controller.signal.aborted ||
+        requestId !== requestSeqRef.current ||
+        requestScope !== activeScopeRef.current
+      ) {
+        return;
+      }
+
+      if (mRes.status === 'fulfilled' && isValidDashboardMetrics(mRes.value)) {
+        setMetrics(mRes.value);
+        loadedScopeRef.current = requestScope;
+        setSummaryError(null);
+      } else {
+        const reason = mRes.status === 'rejected' ? mRes.reason : new Error('Incomplete summary metrics response');
+        if (!isRequestCanceled(reason)) {
+          console.error('Failed to load valid dashboard metrics:', reason);
+          // Preserve valid same-scope data during temporary failures; only show error if no data exists for this scope
+          if (loadedScopeRef.current !== requestScope || metricsRef.current === null) {
+            setSummaryError(getApiErrorMessage(reason, 'Unable to load dashboard summary metrics.'));
+          }
+        }
+      }
+
+      if (tbRes.status === 'fulfilled' && isValidTasksBreakdown(tbRes.value)) {
+        setTasksBreakdown(tbRes.value);
+      }
+      if (tsRes.status === 'fulfilled' && isValidTicketsSeverity(tsRes.value)) {
+        setTicketsSeverity(tsRes.value);
+      }
+      if (slaRes.status === 'fulfilled' && isValidSlaPerformance(slaRes.value)) {
+        setSlaPerformance(slaRes.value);
+      }
+      if (ppRes.status === 'fulfilled' && Array.isArray(ppRes.value)) {
+        setProjectProgress(ppRes.value);
+      }
+      if (twRes.status === 'fulfilled' && Array.isArray(twRes.value)) {
+        setTeamWorkload(twRes.value);
+      }
+      if (ptRes.status === 'fulfilled' && Array.isArray(ptRes.value)) {
+        setPriorityTickets(ptRes.value);
+      }
+      if (actRes.status === 'fulfilled' && Array.isArray(actRes.value)) {
+        setTimeline(actRes.value);
+      }
+    } finally {
+      if (requestId === requestSeqRef.current && !controller.signal.aborted) {
+        setIsInitialLoading(false);
+        setIsRefreshing(false);
+      }
     }
   }, [getFilterParams]);
 
+  fetchDashboardDataRef.current = fetchDashboardData;
+
+  const scheduleDashboardRefresh = useCallback(() => {
+    if (syncRefreshTimerRef.current) {
+      clearTimeout(syncRefreshTimerRef.current);
+    }
+    syncRefreshTimerRef.current = setTimeout(() => {
+      syncRefreshTimerRef.current = null;
+      fetchDashboardDataRef.current?.({ background: true });
+    }, 150);
+  }, []);
+
+  // Reset cached state if authenticated user or organization changes
   useEffect(() => {
-    // Current user profile
+    loadedScopeRef.current = null;
+    setMetrics(null);
+    setTasksBreakdown(null);
+    setTicketsSeverity(null);
+    setSlaPerformance(null);
+    setProjectProgress([]);
+    setTeamWorkload([]);
+    setPriorityTickets([]);
+    setTimeline([]);
+    setSummaryError(null);
+
+    dashboardService
+      .getFilters()
+      .then((f) => {
+        if (f) setFilterOptions(f);
+      })
+      .catch((err) => {
+        console.warn('Failed to load dashboard filters:', err);
+      });
+  }, [currentUserId, currentOrgId]);
+
+  // Fetch authoritative data whenever authenticated scope or filter selection changes
+  useEffect(() => {
+    if (loadedScopeRef.current !== scopeKey) {
+      setMetrics(null);
+      setSummaryError(null);
+    }
+    fetchDashboardData({ background: false });
+
+    return () => {
+      if (abortControllerRef.current) {
+        abortControllerRef.current.abort();
+        abortControllerRef.current = null;
+      }
+    };
+  }, [scopeKey, fetchDashboardData]);
+
+  // User profile, WebSocket live sync, and local mutation listeners
+  useEffect(() => {
+    let isMounted = true;
+
     authService.getCurrentUser().then((userData) => {
+      if (!isMounted) return;
       if (userData) {
         setCurrentUser(userData);
         if (userData.onboarding_completed === false) {
@@ -218,37 +371,120 @@ export const DashboardOverviewPage = () => {
       }
     });
 
-    // Dynamic filters
-    dashboardService.getFilters().then((f) => {
-      if (f) setFilterOptions(f);
-    });
+    const handleAuthUserUpdated = (e) => {
+      if (e?.detail) {
+        setCurrentUser(e.detail);
+      }
+    };
+    window.addEventListener('auth-user-updated', handleAuthUserUpdated);
 
-    // Initial load
-    fetchDashboardData(getFilterParams('all', 'all', 'all'));
+    const isEventInActiveOrg = (evt) => {
+      const eventOrg = evt?.workspace_id || evt?.organization_id || evt?.data?.organization_id || evt?.task?.organization_id;
+      const activeOrg = currentUserRef.current?.organization_id;
+      if (eventOrg && activeOrg && eventOrg !== activeOrg) {
+        return false;
+      }
+      return true;
+    };
 
-    // WebSocket connection with live sync status
     const ws = connectDashboardWebSocket(
       (event) => {
-        if (event.type === 'METRICS_UPDATE' && event.payload) {
-          setMetrics((prev) => ({ ...prev, ...event.payload }));
-        } else if (event.type === 'PRIORITY_TICKETS_UPDATE' && event.payload) {
-          setPriorityTickets(event.payload);
-        } else if (event.type === 'TIMELINE_NEW_EVENT' && event.payload) {
-          setTimeline((prev) => [event.payload, ...prev]);
+        if (!event || !isEventInActiveOrg(event)) return;
+        const evName = (event.event || event.type || '').toLowerCase();
+
+        // Trigger canonical scoped refetch rather than merging partial payloads
+        if (
+          evName === 'metrics_update' ||
+          evName === 'priority_tickets_update' ||
+          evName === 'timeline_new_event' ||
+          evName === 'task_created' ||
+          evName === 'task_updated' ||
+          evName === 'task_status_changed' ||
+          evName === 'task_deleted' ||
+          evName === 'ticket_created' ||
+          evName === 'ticket_updated' ||
+          evName === 'ticket_deleted' ||
+          evName === 'ticket_status_changed' ||
+          evName === 'ticket_severity_changed' ||
+          evName === 'ticket_acknowledged' ||
+          evName === 'ticket_handoff'
+        ) {
+          scheduleDashboardRefresh();
+        } else if (
+          evName === 'project_created' ||
+          evName === 'project_updated' ||
+          evName === 'project_deleted'
+        ) {
+          dashboardService
+            .getFilters()
+            .then((f) => {
+              if (f) setFilterOptions(f);
+            })
+            .catch(() => {});
+          scheduleDashboardRefresh();
         }
       },
       (err) => {
         console.warn('Dashboard WS error:', err);
       },
       (status) => {
+        const prevStatus = prevWsStatusRef.current;
+        prevWsStatusRef.current = status;
         setWsStatus(status);
+        if (status === 'connected') {
+          if (hasConnectedWsOnceRef.current && (prevStatus === 'reconnecting' || prevStatus === 'offline')) {
+            scheduleDashboardRefresh();
+          }
+          hasConnectedWsOnceRef.current = true;
+        }
       }
     );
 
+    const handleLocalSync = () => {
+      scheduleDashboardRefresh();
+    };
+    const handleProjectCreatedSync = () => {
+      dashboardService
+        .getFilters()
+        .then((f) => {
+          if (f) setFilterOptions(f);
+        })
+        .catch(() => {});
+      scheduleDashboardRefresh();
+    };
+    const handleVisibilitySync = () => {
+      if (document.visibilityState === 'visible') {
+        scheduleDashboardRefresh();
+      }
+    };
+
+    window.addEventListener('task-created', handleLocalSync);
+    window.addEventListener('task-updated', handleLocalSync);
+    window.addEventListener('task-deleted', handleLocalSync);
+    window.addEventListener('ticket-created', handleLocalSync);
+    window.addEventListener('ticket-updated', handleLocalSync);
+    window.addEventListener('ticket-deleted', handleLocalSync);
+    window.addEventListener('project-created', handleProjectCreatedSync);
+    document.addEventListener('visibilitychange', handleVisibilitySync);
+
     return () => {
+      isMounted = false;
+      window.removeEventListener('auth-user-updated', handleAuthUserUpdated);
+      window.removeEventListener('task-created', handleLocalSync);
+      window.removeEventListener('task-updated', handleLocalSync);
+      window.removeEventListener('task-deleted', handleLocalSync);
+      window.removeEventListener('ticket-created', handleLocalSync);
+      window.removeEventListener('ticket-updated', handleLocalSync);
+      window.removeEventListener('ticket-deleted', handleLocalSync);
+      window.removeEventListener('project-created', handleProjectCreatedSync);
+      document.removeEventListener('visibilitychange', handleVisibilitySync);
+      if (syncRefreshTimerRef.current) {
+        clearTimeout(syncRefreshTimerRef.current);
+        syncRefreshTimerRef.current = null;
+      }
       if (ws) safeCloseWebSocket(ws);
     };
-  }, []);
+  }, [currentUserId, currentOrgId, scheduleDashboardRefresh]);
 
   const handleDismissWelcomeModal = async () => {
     setShowWelcomeModal(false);
@@ -272,19 +508,67 @@ export const DashboardOverviewPage = () => {
     return true;
   });
 
+  // Safe chart view models when still loading initial scope
+  const safeTasksBreakdown = tasksBreakdown || {
+    total: 0,
+    done: 0,
+    in_progress: 0,
+    in_review: 0,
+    to_do: 0,
+    completion_rate: 0.0,
+  };
+  const safeTicketsSeverity = ticketsSeverity || {
+    total_active: 0,
+    blocker: 0,
+    critical: 0,
+    major: 0,
+    minor: 0,
+    violations_24h: 0,
+  };
+  const safeSlaPerformance = slaPerformance || {
+    adherence_rate: null,
+    adherence_delta: null,
+    average_mttr: '—',
+    mttr_delta: null,
+    resolved_rolling_total: 0,
+    rolling_days: [],
+  };
+
   // Dynamic ticket severity percentages
-  const totalActiveTickets = ticketsSeverity.total_active || 0;
-  const blockerPct = totalActiveTickets > 0 ? ((ticketsSeverity.blocker / totalActiveTickets) * 100).toFixed(1) : 0;
-  const criticalPct = totalActiveTickets > 0 ? ((ticketsSeverity.critical / totalActiveTickets) * 100).toFixed(1) : 0;
-  const majorPct = totalActiveTickets > 0 ? ((ticketsSeverity.major / totalActiveTickets) * 100).toFixed(1) : 0;
-  const minorPct = totalActiveTickets > 0 ? ((ticketsSeverity.minor / totalActiveTickets) * 100).toFixed(1) : 0;
+  const totalActiveTickets = safeTicketsSeverity.total_active || 0;
+  const blockerPct = totalActiveTickets > 0 ? ((safeTicketsSeverity.blocker / totalActiveTickets) * 100).toFixed(1) : 0;
+  const criticalPct = totalActiveTickets > 0 ? ((safeTicketsSeverity.critical / totalActiveTickets) * 100).toFixed(1) : 0;
+  const majorPct = totalActiveTickets > 0 ? ((safeTicketsSeverity.major / totalActiveTickets) * 100).toFixed(1) : 0;
+  const minorPct = totalActiveTickets > 0 ? ((safeTicketsSeverity.minor / totalActiveTickets) * 100).toFixed(1) : 0;
 
   // Donut chart calculations
-  const totalBreakdown = tasksBreakdown.total || 0;
-  const donePct = totalBreakdown > 0 ? Math.round((tasksBreakdown.done / totalBreakdown) * 100) : 0;
-  const inProgPct = totalBreakdown > 0 ? Math.round((tasksBreakdown.in_progress / totalBreakdown) * 100) : 0;
-  const inRevPct = totalBreakdown > 0 ? Math.round((tasksBreakdown.in_review / totalBreakdown) * 100) : 0;
+  const totalBreakdown = safeTasksBreakdown.total || 0;
+  const donePct = totalBreakdown > 0 ? Math.round((safeTasksBreakdown.done / totalBreakdown) * 100) : 0;
+  const inProgPct = totalBreakdown > 0 ? Math.round((safeTasksBreakdown.in_progress / totalBreakdown) * 100) : 0;
+  const inRevPct = totalBreakdown > 0 ? Math.round((safeTasksBreakdown.in_review / totalBreakdown) * 100) : 0;
   const todoPct = totalBreakdown > 0 ? Math.max(0, 100 - (donePct + inProgPct + inRevPct)) : 0;
+
+  const renderMetricValue = (val, isAlert = false) => {
+    if (!metrics) {
+      if (isInitialLoading) {
+        return <span className="inline-block h-9 w-14 rounded-lg bg-[#eae8f3] animate-pulse" aria-label="Loading" />;
+      }
+      return (
+        <span className="text-[#5d4f96] tracking-tight text-3xl font-extrabold leading-tight font-['Plus_Jakarta_Sans']">
+          —
+        </span>
+      );
+    }
+    return (
+      <span
+        className={`tracking-tight text-3xl font-extrabold leading-tight font-['Plus_Jakarta_Sans'] ${
+          isAlert ? 'text-severity-blocker' : 'text-text-primary'
+        }`}
+      >
+        {val}
+      </span>
+    );
+  };
 
   return (
     <div className="flex flex-col gap-6 max-w-7xl mx-auto pb-12 font-['Inter']">
@@ -375,9 +659,7 @@ export const DashboardOverviewPage = () => {
             <select
               value={selectedTeam}
               onChange={(e) => {
-                const val = e.target.value;
-                setSelectedTeam(val);
-                fetchDashboardData(getFilterParams(val, selectedProject, selectedPeriod));
+                setSelectedTeam(e.target.value);
               }}
               className="h-8 pl-2.5 pr-8 text-xs font-semibold rounded-lg bg-[#eae8f3] text-[#110e1b] border-none focus:ring-2 focus:ring-primary focus:outline-none cursor-pointer"
             >
@@ -399,9 +681,7 @@ export const DashboardOverviewPage = () => {
             <select
               value={selectedProject}
               onChange={(e) => {
-                const val = e.target.value;
-                setSelectedProject(val);
-                fetchDashboardData(getFilterParams(selectedTeam, val, selectedPeriod));
+                setSelectedProject(e.target.value);
               }}
               className="h-8 pl-2.5 pr-8 text-xs font-semibold rounded-lg bg-[#eae8f3] text-[#110e1b] border-none focus:ring-2 focus:ring-primary focus:outline-none cursor-pointer"
             >
@@ -425,7 +705,6 @@ export const DashboardOverviewPage = () => {
                 type="button"
                 onClick={() => {
                   setSelectedPeriod('all');
-                  fetchDashboardData(getFilterParams(selectedTeam, selectedProject, 'all'));
                 }}
                 className={`h-7 px-2.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
                   selectedPeriod === 'all'
@@ -442,7 +721,6 @@ export const DashboardOverviewPage = () => {
                   type="button"
                   onClick={() => {
                     setSelectedPeriod(opt.id);
-                    fetchDashboardData(getFilterParams(selectedTeam, selectedProject, opt.id));
                   }}
                   className={`h-7 px-2.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
                     selectedPeriod === opt.id
@@ -480,22 +758,40 @@ export const DashboardOverviewPage = () => {
         </div>
       </div>
 
-      {/* Row 1: Primary 4 Metric Stat Cards */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+      {/* Summary Error Banner (only when no valid summary has loaded for current scope) */}
+      {summaryError && !metrics && !isInitialLoading && (
+        <div
+          role="alert"
+          className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 rounded-xl bg-red-50 border border-red-200 text-red-900 text-xs sm:text-sm"
+        >
+          <div className="flex items-center gap-2">
+            <span className="material-symbols-outlined text-lg text-severity-blocker">error_outline</span>
+            <span>{summaryError}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => fetchDashboardData({ background: false })}
+            className="px-3 py-1.5 rounded-lg bg-surface-card border border-red-200 text-xs font-bold text-red-900 hover:bg-red-100 transition-colors cursor-pointer"
+          >
+            Retry
+          </button>
+        </div>
+      )}
+
+      {/* Row 1: Primary 5 Metric Stat Cards */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-5 gap-4">
         {/* Total Projects */}
         <Link
           to={DASHBOARD_ROUTES.PROJECTS}
-          aria-label={`Show ${metrics.total_projects} total ${metrics.total_projects === 1 ? 'project' : 'projects'}`}
-          className="flex flex-col gap-2 rounded-xl p-5 bg-surface-card border border-[#d5d0e6] shadow-sm hover:border-primary/50 hover:shadow-md transition-all cursor-pointer group focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+          aria-label={metrics ? `Show ${metrics.total_projects} total ${metrics.total_projects === 1 ? 'project' : 'projects'}` : 'Show total projects'}
+          className="min-w-0 flex flex-col gap-2 rounded-xl p-5 bg-surface-card border border-[#d5d0e6] shadow-sm hover:border-primary/50 hover:shadow-md transition-all cursor-pointer group focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
         >
           <span className="text-[#110e1b] text-sm font-medium leading-normal group-hover:text-primary transition-colors flex items-center justify-between">
             <span>Total Projects</span>
             <span className="material-symbols-outlined text-sm opacity-0 group-hover:opacity-100 transition-opacity">arrow_forward</span>
           </span>
-          <span className="text-[#110e1b] tracking-tight text-3xl font-extrabold leading-tight font-['Plus_Jakarta_Sans']">
-            {metrics.total_projects}
-          </span>
-          {metrics.projects_this_month ? (
+          {renderMetricValue(metrics?.total_projects)}
+          {metrics?.projects_this_month ? (
             <span className="text-[#078843] text-xs font-semibold leading-normal flex items-center gap-1">
               <span className="material-symbols-outlined text-sm">trending_up</span> +{metrics.projects_this_month} this month
             </span>
@@ -507,17 +803,15 @@ export const DashboardOverviewPage = () => {
         {/* Total Tasks */}
         <Link
           to={DASHBOARD_ROUTES.TASKS}
-          aria-label={`Show ${metrics.total_tasks} total ${metrics.total_tasks === 1 ? 'task' : 'tasks'}`}
-          className="flex flex-col gap-2 rounded-xl p-5 bg-surface-card border border-[#d5d0e6] shadow-sm hover:border-primary/50 hover:shadow-md transition-all cursor-pointer group focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+          aria-label={metrics ? `Show ${metrics.total_tasks} total ${metrics.total_tasks === 1 ? 'task' : 'tasks'}` : 'Show total tasks'}
+          className="min-w-0 flex flex-col gap-2 rounded-xl p-5 bg-surface-card border border-[#d5d0e6] shadow-sm hover:border-primary/50 hover:shadow-md transition-all cursor-pointer group focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
         >
           <span className="text-[#110e1b] text-sm font-medium leading-normal group-hover:text-primary transition-colors flex items-center justify-between">
             <span>Total Tasks</span>
             <span className="material-symbols-outlined text-sm opacity-0 group-hover:opacity-100 transition-opacity">arrow_forward</span>
           </span>
-          <span className="text-[#110e1b] tracking-tight text-3xl font-extrabold leading-tight font-['Plus_Jakarta_Sans']">
-            {metrics.total_tasks}
-          </span>
-          {metrics.tasks_completion_rate !== null && metrics.tasks_completion_rate !== undefined ? (
+          {renderMetricValue(metrics?.total_tasks)}
+          {metrics && metrics.tasks_completion_rate !== null && metrics.tasks_completion_rate !== undefined ? (
             <span className="text-[#5d4f96] text-xs font-medium leading-normal">
               {metrics.tasks_completion_rate}% completion
             </span>
@@ -529,17 +823,15 @@ export const DashboardOverviewPage = () => {
         {/* My Tasks */}
         <Link
           to={DASHBOARD_ROUTES.TASKS_MY}
-          aria-label={`Show ${metrics.my_tasks} my ${metrics.my_tasks === 1 ? 'task' : 'tasks'}`}
-          className="flex flex-col gap-2 rounded-xl p-5 bg-surface-card border border-[#d5d0e6] shadow-sm hover:border-primary/50 hover:shadow-md transition-all cursor-pointer group focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+          aria-label={metrics ? `Show ${metrics.my_tasks} my ${metrics.my_tasks === 1 ? 'task' : 'tasks'}` : 'Show my tasks'}
+          className="min-w-0 flex flex-col gap-2 rounded-xl p-5 bg-surface-card border border-[#d5d0e6] shadow-sm hover:border-primary/50 hover:shadow-md transition-all cursor-pointer group focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
         >
           <span className="text-[#110e1b] text-sm font-medium leading-normal group-hover:text-primary transition-colors flex items-center justify-between">
             <span>My Tasks</span>
             <span className="material-symbols-outlined text-sm opacity-0 group-hover:opacity-100 transition-opacity">arrow_forward</span>
           </span>
-          <span className="text-[#110e1b] tracking-tight text-3xl font-extrabold leading-tight font-['Plus_Jakarta_Sans']">
-            {metrics.my_tasks}
-          </span>
-          {metrics.my_tasks_due_today !== null && metrics.my_tasks_due_today !== undefined ? (
+          {renderMetricValue(metrics?.my_tasks)}
+          {metrics && metrics.my_tasks_due_today !== null && metrics.my_tasks_due_today !== undefined ? (
             <span className="text-[#5d4f96] text-xs font-medium leading-normal">
               {metrics.my_tasks_due_today} due today
             </span>
@@ -548,20 +840,52 @@ export const DashboardOverviewPage = () => {
           )}
         </Link>
 
+        {/* My Tickets */}
+        <Link
+          to={`${DASHBOARD_ROUTES.TICKETS}?assignee=me`}
+          aria-label={metrics ? `Show ${metrics.my_tickets ?? 0} my ${(metrics.my_tickets ?? 0) === 1 ? 'ticket' : 'tickets'}` : 'Show my tickets'}
+          className="min-w-0 flex flex-col gap-2 rounded-xl p-5 bg-surface-card border border-[#d5d0e6] shadow-sm hover:border-primary/50 hover:shadow-md transition-all cursor-pointer group focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+        >
+          <span className="text-[#110e1b] text-sm font-medium leading-normal group-hover:text-primary transition-colors flex items-center justify-between">
+            <span>My Tickets</span>
+            <span className="material-symbols-outlined text-sm opacity-0 group-hover:opacity-100 transition-opacity">arrow_forward</span>
+          </span>
+          {renderMetricValue(metrics?.my_tickets ?? 0)}
+          {metrics && ((metrics.my_tickets_pending_ack ?? 0) > 0 || (metrics.my_tickets_breached ?? 0) > 0 || (metrics.my_tickets_due_today ?? 0) > 0) ? (
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs leading-normal">
+              {(metrics.my_tickets_pending_ack ?? 0) > 0 && (
+                <span className="text-severity-critical font-semibold">
+                  {metrics.my_tickets_pending_ack} awaiting acknowledgment
+                </span>
+              )}
+              {(metrics.my_tickets_breached ?? 0) > 0 && (
+                <span className="text-severity-blocker font-semibold">
+                  {metrics.my_tickets_breached} breached
+                </span>
+              )}
+              {(metrics.my_tickets_due_today ?? 0) > 0 && (
+                <span className="text-[#5d4f96] font-medium">
+                  {metrics.my_tickets_due_today} due today
+                </span>
+              )}
+            </div>
+          ) : (
+            <span className="text-xs text-transparent select-none">•</span>
+          )}
+        </Link>
+
         {/* Open Tickets */}
         <Link
           to={DASHBOARD_ROUTES.TICKETS_BY_STATUS(TICKET_STATUS_FILTER.OPEN)}
-          aria-label={`Show ${metrics.open_tickets} open ${metrics.open_tickets === 1 ? 'ticket' : 'tickets'}`}
-          className="flex flex-col gap-2 rounded-xl p-5 bg-surface-card border border-[#d5d0e6] shadow-sm hover:border-primary/50 hover:shadow-md transition-all cursor-pointer group focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+          aria-label={metrics ? `Show ${metrics.open_tickets} open ${metrics.open_tickets === 1 ? 'ticket' : 'tickets'}` : 'Show open tickets'}
+          className="min-w-0 flex flex-col gap-2 rounded-xl p-5 bg-surface-card border border-[#d5d0e6] shadow-sm hover:border-primary/50 hover:shadow-md transition-all cursor-pointer group focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
         >
           <span className="text-[#110e1b] text-sm font-medium leading-normal group-hover:text-primary transition-colors flex items-center justify-between">
             <span>Open Tickets</span>
             <span className="material-symbols-outlined text-sm opacity-0 group-hover:opacity-100 transition-opacity">arrow_forward</span>
           </span>
-          <span className="text-[#110e1b] tracking-tight text-3xl font-extrabold leading-tight font-['Plus_Jakarta_Sans']">
-            {metrics.open_tickets}
-          </span>
-          {metrics.triage_count !== null && metrics.triage_count !== undefined ? (
+          {renderMetricValue(metrics?.open_tickets)}
+          {metrics && metrics.triage_count !== null && metrics.triage_count !== undefined ? (
             <span className="text-[#5d4f96] text-xs font-medium leading-normal">
               {metrics.triage_count} triage
             </span>
@@ -576,17 +900,15 @@ export const DashboardOverviewPage = () => {
         {/* Work in Progress */}
         <Link
           to={DASHBOARD_ROUTES.TICKETS_BY_STATUS(TICKET_STATUS_FILTER.IN_PROGRESS)}
-          aria-label={`Show ${metrics.work_in_progress} in progress ${metrics.work_in_progress === 1 ? 'ticket' : 'tickets'}`}
+          aria-label={metrics ? `Show ${metrics.work_in_progress} in progress ${metrics.work_in_progress === 1 ? 'ticket' : 'tickets'}` : 'Show work in progress tickets'}
           className="flex flex-col gap-2 rounded-xl p-5 bg-surface-card border border-[#d5d0e6] shadow-sm hover:border-primary/50 hover:shadow-md transition-all cursor-pointer group focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
         >
           <span className="text-[#110e1b] text-sm font-medium leading-normal group-hover:text-primary transition-colors flex items-center justify-between">
             <span>Work in Progress</span>
             <span className="material-symbols-outlined text-sm opacity-0 group-hover:opacity-100 transition-opacity">arrow_forward</span>
           </span>
-          <span className="text-[#110e1b] tracking-tight text-3xl font-extrabold leading-tight font-['Plus_Jakarta_Sans']">
-            {metrics.work_in_progress}
-          </span>
-          {(metrics.active_teams_count || metrics.active_squads_count) ? (
+          {renderMetricValue(metrics?.work_in_progress)}
+          {metrics && (metrics.active_teams_count || metrics.active_squads_count) ? (
             <span className="text-[#5d4f96] text-xs font-medium leading-normal">
               {pluralize(metrics.active_teams_count || metrics.active_squads_count, 'team')} active
             </span>
@@ -598,17 +920,15 @@ export const DashboardOverviewPage = () => {
         {/* On Hold */}
         <Link
           to={DASHBOARD_ROUTES.TICKETS_BY_STATUS(TICKET_STATUS_FILTER.ON_HOLD)}
-          aria-label={`Show ${metrics.on_hold} on hold ${metrics.on_hold === 1 ? 'ticket' : 'tickets'}`}
+          aria-label={metrics ? `Show ${metrics.on_hold} on hold ${metrics.on_hold === 1 ? 'ticket' : 'tickets'}` : 'Show on hold tickets'}
           className="flex flex-col gap-2 rounded-xl p-5 bg-surface-card border border-[#d5d0e6] shadow-sm hover:border-primary/50 hover:shadow-md transition-all cursor-pointer group focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
         >
           <span className="text-[#110e1b] text-sm font-medium leading-normal group-hover:text-primary transition-colors flex items-center justify-between">
             <span>On Hold</span>
             <span className="material-symbols-outlined text-sm opacity-0 group-hover:opacity-100 transition-opacity">arrow_forward</span>
           </span>
-          <span className="text-[#110e1b] tracking-tight text-3xl font-extrabold leading-tight font-['Plus_Jakarta_Sans']">
-            {metrics.on_hold}
-          </span>
-          {metrics.on_hold_subtext ? (
+          {renderMetricValue(metrics?.on_hold)}
+          {metrics?.on_hold_subtext ? (
             <span className="text-[#5d4f96] text-xs font-medium leading-normal">{metrics.on_hold_subtext}</span>
           ) : (
             <span className="text-xs text-transparent select-none">•</span>
@@ -618,33 +938,27 @@ export const DashboardOverviewPage = () => {
         {/* SLA Breached */}
         <Link
           to={DASHBOARD_ROUTES.TICKETS_BY_SLA(SLA_FILTER.BREACHED)}
-          aria-label={`Show ${metrics.sla_breached} SLA breached ${metrics.sla_breached === 1 ? 'ticket' : 'tickets'}`}
+          aria-label={metrics ? `Show ${metrics.sla_breached} SLA breached ${metrics.sla_breached === 1 ? 'ticket' : 'tickets'}` : 'Show SLA breached tickets'}
           className={`flex flex-col gap-2 rounded-xl p-5 bg-surface-card border border-[#d5d0e6] shadow-sm transition-all cursor-pointer group focus-visible:outline-none focus-visible:ring-2 ${
-            metrics.sla_breached > 0 ? 'hover:border-severity-blocker/50 hover:shadow-md focus-visible:ring-severity-blocker' : 'hover:border-primary/50 hover:shadow-md focus-visible:ring-primary'
+            (metrics?.sla_breached ?? 0) > 0 ? 'hover:border-severity-blocker/50 hover:shadow-md focus-visible:ring-severity-blocker' : 'hover:border-primary/50 hover:shadow-md focus-visible:ring-primary'
           }`}
         >
           <span
             className={`text-sm font-semibold leading-normal flex items-center justify-between ${
-              metrics.sla_breached > 0 ? 'text-severity-blocker' : 'text-[#110e1b] group-hover:text-primary transition-colors'
+              (metrics?.sla_breached ?? 0) > 0 ? 'text-severity-blocker' : 'text-[#110e1b] group-hover:text-primary transition-colors'
             }`}
           >
             <span>SLA Breached</span>
             <span className="material-symbols-outlined text-sm opacity-0 group-hover:opacity-100 transition-opacity">arrow_forward</span>
           </span>
-          <span
-            className={`tracking-tight text-3xl font-extrabold leading-tight font-['Plus_Jakarta_Sans'] ${
-              metrics.sla_breached > 0 ? 'text-severity-blocker' : 'text-[#110e1b]'
-            }`}
-          >
-            {metrics.sla_breached}
-          </span>
-          {metrics.sla_breached > 0 ? (
+          {renderMetricValue(metrics?.sla_breached, (metrics?.sla_breached ?? 0) > 0)}
+          {metrics && metrics.sla_breached > 0 ? (
             <span className="text-severity-blocker text-xs font-semibold leading-normal">
               {metrics.sla_compliance_rate !== null && metrics.sla_compliance_rate !== undefined
                 ? `${metrics.sla_compliance_rate}% SLA`
                 : 'breached'}
             </span>
-          ) : metrics.sla_compliance_rate !== null && metrics.sla_compliance_rate !== undefined ? (
+          ) : metrics && metrics.sla_compliance_rate !== null && metrics.sla_compliance_rate !== undefined ? (
             <span className="text-status-resolved text-xs font-semibold leading-normal flex items-center gap-1">
               <span className="material-symbols-outlined text-sm">check_circle</span>
               <span>{metrics.sla_compliance_rate}% SLA</span>
@@ -674,7 +988,7 @@ export const DashboardOverviewPage = () => {
           <div className="bg-surface-card rounded-xl p-5 border border-border-subtle shadow-sm flex flex-col justify-between">
             <Link
               to={DASHBOARD_ROUTES.TASKS}
-              aria-label={`Show all ${tasksBreakdown.total} tasks`}
+              aria-label={`Show all ${safeTasksBreakdown.total} tasks`}
               className="flex items-center justify-between mb-2 group cursor-pointer rounded-lg p-0.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
             >
               <div className="flex items-center gap-2">
@@ -687,7 +1001,7 @@ export const DashboardOverviewPage = () => {
                 </h3>
               </div>
               <span className="text-xs text-text-secondary group-hover:text-primary font-medium transition-colors">
-                {tasksBreakdown.total} Total
+                {tasksBreakdown ? `${safeTasksBreakdown.total} Total` : '—'}
               </span>
             </Link>
 
@@ -698,7 +1012,7 @@ export const DashboardOverviewPage = () => {
                   {/* Done */}
                   <Link
                     to={DASHBOARD_ROUTES.TASKS_BY_STATUS(TASK_STATUS_FILTER.DONE)}
-                    aria-label={`Show ${tasksBreakdown.done} done ${tasksBreakdown.done === 1 ? 'task' : 'tasks'}`}
+                    aria-label={`Show ${safeTasksBreakdown.done} done ${safeTasksBreakdown.done === 1 ? 'task' : 'tasks'}`}
                     className="cursor-pointer focus-visible:outline-none"
                   >
                     <circle
@@ -716,7 +1030,7 @@ export const DashboardOverviewPage = () => {
                   {/* In Progress */}
                   <Link
                     to={DASHBOARD_ROUTES.TASKS_BY_STATUS(TASK_STATUS_FILTER.IN_PROGRESS)}
-                    aria-label={`Show ${tasksBreakdown.in_progress} in progress ${tasksBreakdown.in_progress === 1 ? 'task' : 'tasks'}`}
+                    aria-label={`Show ${safeTasksBreakdown.in_progress} in progress ${safeTasksBreakdown.in_progress === 1 ? 'task' : 'tasks'}`}
                     className="cursor-pointer focus-visible:outline-none"
                   >
                     <circle
@@ -734,7 +1048,7 @@ export const DashboardOverviewPage = () => {
                   {/* Review */}
                   <Link
                     to={DASHBOARD_ROUTES.TASKS_BY_STATUS(TASK_STATUS_FILTER.IN_REVIEW)}
-                    aria-label={`Show ${tasksBreakdown.in_review} in review ${tasksBreakdown.in_review === 1 ? 'task' : 'tasks'}`}
+                    aria-label={`Show ${safeTasksBreakdown.in_review} in review ${safeTasksBreakdown.in_review === 1 ? 'task' : 'tasks'}`}
                     className="cursor-pointer focus-visible:outline-none"
                   >
                     <circle
@@ -752,7 +1066,7 @@ export const DashboardOverviewPage = () => {
                   {/* To Do */}
                   <Link
                     to={DASHBOARD_ROUTES.TASKS_BY_STATUS(TASK_STATUS_FILTER.TODO)}
-                    aria-label={`Show ${tasksBreakdown.to_do} to do ${tasksBreakdown.to_do === 1 ? 'task' : 'tasks'}`}
+                    aria-label={`Show ${safeTasksBreakdown.to_do} to do ${safeTasksBreakdown.to_do === 1 ? 'task' : 'tasks'}`}
                     className="cursor-pointer focus-visible:outline-none"
                   >
                     <circle
@@ -774,7 +1088,7 @@ export const DashboardOverviewPage = () => {
                 >
                   <span className="text-xs text-text-muted">Completed</span>
                   <span className="text-lg font-bold text-text-primary font-['Plus_Jakarta_Sans']">
-                    {tasksBreakdown.completion_rate}%
+                    {tasksBreakdown ? `${safeTasksBreakdown.completion_rate}%` : '—'}
                   </span>
                 </div>
               </div>
@@ -783,35 +1097,35 @@ export const DashboardOverviewPage = () => {
             <div className="grid grid-cols-2 gap-2 pt-3 border-t border-border-subtle text-xs">
               <Link
                 to={DASHBOARD_ROUTES.TASKS_BY_STATUS(TASK_STATUS_FILTER.DONE)}
-                aria-label={`Show ${tasksBreakdown.done} done ${tasksBreakdown.done === 1 ? 'task' : 'tasks'}`}
+                aria-label={`Show ${safeTasksBreakdown.done} done ${safeTasksBreakdown.done === 1 ? 'task' : 'tasks'}`}
                 className="flex items-center gap-1.5 p-1 -m-1 rounded hover:bg-surface-container-low transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-status-resolved group"
               >
                 <span className="w-2.5 h-2.5 rounded-full bg-status-resolved"></span>
-                <span className="text-text-secondary group-hover:text-text-primary">Done ({tasksBreakdown.done})</span>
+                <span className="text-text-secondary group-hover:text-text-primary">Done ({safeTasksBreakdown.done})</span>
               </Link>
               <Link
                 to={DASHBOARD_ROUTES.TASKS_BY_STATUS(TASK_STATUS_FILTER.IN_PROGRESS)}
-                aria-label={`Show ${tasksBreakdown.in_progress} in progress ${tasksBreakdown.in_progress === 1 ? 'task' : 'tasks'}`}
+                aria-label={`Show ${safeTasksBreakdown.in_progress} in progress ${safeTasksBreakdown.in_progress === 1 ? 'task' : 'tasks'}`}
                 className="flex items-center gap-1.5 p-1 -m-1 rounded hover:bg-surface-container-low transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-status-wip group"
               >
                 <span className="w-2.5 h-2.5 rounded-full bg-status-wip"></span>
-                <span className="text-text-secondary group-hover:text-text-primary">In Prog ({tasksBreakdown.in_progress})</span>
+                <span className="text-text-secondary group-hover:text-text-primary">In Prog ({safeTasksBreakdown.in_progress})</span>
               </Link>
               <Link
                 to={DASHBOARD_ROUTES.TASKS_BY_STATUS(TASK_STATUS_FILTER.IN_REVIEW)}
-                aria-label={`Show ${tasksBreakdown.in_review} in review ${tasksBreakdown.in_review === 1 ? 'task' : 'tasks'}`}
+                aria-label={`Show ${safeTasksBreakdown.in_review} in review ${safeTasksBreakdown.in_review === 1 ? 'task' : 'tasks'}`}
                 className="flex items-center gap-1.5 p-1 -m-1 rounded hover:bg-surface-container-low transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-status-open group"
               >
                 <span className="w-2.5 h-2.5 rounded-full bg-status-open"></span>
-                <span className="text-text-secondary group-hover:text-text-primary">Review ({tasksBreakdown.in_review})</span>
+                <span className="text-text-secondary group-hover:text-text-primary">Review ({safeTasksBreakdown.in_review})</span>
               </Link>
               <Link
                 to={DASHBOARD_ROUTES.TASKS_BY_STATUS(TASK_STATUS_FILTER.TODO)}
-                aria-label={`Show ${tasksBreakdown.to_do} to do ${tasksBreakdown.to_do === 1 ? 'task' : 'tasks'}`}
+                aria-label={`Show ${safeTasksBreakdown.to_do} to do ${safeTasksBreakdown.to_do === 1 ? 'task' : 'tasks'}`}
                 className="flex items-center gap-1.5 p-1 -m-1 rounded hover:bg-surface-container-low transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary group"
               >
                 <span className="w-2.5 h-2.5 rounded-full bg-[#c9c4d8]"></span>
-                <span className="text-text-secondary group-hover:text-text-primary">To Do ({tasksBreakdown.to_do})</span>
+                <span className="text-text-secondary group-hover:text-text-primary">To Do ({safeTasksBreakdown.to_do})</span>
               </Link>
             </div>
           </div>
@@ -827,10 +1141,10 @@ export const DashboardOverviewPage = () => {
               </div>
               <Link
                 to={DASHBOARD_ROUTES.TICKETS_BY_STATUS(TICKET_STATUS_FILTER.ACTIVE)}
-                aria-label={`Show ${ticketsSeverity.total_active} active ${ticketsSeverity.total_active === 1 ? 'ticket' : 'tickets'}`}
+                aria-label={`Show ${safeTicketsSeverity.total_active} active ${safeTicketsSeverity.total_active === 1 ? 'ticket' : 'tickets'}`}
                 className="text-xs font-semibold px-2 py-0.5 rounded bg-red-50 text-severity-blocker hover:bg-red-100 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-severity-blocker"
               >
-                {ticketsSeverity.total_active} Active
+                {ticketsSeverity ? `${safeTicketsSeverity.total_active} Active` : '—'}
               </Link>
             </div>
 
@@ -846,7 +1160,7 @@ export const DashboardOverviewPage = () => {
               <div className="space-y-2 pt-2">
                 <Link
                   to={DASHBOARD_ROUTES.TICKETS_BY_SEVERITY(TICKET_SEVERITY_FILTER.BLOCKER)}
-                  aria-label={`Show ${ticketsSeverity.blocker} blocker ${ticketsSeverity.blocker === 1 ? 'ticket' : 'tickets'}`}
+                  aria-label={`Show ${safeTicketsSeverity.blocker} blocker ${safeTicketsSeverity.blocker === 1 ? 'ticket' : 'tickets'}`}
                   className="flex items-center justify-between text-xs p-1.5 -mx-1.5 rounded hover:bg-red-50/50 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-severity-blocker group"
                 >
                   <div className="flex items-center gap-2">
@@ -854,13 +1168,13 @@ export const DashboardOverviewPage = () => {
                     <span className="font-medium text-text-primary group-hover:text-severity-blocker transition-colors">Blocker</span>
                   </div>
                   <span className="font-bold text-text-primary">
-                    {ticketsSeverity.blocker} tickets{' '}
+                    {safeTicketsSeverity.blocker} tickets{' '}
                     <span className="text-text-muted font-normal">({blockerPct}%)</span>
                   </span>
                 </Link>
                 <Link
                   to={DASHBOARD_ROUTES.TICKETS_BY_SEVERITY(TICKET_SEVERITY_FILTER.CRITICAL)}
-                  aria-label={`Show ${ticketsSeverity.critical} critical ${ticketsSeverity.critical === 1 ? 'ticket' : 'tickets'}`}
+                  aria-label={`Show ${safeTicketsSeverity.critical} critical ${safeTicketsSeverity.critical === 1 ? 'ticket' : 'tickets'}`}
                   className="flex items-center justify-between text-xs p-1.5 -mx-1.5 rounded hover:bg-amber-50/50 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-severity-critical group"
                 >
                   <div className="flex items-center gap-2">
@@ -868,13 +1182,13 @@ export const DashboardOverviewPage = () => {
                     <span className="font-medium text-text-primary group-hover:text-severity-critical transition-colors">Critical</span>
                   </div>
                   <span className="font-bold text-text-primary">
-                    {ticketsSeverity.critical} tickets{' '}
+                    {safeTicketsSeverity.critical} tickets{' '}
                     <span className="text-text-muted font-normal">({criticalPct}%)</span>
                   </span>
                 </Link>
                 <Link
                   to={DASHBOARD_ROUTES.TICKETS_BY_SEVERITY(TICKET_SEVERITY_FILTER.MAJOR)}
-                  aria-label={`Show ${ticketsSeverity.major} major ${ticketsSeverity.major === 1 ? 'ticket' : 'tickets'}`}
+                  aria-label={`Show ${safeTicketsSeverity.major} major ${safeTicketsSeverity.major === 1 ? 'ticket' : 'tickets'}`}
                   className="flex items-center justify-between text-xs p-1.5 -mx-1.5 rounded hover:bg-yellow-50/50 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-severity-major group"
                 >
                   <div className="flex items-center gap-2">
@@ -882,13 +1196,13 @@ export const DashboardOverviewPage = () => {
                     <span className="font-medium text-text-primary group-hover:text-severity-major transition-colors">Major</span>
                   </div>
                   <span className="font-bold text-text-primary">
-                    {ticketsSeverity.major} tickets{' '}
+                    {safeTicketsSeverity.major} tickets{' '}
                     <span className="text-text-muted font-normal">({majorPct}%)</span>
                   </span>
                 </Link>
                 <Link
                   to={DASHBOARD_ROUTES.TICKETS_BY_SEVERITY(TICKET_SEVERITY_FILTER.MINOR)}
-                  aria-label={`Show ${ticketsSeverity.minor} minor ${ticketsSeverity.minor === 1 ? 'ticket' : 'tickets'}`}
+                  aria-label={`Show ${safeTicketsSeverity.minor} minor ${safeTicketsSeverity.minor === 1 ? 'ticket' : 'tickets'}`}
                   className="flex items-center justify-between text-xs p-1.5 -mx-1.5 rounded hover:bg-blue-50/50 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-status-open group"
                 >
                   <div className="flex items-center gap-2">
@@ -896,7 +1210,7 @@ export const DashboardOverviewPage = () => {
                     <span className="font-medium text-text-primary group-hover:text-status-open transition-colors">Minor</span>
                   </div>
                   <span className="font-bold text-text-primary">
-                    {ticketsSeverity.minor} tickets{' '}
+                    {safeTicketsSeverity.minor} tickets{' '}
                     <span className="text-text-muted font-normal">({minorPct}%)</span>
                   </span>
                 </Link>
@@ -905,11 +1219,11 @@ export const DashboardOverviewPage = () => {
 
             <Link
               to={DASHBOARD_ROUTES.TICKETS_BY_SLA(SLA_FILTER.BREACHED)}
-              aria-label={`Show ${ticketsSeverity.violations_24h} SLA violations logged in last 24h`}
+              aria-label={`Show ${safeTicketsSeverity.violations_24h} SLA violations logged in last 24h`}
               title="Number of ticket SLA deadlines breached within the past 24 hours"
               className="block text-[11px] text-text-secondary hover:text-severity-blocker bg-surface-container-low hover:bg-red-50/50 p-2 rounded mt-3 text-center transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-severity-blocker"
             >
-              {ticketsSeverity.violations_24h} SLA violations logged in last 24h
+              {safeTicketsSeverity.violations_24h} SLA violations logged in last 24h
             </Link>
           </div>
 
@@ -930,7 +1244,7 @@ export const DashboardOverviewPage = () => {
             <div className="grid grid-cols-2 gap-3 my-2">
               <Link
                 to={DASHBOARD_ROUTES.SLA}
-                aria-label={`SLA Adherence: ${slaPerformance.adherence_rate !== null ? slaPerformance.adherence_rate + '%' : 'no data'}. View SLA governance`}
+                aria-label={`SLA Adherence: ${safeSlaPerformance.adherence_rate !== null ? safeSlaPerformance.adherence_rate + '%' : 'no data'}. View SLA governance`}
                 title="Percentage of tickets with deadlines resolved or progressing without an SLA breach: ((Total Timed Tickets - Breached Tickets) / Total Timed Tickets) × 100"
                 className="p-3 bg-surface-container-low hover:bg-green-50/40 rounded-lg border border-border-subtle hover:border-status-resolved/50 transition-all cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-status-resolved block group"
               >
@@ -939,19 +1253,19 @@ export const DashboardOverviewPage = () => {
                   <span className="material-symbols-outlined text-xs text-text-muted group-hover:text-status-resolved opacity-0 group-hover:opacity-100 transition-opacity">arrow_forward</span>
                 </div>
                 <div className="text-xl font-extrabold text-status-resolved font-['Plus_Jakarta_Sans'] mt-0.5">
-                  {slaPerformance.adherence_rate !== null ? `${slaPerformance.adherence_rate}%` : '—'}
+                  {safeSlaPerformance.adherence_rate !== null ? `${safeSlaPerformance.adherence_rate}%` : '—'}
                 </div>
-                {slaPerformance.adherence_delta && (
+                {safeSlaPerformance.adherence_delta && (
                   <div className="text-[11px] text-status-resolved flex items-center gap-0.5 mt-1 font-medium">
                     <span className="material-symbols-outlined text-[13px]">trending_up</span>{' '}
-                    {slaPerformance.adherence_delta} vs last week
+                    {safeSlaPerformance.adherence_delta} vs last week
                   </div>
                 )}
               </Link>
 
               <Link
                 to={DASHBOARD_ROUTES.ANALYTICS}
-                aria-label={`Average MTTR: ${slaPerformance.average_mttr}. View analytics`}
+                aria-label={`Average MTTR: ${safeSlaPerformance.average_mttr}. View analytics`}
                 title="Average duration from ticket creation to final resolution across all resolved tickets: Total Resolution Time / Total Resolved Tickets"
                 className="p-3 bg-surface-container-low hover:bg-primary/5 rounded-lg border border-border-subtle hover:border-primary/50 transition-all cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary block group"
               >
@@ -960,11 +1274,11 @@ export const DashboardOverviewPage = () => {
                   <span className="material-symbols-outlined text-xs text-text-muted group-hover:text-primary opacity-0 group-hover:opacity-100 transition-opacity">arrow_forward</span>
                 </div>
                 <div className="text-xl font-extrabold text-text-primary group-hover:text-primary transition-colors font-['Plus_Jakarta_Sans'] mt-0.5">
-                  {slaPerformance.average_mttr}
+                  {safeSlaPerformance.average_mttr}
                 </div>
-                {slaPerformance.mttr_delta && (
+                {safeSlaPerformance.mttr_delta && (
                   <div className="text-[11px] text-status-resolved flex items-center gap-0.5 mt-1 font-medium">
-                    <span className="material-symbols-outlined text-[13px]">timer</span> {slaPerformance.mttr_delta}
+                    <span className="material-symbols-outlined text-[13px]">timer</span> {safeSlaPerformance.mttr_delta}
                   </div>
                 )}
               </Link>
@@ -973,7 +1287,7 @@ export const DashboardOverviewPage = () => {
             {/* Mini Bar Sparkline */}
             <Link
               to={DASHBOARD_ROUTES.ANALYTICS}
-              aria-label={`View analytics: ${slaPerformance.resolved_rolling_total} total resolved tickets in rolling velocity`}
+              aria-label={`View analytics: ${safeSlaPerformance.resolved_rolling_total} total resolved tickets in rolling velocity`}
               title="Total number of tickets resolved over the rolling 7-day window"
               className="pt-2 block rounded-lg p-1.5 -m-1.5 hover:bg-surface-container-low transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary group"
             >
@@ -982,11 +1296,11 @@ export const DashboardOverviewPage = () => {
                   <span>Rolling Velocity (Resolved Tickets)</span>
                   <span className="material-symbols-outlined text-xs opacity-0 group-hover:opacity-100 transition-opacity">arrow_forward</span>
                 </span>
-                <span className="font-bold text-text-primary">{slaPerformance.resolved_rolling_total} total</span>
+                <span className="font-bold text-text-primary">{safeSlaPerformance.resolved_rolling_total} total</span>
               </div>
               <div className="flex items-end gap-1.5 h-10 w-full pt-1">
-                {slaPerformance.rolling_days && slaPerformance.rolling_days.length > 0 ? (
-                  slaPerformance.rolling_days.map((item, idx) => (
+                {safeSlaPerformance.rolling_days && safeSlaPerformance.rolling_days.length > 0 ? (
+                  safeSlaPerformance.rolling_days.map((item, idx) => (
                     <div
                       key={idx}
                       className="flex-1 rounded-t transition-all bg-secondary-container group-hover:bg-primary"
@@ -1053,7 +1367,13 @@ export const DashboardOverviewPage = () => {
                   </Link>
                 ))
               ) : (
-                <p className="text-xs text-text-muted py-4 text-center">No active projects found.</p>
+                <EmptyState
+                  compact
+                  icon="folder_open"
+                  title="No active projects"
+                  description="Active workspace projects will appear here once created."
+                  className="border-0 shadow-none"
+                />
               )}
             </div>
           </div>
@@ -1326,7 +1646,13 @@ export const DashboardOverviewPage = () => {
                 </div>
               ))
             ) : (
-              <p className="text-xs text-text-muted py-4">No recent activity recorded.</p>
+              <EmptyState
+                compact
+                icon="history"
+                title="No recent activity"
+                description="Workspace updates and incident transitions will appear here."
+                className="border-0 shadow-none"
+              />
             )}
           </div>
         </div>

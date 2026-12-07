@@ -173,8 +173,38 @@ export const projectsService = {
     return response.data;
   },
 
-  getProjectActivity: async (projectId) => {
+  getProjectOverviewActivity: async (projectId) => {
     const response = await apiClient.get(`/projects/${projectId}/overview/activity`);
+    return response.data;
+  },
+
+  /**
+   * Screen 42: Get aggregated project timeline (sprints, milestones, tasks, tickets)
+   * @param {string} projectId
+   */
+  getProjectTimeline: async (projectId) => {
+    const response = await apiClient.get(`/projects/${projectId}/timeline`);
+    return response.data;
+  },
+
+  /**
+   * Create a persisted project milestone
+   * @param {string} projectId
+   * @param {Object} milestoneData
+   */
+  createProjectMilestone: async (projectId, milestoneData) => {
+    const response = await apiClient.post(`/projects/${projectId}/milestones`, milestoneData);
+    return response.data;
+  },
+
+  /**
+   * Update a persisted project milestone
+   * @param {string} projectId
+   * @param {string} milestoneId
+   * @param {Object} milestoneData
+   */
+  updateProjectMilestone: async (projectId, milestoneId, milestoneData) => {
+    const response = await apiClient.patch(`/projects/${projectId}/milestones/${milestoneId}`, milestoneData);
     return response.data;
   },
 
@@ -301,7 +331,26 @@ export const projectsService = {
    * @param {Object} params - { category, actor_id, search }
    */
   getProjectActivity: async (projectId, params = {}) => {
-    const response = await apiClient.get('/audit-logs', { params: { project_id: projectId, ...params } });
+    const response = await apiClient.get(`/projects/${projectId}/activity`, { params });
+    return response.data;
+  },
+
+  /**
+   * Get project-level SLA policy (inherit workspace or project-specific override)
+   * @param {string} projectId
+   */
+  getProjectSlaPolicy: async (projectId) => {
+    const response = await apiClient.get(`/projects/${projectId}/sla-policy`);
+    return response.data;
+  },
+
+  /**
+   * Update project-level SLA policy (Owner / authorized Admin only)
+   * @param {string} projectId
+   * @param {Object} policyData
+   */
+  updateProjectSlaPolicy: async (projectId, policyData) => {
+    const response = await apiClient.put(`/projects/${projectId}/sla-policy`, policyData);
     return response.data;
   },
 };

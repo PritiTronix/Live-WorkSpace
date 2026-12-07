@@ -10,9 +10,16 @@ import { resolveApiUrl } from '../../../utils/apiUrl';
 /** Map notification type → Material Symbol icon name + color classes */
 export const TYPE_META = {
   sla_breach: { label: 'SLA Breach', icon: 'timer_off', color: 'text-severity-blocker', bg: 'bg-red-100' },
+  sla_warning: { label: 'SLA Warning', icon: 'hourglass_top', color: 'text-status-on-hold', bg: 'bg-amber-100' },
+  ticket_ack_overdue: { label: 'Ack Overdue', icon: 'schedule', color: 'text-severity-blocker', bg: 'bg-red-100' },
   ticket_assigned: { label: 'Ticket Assigned', icon: 'confirmation_number', color: 'text-status-open', bg: 'bg-blue-100' },
+  task_assigned: { label: 'Task Assigned', icon: 'task_alt', color: 'text-primary', bg: 'bg-canvas-lavender' },
   mention: { label: 'Mention', icon: 'alternate_email', color: 'text-primary', bg: 'bg-canvas-lavender' },
   comment: { label: 'Comment', icon: 'chat_bubble', color: 'text-status-wip', bg: 'bg-indigo-100' },
+  announcement_posted: { label: 'Announcement', icon: 'campaign', color: 'text-severity-critical', bg: 'bg-red-100' },
+  discussion_posted: { label: 'Discussion', icon: 'forum', color: 'text-primary', bg: 'bg-canvas-lavender' },
+  discussion_reply: { label: 'Discussion Reply', icon: 'reply', color: 'text-status-wip', bg: 'bg-indigo-100' },
+  discussion_mention: { label: 'Mention', icon: 'alternate_email', color: 'text-primary', bg: 'bg-canvas-lavender' },
   join_request: { label: 'Join Request', icon: 'person_add', color: 'text-primary', bg: 'bg-purple-100' },
   join_request_decided: { label: 'Join Decision', icon: 'how_to_reg', color: 'text-status-done', bg: 'bg-emerald-100' },
   system: { label: 'System Alert', icon: 'info', color: 'text-text-muted', bg: 'bg-surface-container' },
@@ -50,7 +57,10 @@ export const resolveTargetRoute = (notification) => {
       return `/workspace/tickets/${notification.target_id}`;
     }
     if (notification.target_type === 'task' && notification.target_id) {
-      return `/workspace/tasks`;
+      return `/workspace/tasks?task_id=${notification.target_id}`;
+    }
+    if (notification.target_type === 'discussion' && notification.target_id) {
+      return `/workspace/discussions/${notification.target_id}`;
     }
     return null;
   }

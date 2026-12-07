@@ -1,12 +1,18 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useContext } from 'react';
 import { useNavigate } from 'react-router-dom';
+import { AuthContext } from '../../../context/AuthContext';
+import { authService } from '../../../services/api';
 import { useTickets } from '../hooks/useTickets';
 import TicketViewSwitcher from '../components/TicketViewSwitcher';
 import CreateTicketModal from '../components/CreateTicketModal';
+import TicketActionModals from '../components/TicketActionModals';
+import TicketQuickActions from '../components/TicketQuickActions';
+import { getValidStatusTransitions } from '../utils/ticketPermissions';
 import { STATUS_CONFIG, SEVERITY_CONFIG, TICKET_STATUSES } from '../constants/ticketConstants';
 import ErrorState from '../../design-system/components/ErrorState';
 import Avatar from '../../../components/common/Avatar';
 import { taskService } from '../../tasks/services/taskService';
+import { SlaTimerCard, useSlaClock } from '../../sla';
 
 /**
  * Screen 62: Ticket Board View (Prompt 38)
@@ -38,9 +44,27 @@ export const TicketBoardPage = () => {
   } = useTickets();
 
   // Modal & Workspace Tasks
+  const authContext = useContext(AuthContext);
+  const currentUser = authContext?.user || authService.getCurrentUserSync();
   const [showCreateModal, setShowCreateModal] = useState(false);
+  const [activeModal, setActiveModal] = useState(null);
+  const [modalTicket, setModalTicket] = useState(null);
+  const [initialStatusTarget, setInitialStatusTarget] = useState('');
   const [draggedTicketId, setDraggedTicketId] = useState(null);
   const [tasks, setTasks] = useState([]);
+  const slaNowMs = useSlaClock(boardTickets.length > 0, 1000);
+
+  const openModal = (type, targetTicket, statusTarget = '') => {
+    setActiveModal(type);
+    setModalTicket(targetTicket);
+    setInitialStatusTarget(statusTarget);
+  };
+
+  const closeModal = () => {
+    setActiveModal(null);
+    setModalTicket(null);
+    setInitialStatusTarget('');
+  };
 
   useEffect(() => {
     taskService.list({ page_size: 100 })
@@ -80,6 +104,20 @@ export const TicketBoardPage = () => {
     if (!ticketId) return;
 
     setDraggedTicketId(null);
+
+    const allColTickets = Object.values(boardTickets).flat();
+    const droppedTicket = allColTickets.find((item) => item.id === ticketId);
+    if (droppedTicket && ['on_hold', 'passed', 'closed', 'open'].includes(targetStatus)) {
+      const validTransitions = getValidStatusTransitions(currentUser, droppedTicket);
+      const matchingTransition = validTransitions.find(
+        (tr) => tr.targetStatus === targetStatus || tr.key === targetStatus
+      );
+      if (matchingTransition) {
+        openModal('status', droppedTicket, targetStatus);
+        return;
+      }
+    }
+
     await updateTicketStatus(ticketId, targetStatus);
   };
 
@@ -208,12 +246,22 @@ export const TicketBoardPage = () => {
                             </div>
                           )}
 
-                          <div className="pt-space-xs flex items-center justify-between mt-auto border-t border-border-subtle/40">
-                            <span className="px-1.5 py-0.5 rounded bg-primary-fixed text-primary font-mono text-xs font-bold">
+                          {/* SLA Timer Matrix Card (compact) */}
+                          {(t.sla_summary?.resolution_deadline || t.deadline || t.sla_summary?.is_completed) && (
+                            <SlaTimerCard ticket={t} compact nowMs={slaNowMs} />
+                          )}
+
+                          <div className="pt-space-xs flex items-center justify-between mt-auto border-t border-border-subtle/40 gap-1">
+                            <span className="px-1.5 py-0.5 rounded bg-primary-fixed text-primary font-mono text-xs font-bold shrink-0">
                               {t.project?.key || 'PLTFRM'}
                             </span>
 
-                            <div className="flex items-center gap-1.5">
+                            <div className="flex items-center gap-1 min-w-0">
+                              <TicketQuickActions
+                                currentUser={currentUser}
+                                ticket={t}
+                                onOpenModal={(type, targetTicket) => openModal(type, targetTicket)}
+                              />
                               {isBlocker && (
                                 <span className="material-symbols-outlined text-severity-blocker text-base animate-pulse">
                                   warning
@@ -247,6 +295,15 @@ export const TicketBoardPage = () => {
           onTicketCreated={() => refetch()}
         />
       )}
+
+      <TicketActionModals
+        activeModal={activeModal}
+        modalTicket={modalTicket}
+        initialStatusTarget={initialStatusTarget}
+        onClose={closeModal}
+        onUpdated={() => refetch()}
+        onError={(msg) => setActionError(msg)}
+      />
     </div>
   );
 };

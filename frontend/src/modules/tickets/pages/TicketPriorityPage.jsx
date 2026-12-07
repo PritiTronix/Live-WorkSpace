@@ -5,6 +5,14 @@ import TicketViewSwitcher from '../components/TicketViewSwitcher';
 import CreateTicketModal from '../components/CreateTicketModal';
 import { STATUS_CONFIG, SEVERITY_CONFIG, TICKET_SEVERITIES } from '../constants/ticketConstants';
 import ErrorState from '../../design-system/components/ErrorState';
+import {
+  SlaTimerPill,
+  SlaAlertBanner,
+  SlaAlertDetailModal,
+  useSlaAlerts,
+  useSlaClock,
+  formatTimestampInTz,
+} from '../../sla';
 
 /**
  * Screen 63: Ticket Priority View (Prompt 39)
@@ -35,15 +43,19 @@ export const TicketPriorityPage = () => {
   const [isCreateModalOpen, setIsCreateModalOpen] = useState(false);
   const [autoTriageActive, setAutoTriageActive] = useState(true);
   const [silenced, setSilenced] = useState(false);
+  const [inspectAlert, setInspectAlert] = useState(null);
+  const [dismissedAlertIds, setDismissedAlertIds] = useState(() => new Set());
+  const { alerts: slaAlerts, fetchedAtMs: alertsFetchedAtMs } = useSlaAlerts();
+  const slaNowMs = useSlaClock(tickets.length > 0, 1000);
+  const activeSlaBannerAlert = slaAlerts.find((a) => !dismissedAlertIds.has(a.id)) || null;
 
-  // Calculate Breaches & Stats from unified dataset
-  const now = new Date();
+  // Calculate Breaches & Stats from backend-authoritative SLA state
   const breachedCount = useMemo(() => {
     return tickets.filter((ticket) => {
       if (!ticket || ['resolved', 'closed'].includes((ticket.status || '').toLowerCase())) return false;
-      return ticket.deadline && new Date(ticket.deadline) < now;
+      return ticket.sla_summary?.state === 'breached' || ticket.is_breached;
     }).length;
-  }, [tickets, now]);
+  }, [tickets]);
 
   const blockerCount = priorityTickets.blocker?.length || 0;
 
@@ -161,6 +173,15 @@ export const TicketPriorityPage = () => {
           </div>
         )}
 
+        {/* Active SLA Warning / Breach Banner */}
+        {activeSlaBannerAlert && (
+          <SlaAlertBanner
+            alert={activeSlaBannerAlert}
+            onInspect={(a) => setInspectAlert(a)}
+            onDismiss={(id) => setDismissedAlertIds((prev) => new Set([...prev, id]))}
+          />
+        )}
+
         {/* Loading Spinner */}
         {loading && (
           <div className="flex flex-col items-center justify-center p-16">
@@ -260,9 +281,8 @@ export const TicketPriorityPage = () => {
                         const statusKey = (ticket.status || '').toLowerCase();
                         const statusBadge = STATUS_CONFIG[statusKey] || STATUS_CONFIG.open;
                         const isBreached =
-                          ticket.deadline &&
-                          new Date(ticket.deadline) < now &&
-                          !['resolved', 'closed'].includes(statusKey);
+                          ticket.sla_summary?.state === 'breached' ||
+                          Boolean(ticket.is_breached);
 
                         return (
                           <div
@@ -306,13 +326,12 @@ export const TicketPriorityPage = () => {
                                       : statusBadge.label}
                                   </span>
 
-                                  {/* Breached Indicator */}
-                                  {isBreached && (
-                                    <span className="px-2 py-0.5 rounded bg-severity-blocker text-on-error font-mono font-bold text-label-sm text-label-sm flex items-center gap-1 animate-pulse">
-                                      <span className="material-symbols-outlined text-xs">timer_off</span>
-                                      BREACHED
-                                    </span>
-                                  )}
+                                  {/* SLA Timer Pill (Prompt 49) */}
+                                  <SlaTimerPill
+                                    ticket={ticket}
+                                    nowMs={slaNowMs}
+                                    fetchedAtMs={alertsFetchedAtMs}
+                                  />
                                 </div>
 
                                 <h3
@@ -330,22 +349,17 @@ export const TicketPriorityPage = () => {
 
                             {/* Metadata, SLA & Actions */}
                             <div className="flex flex-wrap items-center gap-space-lg lg:shrink-0 w-full lg:w-auto justify-between lg:justify-end pl-2 lg:pl-0 pt-2 lg:pt-0">
-                              {/* SLA Info */}
-                              {ticket.deadline && (
-                                <div className="flex items-center gap-3 bg-canvas-main p-2 rounded-lg">
+                              {/* SLA Deadline Context */}
+                              {(ticket.sla_summary?.resolution_deadline || ticket.deadline) && (
+                                <div className="flex items-center gap-3 bg-canvas-main px-3 py-2 rounded-lg border border-border-subtle/50">
                                   <div className="text-right">
                                     <div className="font-label-sm text-label-sm text-text-muted uppercase">Deadline</div>
                                     <div className="font-mono text-label-sm text-label-sm text-text-primary font-semibold">
-                                      {new Date(ticket.deadline).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
-                                    </div>
-                                  </div>
-                                  <div className="w-px h-6 bg-border-subtle"></div>
-                                  <div className="text-left">
-                                    <div className={`font-label-sm text-label-sm ${isBreached ? 'text-severity-blocker' : 'text-status-resolved'} uppercase font-bold`}>
-                                      SLA State
-                                    </div>
-                                    <div className={`font-mono text-label-sm text-label-sm ${isBreached ? 'text-severity-blocker font-bold' : 'text-status-resolved font-semibold'}`}>
-                                      {isBreached ? 'Breached' : 'Within Window'}
+                                      {formatTimestampInTz(
+                                        ticket.sla_summary?.resolution_deadline || ticket.deadline,
+                                        ticket.sla_summary?.timezone || 'UTC',
+                                        { includeDate: true }
+                                      )}
                                     </div>
                                   </div>
                                 </div>
@@ -393,6 +407,13 @@ export const TicketPriorityPage = () => {
         isOpen={isCreateModalOpen}
         onClose={() => setIsCreateModalOpen(false)}
         onTicketCreated={handleTicketCreated}
+      />
+
+      {/* SLA Alert Inspection Modal */}
+      <SlaAlertDetailModal
+        alert={inspectAlert}
+        isOpen={Boolean(inspectAlert)}
+        onClose={() => setInspectAlert(null)}
       />
     </div>
   );

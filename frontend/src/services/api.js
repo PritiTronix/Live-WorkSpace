@@ -5,12 +5,40 @@ export { resolveApiUrl };
 
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || 'http://localhost:8000/api/v1';
 
+export const MEMBERSHIP_REVOCATION_CODES = new Set([
+  'membership_suspended',
+  'membership_revoked',
+  'membership_pending',
+  'invitation_pending',
+  'organization_required',
+]);
+
+let lastRevocationDispatchAt = 0;
+
+export const clearWorkspaceAuthCache = () => {
+  inFlightMePromise = null;
+  if (typeof window !== 'undefined') {
+    localStorage.removeItem('user');
+  }
+};
+
+export const notifyWorkspaceAccessRevoked = (payload = {}) => {
+  clearWorkspaceAuthCache();
+  if (typeof window === 'undefined') return;
+  const now = Date.now();
+  if (now - lastRevocationDispatchAt < 1000) {
+    return;
+  }
+  lastRevocationDispatchAt = now;
+  window.dispatchEvent(new CustomEvent('workspace-access-revoked', { detail: payload }));
+};
+
 export const apiClient = axios.create({
   baseURL: API_BASE_URL,
   headers: {
     'Content-Type': 'application/json',
   },
-  timeout: 10000,
+  timeout: 15000,
 });
 
 apiClient.interceptors.request.use(
@@ -95,9 +123,25 @@ apiClient.interceptors.response.use(
       error.retryAfter = retryAfter;
     }
 
-    // Treat 403 whose error code is 'organization_required' by redirecting to /onboarding
-    if (status === 403 && errorCode === 'organization_required') {
+    // Clear cached workspace data and notify AuthContext + WebSockets when membership/org access is revoked
+    if (status === 403 && MEMBERSHIP_REVOCATION_CODES.has(errorCode)) {
+      const activeOrgs =
+        data?.detail?.active_organizations ||
+        data?.error?.active_organizations ||
+        [];
+      const message =
+        data?.detail?.message ||
+        data?.error?.message ||
+        'Your access to this workspace is no longer active.';
+
+      notifyWorkspaceAccessRevoked({
+        code: errorCode,
+        message,
+        activeOrganizations: activeOrgs,
+      });
+
       if (
+        errorCode === 'organization_required' &&
         typeof window !== 'undefined' &&
         !window.location.pathname.startsWith('/onboarding') &&
         !window.location.pathname.startsWith('/auth')
@@ -398,6 +442,25 @@ export const authService = {
     localStorage.removeItem('refresh_token');
     localStorage.removeItem('user');
   },
+  switchOrganization: async (organizationId) => {
+    inFlightMePromise = null;
+    const response = await apiClient.post('/auth/switch-organization', {
+      organization_id: organizationId,
+    });
+    if (response.data?.access_token) {
+      localStorage.setItem('access_token', response.data.access_token);
+    }
+    if (response.data?.refresh_token) {
+      localStorage.setItem('refresh_token', response.data.refresh_token);
+    }
+    if (response.data?.user) {
+      localStorage.setItem('user', JSON.stringify(response.data.user));
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('auth-user-updated', { detail: response.data.user }));
+      }
+    }
+    return response.data;
+  },
 };
 
 // Global Search Services
@@ -519,114 +582,56 @@ export const organizationService = {
 };
 
 // Dashboard Services
+const ensurePlainObject = (data, endpoint) => {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) {
+    throw new Error(`Invalid response payload from ${endpoint}`);
+  }
+  return data;
+};
+
+const ensureArray = (data, endpoint) => {
+  if (!Array.isArray(data)) {
+    throw new Error(`Invalid array response payload from ${endpoint}`);
+  }
+  return data;
+};
+
 export const dashboardService = {
-  getFilters: async () => {
-    try {
-      const response = await apiClient.get('/dashboard/filters');
-      return response.data;
-    } catch {
-      return { teams: [], projects: [], date_ranges: [] };
-    }
+  getFilters: async (config = {}) => {
+    const response = await apiClient.get('/dashboard/filters', config);
+    return ensurePlainObject(response.data, '/dashboard/filters');
   },
-  getMetrics: async (params = {}) => {
-    try {
-      const response = await apiClient.get('/dashboard/metrics', { params });
-      return response.data;
-    } catch {
-      return {
-        total_projects: 0,
-        projects_this_month: null,
-        total_tasks: 0,
-        tasks_completion_rate: null,
-        my_tasks: 0,
-        my_tasks_due_today: null,
-        open_tickets: 0,
-        triage_count: null,
-        work_in_progress: 0,
-        active_squads_count: null,
-        on_hold: 0,
-        on_hold_subtext: null,
-        sla_breached: 0,
-        sla_compliance_rate: null,
-      };
-    }
+  getMetrics: async (params = {}, config = {}) => {
+    const response = await apiClient.get('/dashboard/metrics', { params, ...config });
+    return ensurePlainObject(response.data, '/dashboard/metrics');
   },
-  getTasksBreakdown: async (params = {}) => {
-    try {
-      const response = await apiClient.get('/dashboard/tasks-breakdown', { params });
-      return response.data;
-    } catch {
-      return {
-        total: 0,
-        done: 0,
-        in_progress: 0,
-        in_review: 0,
-        to_do: 0,
-        completion_rate: 0.0,
-      };
-    }
+  getTasksBreakdown: async (params = {}, config = {}) => {
+    const response = await apiClient.get('/dashboard/tasks-breakdown', { params, ...config });
+    return ensurePlainObject(response.data, '/dashboard/tasks-breakdown');
   },
-  getTicketsSeverity: async (params = {}) => {
-    try {
-      const response = await apiClient.get('/dashboard/tickets-severity', { params });
-      return response.data;
-    } catch {
-      return {
-        total_active: 0,
-        blocker: 0,
-        critical: 0,
-        major: 0,
-        minor: 0,
-        violations_24h: 0,
-      };
-    }
+  getTicketsSeverity: async (params = {}, config = {}) => {
+    const response = await apiClient.get('/dashboard/tickets-severity', { params, ...config });
+    return ensurePlainObject(response.data, '/dashboard/tickets-severity');
   },
-  getSlaPerformance: async (params = {}) => {
-    try {
-      const response = await apiClient.get('/dashboard/sla-performance', { params });
-      return response.data;
-    } catch {
-      return {
-        adherence_rate: null,
-        adherence_delta: null,
-        average_mttr: '—',
-        mttr_delta: null,
-        resolved_rolling_total: 0,
-        rolling_days: [],
-      };
-    }
+  getSlaPerformance: async (params = {}, config = {}) => {
+    const response = await apiClient.get('/dashboard/sla-performance', { params, ...config });
+    return ensurePlainObject(response.data, '/dashboard/sla-performance');
   },
-  getProjectProgress: async (params = {}) => {
-    try {
-      const response = await apiClient.get('/dashboard/project-progress', { params });
-      return response.data;
-    } catch {
-      return [];
-    }
+  getProjectProgress: async (params = {}, config = {}) => {
+    const response = await apiClient.get('/dashboard/project-progress', { params, ...config });
+    return ensureArray(response.data, '/dashboard/project-progress');
   },
-  getTeamWorkload: async (params = {}) => {
-    try {
-      const response = await apiClient.get('/dashboard/team-workload', { params });
-      return response.data;
-    } catch {
-      return [];
-    }
+  getTeamWorkload: async (params = {}, config = {}) => {
+    const response = await apiClient.get('/dashboard/team-workload', { params, ...config });
+    return ensureArray(response.data, '/dashboard/team-workload');
   },
-  getPriorityTickets: async (params = {}) => {
-    try {
-      const response = await apiClient.get('/dashboard/priority-tickets', { params });
-      return response.data;
-    } catch {
-      return [];
-    }
+  getPriorityTickets: async (params = {}, config = {}) => {
+    const response = await apiClient.get('/dashboard/priority-tickets', { params, ...config });
+    return ensureArray(response.data, '/dashboard/priority-tickets');
   },
-  getActivityTimeline: async (params = {}) => {
-    try {
-      const response = await apiClient.get('/dashboard/activity-timeline', { params });
-      return response.data;
-    } catch {
-      return [];
-    }
+  getActivityTimeline: async (params = {}, config = {}) => {
+    const response = await apiClient.get('/dashboard/activity-timeline', { params, ...config });
+    return ensureArray(response.data, '/dashboard/activity-timeline');
   },
   exportSummary: async (params = {}, format = 'csv') => {
     const tz = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
@@ -776,62 +781,199 @@ export const safeCloseWebSocket = (ws) => {
 };
 
 export const connectDashboardWebSocket = (onMessage, onError, onStatusChange) => {
-  const token = localStorage.getItem('access_token');
-  if (!token) {
+  const initialToken = localStorage.getItem('access_token');
+  if (!initialToken) {
     onStatusChange?.('offline');
     return null;
   }
-
-  const fullWsUrl = buildWebSocketUrl('/api/v1/dashboard/ws', token);
 
   let isDisposed = false;
-  let ws = null;
+  let currentWs = null;
+  let reconnectTimer = null;
+  let heartbeatTimer = null;
+  let reconnectAttempt = 0;
 
-  try {
+  const clearTimers = () => {
+    if (reconnectTimer) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+    if (heartbeatTimer) {
+      clearInterval(heartbeatTimer);
+      heartbeatTimer = null;
+    }
+  };
+
+  const scheduleReconnect = () => {
+    if (isDisposed) return;
+    const latestToken = localStorage.getItem('access_token');
+    if (!latestToken) {
+      onStatusChange?.('offline');
+      return;
+    }
+    clearTimers();
+    const delayMs = Math.min(15000, 1000 * Math.pow(2, reconnectAttempt));
+    reconnectAttempt += 1;
     onStatusChange?.('reconnecting');
-    ws = new WebSocket(fullWsUrl);
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = null;
+      if (!isDisposed) {
+        connect();
+      }
+    }, delayMs);
+  };
 
-    ws.onopen = () => {
-      if (isDisposed) {
+  const connect = () => {
+    if (isDisposed) return;
+    const token = localStorage.getItem('access_token');
+    if (!token) {
+      onStatusChange?.('offline');
+      return;
+    }
+
+    clearTimers();
+    const fullWsUrl = buildWebSocketUrl('/api/v1/dashboard/ws', token);
+
+    try {
+      onStatusChange?.('reconnecting');
+      const socket = new WebSocket(fullWsUrl);
+      currentWs = socket;
+
+      socket._dispose = () => {
+        // Marker used by safeCloseWebSocket when closing superseded sockets
+      };
+
+      socket.onopen = () => {
+        if (isDisposed || currentWs !== socket) {
+          try {
+            socket.close(1000, 'Normal component unmount');
+          } catch (_) {}
+          return;
+        }
+        reconnectAttempt = 0;
+        onStatusChange?.('connected');
+        heartbeatTimer = setInterval(() => {
+          if (!isDisposed && currentWs === socket && socket.readyState === WebSocket.OPEN) {
+            try {
+              socket.send(JSON.stringify({ event: 'ping' }));
+            } catch (_) {}
+          }
+        }, 30000);
+      };
+
+      socket.onmessage = (event) => {
+        if (isDisposed || currentWs !== socket) return;
         try {
-          ws.close(1000, 'Normal component unmount');
-        } catch (_) {}
-        return;
-      }
-      onStatusChange?.('connected');
-    };
+          const data = JSON.parse(event.data);
+          if (data?.event === 'workspace_access_revoked') {
+            isDisposed = true;
+            clearTimers();
+            onStatusChange?.('offline');
+            try {
+              socket.close(1000, 'Workspace access revoked');
+            } catch (_) {}
+            notifyWorkspaceAccessRevoked({
+              code: data?.data?.code || 'membership_suspended',
+              message: 'Your workspace access has been suspended or revoked.',
+            });
+            return;
+          }
+          if (onMessage) onMessage(data);
+        } catch (err) {
+          console.error('WebSocket parse error:', err);
+        }
+      };
 
-    ws.onmessage = (event) => {
-      if (isDisposed) return;
-      try {
-        const data = JSON.parse(event.data);
-        if (onMessage) onMessage(data);
-      } catch (err) {
-        console.error('WebSocket parse error:', err);
-      }
-    };
+      socket.onerror = (err) => {
+        if (isDisposed || currentWs !== socket) return;
+        if (socket.readyState === WebSocket.CLOSING || socket.readyState === WebSocket.CLOSED) return;
+        if (onError) onError(err);
+      };
 
-    ws.onerror = (err) => {
-      if (isDisposed || ws.readyState === WebSocket.CLOSING || ws.readyState === WebSocket.CLOSED) return;
+      socket.onclose = (closeEvent) => {
+        if (heartbeatTimer) {
+          clearInterval(heartbeatTimer);
+          heartbeatTimer = null;
+        }
+        if (isDisposed || currentWs !== socket) return;
+        if (closeEvent?.code === 1008) {
+          // Authentication / tenant policy failure — do not spin reconnect loop
+          isDisposed = true;
+          onStatusChange?.('offline');
+          if (
+            closeEvent?.reason &&
+            closeEvent.reason !== 'Invalid or expired token' &&
+            closeEvent.reason !== 'Invalid token claims'
+          ) {
+            notifyWorkspaceAccessRevoked({
+              code: closeEvent.reason,
+              message: 'Your workspace access has been suspended or revoked.',
+            });
+          }
+          return;
+        }
+        scheduleReconnect();
+      };
+    } catch (err) {
       onStatusChange?.('offline');
       if (onError) onError(err);
-    };
+      scheduleReconnect();
+    }
+  };
 
-    ws.onclose = () => {
-      if (isDisposed) return;
-      onStatusChange?.('offline');
-    };
+  const handleRevoked = () => {
+    controller.close(1000, 'Workspace access revoked');
+  };
 
-    ws._dispose = () => {
+  const controller = {
+    get readyState() {
+      return currentWs ? currentWs.readyState : WebSocket.CLOSED;
+    },
+    close(code = 1000, reason = 'Normal component unmount') {
       isDisposed = true;
-    };
+      clearTimers();
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('workspace-access-revoked', handleRevoked);
+      }
+      if (currentWs) {
+        try {
+          if (currentWs.readyState === WebSocket.OPEN) {
+            currentWs.close(code, reason);
+          } else if (currentWs.readyState === WebSocket.CONNECTING) {
+            const closingWs = currentWs;
+            closingWs.addEventListener(
+              'open',
+              () => {
+                try {
+                  closingWs.close(code, reason);
+                } catch (_) {}
+              },
+              { once: true }
+            );
+          }
+        } catch (_) {}
+      }
+    },
+    addEventListener(type, listener, options) {
+      currentWs?.addEventListener(type, listener, options);
+    },
+    removeEventListener(type, listener, options) {
+      currentWs?.removeEventListener(type, listener, options);
+    },
+    _dispose() {
+      isDisposed = true;
+      clearTimers();
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('workspace-access-revoked', handleRevoked);
+      }
+    },
+  };
 
-    return ws;
-  } catch (err) {
-    onStatusChange?.('offline');
-    if (onError) onError(err);
-    return null;
+  if (typeof window !== 'undefined') {
+    window.addEventListener('workspace-access-revoked', handleRevoked);
   }
+  connect();
+  return controller;
 };
 
 // ---------------------------------------------------------------------------
@@ -871,6 +1013,14 @@ export const connectNotificationsWebSocket = (onMessage, onError, onStatusChange
 
   let isDisposed = false;
   let ws = null;
+  const handleRevoked = () => {
+    isDisposed = true;
+    if (onStatusChange) onStatusChange('closed');
+    if (ws) safeCloseWebSocket(ws);
+  };
+  if (typeof window !== 'undefined') {
+    window.addEventListener('workspace-access-revoked', handleRevoked);
+  }
 
   try {
     ws = new WebSocket(wsUrl);
@@ -889,6 +1039,16 @@ export const connectNotificationsWebSocket = (onMessage, onError, onStatusChange
       if (isDisposed) return;
       try {
         const data = JSON.parse(event.data);
+        if (data?.event === 'workspace_access_revoked') {
+          isDisposed = true;
+          if (onStatusChange) onStatusChange('closed');
+          safeCloseWebSocket(ws);
+          notifyWorkspaceAccessRevoked({
+            code: data?.data?.code || 'membership_suspended',
+            message: 'Your workspace access has been suspended or revoked.',
+          });
+          return;
+        }
         if (onMessage) onMessage(data);
       } catch (err) {
         console.error('Notifications WS parse error:', err);
@@ -902,13 +1062,25 @@ export const connectNotificationsWebSocket = (onMessage, onError, onStatusChange
       else console.warn('Notifications WebSocket error:', err);
     };
 
-    ws.onclose = () => {
+    ws.onclose = (closeEvent) => {
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('workspace-access-revoked', handleRevoked);
+      }
       if (isDisposed) return;
       if (onStatusChange) onStatusChange('closed');
+      if (closeEvent?.code === 1008 && closeEvent?.reason && !closeEvent.reason.includes('token')) {
+        notifyWorkspaceAccessRevoked({
+          code: closeEvent.reason,
+          message: 'Your workspace access has been suspended or revoked.',
+        });
+      }
     };
 
     ws._dispose = () => {
       isDisposed = true;
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('workspace-access-revoked', handleRevoked);
+      }
     };
 
     return ws;

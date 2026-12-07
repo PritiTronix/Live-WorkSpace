@@ -24,9 +24,11 @@ export const useTasks = ({ isMyTasks = false, initialFilters = {}, autoConnect =
   });
 
   const wsRef = useRef(null);
+  const refreshTimerRef = useRef(null);
+  const fetchTasksRef = useRef(null);
 
-  const fetchTasks = useCallback(async () => {
-    setLoading(true);
+  const fetchTasks = useCallback(async ({ silent = false } = {}) => {
+    if (!silent) setLoading(true);
     setError(null);
     try {
       const activeParams = Object.entries(filters).reduce((acc, [k, v]) => {
@@ -52,54 +54,66 @@ export const useTasks = ({ isMyTasks = false, initialFilters = {}, autoConnect =
       }
     } catch (err) {
       setError(err);
-      setTasks([]);
-      setTotal(0);
+      if (!silent) {
+        setTasks([]);
+        setTotal(0);
+      }
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
   }, [isMyTasks, filters]);
+
+  fetchTasksRef.current = fetchTasks;
 
   useEffect(() => {
     fetchTasks();
   }, [fetchTasks]);
 
-  // Handle WebSocket live updates
+  const scheduleRefresh = useCallback(() => {
+    if (refreshTimerRef.current) {
+      clearTimeout(refreshTimerRef.current);
+    }
+    refreshTimerRef.current = setTimeout(() => {
+      refreshTimerRef.current = null;
+      fetchTasksRef.current?.({ silent: true });
+    }, 80);
+  }, []);
+
+  // Handle WebSocket live updates using authoritative backend queries (prevents double-counting)
   const handleWsMessage = useCallback((payload) => {
     if (!payload?.event) return;
 
     switch (payload.event) {
       case 'task_created':
-        if (payload.task) {
-          setTasks((prev) => [payload.task, ...prev]);
-          setTotal((prev) => prev + 1);
-        }
+        scheduleRefresh();
         break;
-      case 'task_updated':
-        if (payload.task_id && payload.changes) {
-          setTasks((prev) =>
-            prev.map((t) => (t.id === payload.task_id ? { ...t, ...payload.changes } : t))
-          );
-          setSelectedTask((prev) =>
-            prev && prev.id === payload.task_id ? { ...prev, ...payload.changes } : prev
-          );
+      case 'task_updated': {
+        const updatedTask = payload.task;
+        const targetId = updatedTask?.id || payload.task_id;
+        if (targetId) {
+          setSelectedTask((prev) => {
+            if (!prev || prev.id !== targetId) return prev;
+            if (updatedTask) return updatedTask;
+            if (payload.changes) return { ...prev, ...payload.changes };
+            return prev;
+          });
         }
+        scheduleRefresh();
         break;
+      }
       case 'task_status_changed':
         if (payload.task_id && payload.status) {
-          setTasks((prev) =>
-            prev.map((t) => (t.id === payload.task_id ? { ...t, status: payload.status } : t))
-          );
           setSelectedTask((prev) =>
             prev && prev.id === payload.task_id ? { ...prev, status: payload.status } : prev
           );
         }
+        scheduleRefresh();
         break;
       case 'task_deleted':
         if (payload.task_id) {
-          setTasks((prev) => prev.filter((t) => t.id !== payload.task_id));
-          setTotal((prev) => Math.max(0, prev - 1));
           setSelectedTask((prev) => (prev && prev.id === payload.task_id ? null : prev));
         }
+        scheduleRefresh();
         break;
       case 'comment_added':
         if (payload.task_id) {
@@ -120,51 +134,69 @@ export const useTasks = ({ isMyTasks = false, initialFilters = {}, autoConnect =
       default:
         break;
     }
-  }, []);
+  }, [scheduleRefresh]);
 
   useEffect(() => {
-    if (!autoConnect) return;
-    wsRef.current = connectTasksWebSocket(handleWsMessage);
+    const handleLocalTaskMutation = () => {
+      scheduleRefresh();
+    };
+    window.addEventListener('task-created', handleLocalTaskMutation);
+    window.addEventListener('task-updated', handleLocalTaskMutation);
+    window.addEventListener('task-deleted', handleLocalTaskMutation);
+
+    if (autoConnect) {
+      wsRef.current = connectTasksWebSocket(handleWsMessage);
+    }
+
     return () => {
+      window.removeEventListener('task-created', handleLocalTaskMutation);
+      window.removeEventListener('task-updated', handleLocalTaskMutation);
+      window.removeEventListener('task-deleted', handleLocalTaskMutation);
+      if (refreshTimerRef.current) {
+        clearTimeout(refreshTimerRef.current);
+        refreshTimerRef.current = null;
+      }
       if (wsRef.current) {
         safeCloseWebSocket(wsRef.current);
         wsRef.current = null;
       }
     };
-  }, [autoConnect, handleWsMessage]);
+  }, [autoConnect, handleWsMessage, scheduleRefresh]);
 
   const createTask = async (payload) => {
     const newTask = await taskService.create(payload);
-    setTasks((prev) => [newTask, ...prev]);
-    setTotal((prev) => prev + 1);
+    window.dispatchEvent(new CustomEvent('task-created', { detail: newTask }));
+    await fetchTasks({ silent: true });
     return newTask;
   };
 
   const updateTask = async (taskId, updates) => {
     const updated = await taskService.update(taskId, updates);
-    setTasks((prev) => prev.map((t) => (t.id === taskId ? updated : t)));
     if (selectedTask && selectedTask.id === taskId) {
       setSelectedTask(updated);
     }
+    window.dispatchEvent(new CustomEvent('task-updated', { detail: updated }));
+    await fetchTasks({ silent: true });
     return updated;
   };
 
   const changeStatus = async (taskId, newStatus) => {
     const updated = await taskService.changeStatus(taskId, newStatus);
-    setTasks((prev) => prev.map((t) => (t.id === taskId ? updated : t)));
     if (selectedTask && selectedTask.id === taskId) {
       setSelectedTask(updated);
     }
+    window.dispatchEvent(new CustomEvent('task-updated', { detail: updated }));
+    await fetchTasks({ silent: true });
     return updated;
   };
 
   const deleteTask = async (taskId) => {
     await taskService.delete(taskId);
-    setTasks((prev) => prev.filter((t) => t.id !== taskId));
-    setTotal((prev) => Math.max(0, prev - 1));
     if (selectedTask && selectedTask.id === taskId) {
       setSelectedTask(null);
     }
+    window.dispatchEvent(new CustomEvent('task-deleted', { detail: { id: taskId } }));
+    await fetchTasks({ silent: true });
   };
 
   const updateFilter = (key, value) => {

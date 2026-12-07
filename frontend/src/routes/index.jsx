@@ -30,6 +30,7 @@ import { TeamDiscussionsPage, DiscussionThreadPage } from '../modules/discussion
 import { CentralFilesPage } from '../modules/files';
 import { TeamMembersPage, MemberProfilePage } from '../modules/members';
 import { SlaConfigPage, UserProfilePage } from '../modules/settings';
+import { SlaOverviewPage } from '../modules/sla';
 import {
   LoginPage,
   RegisterPage,
@@ -45,7 +46,7 @@ import {
   WaitingApprovalPage,
 } from '../modules/onboarding';
 import { LogoutModal } from '../modules/auth/components/LogoutModal';
-import { RcaManagementPage } from '../modules/rca';
+import { RcaManagementPage, RcaDetailPage } from '../modules/rca';
 import { ModalCatalogPage, StatesCatalogPage } from '../modules/design-system';
 import CompleteProfilePage from '../modules/users/CompleteProfilePage';
 import ProtectedRoute from './ProtectedRoute';
@@ -194,13 +195,14 @@ export const AppRoutes = () => {
           <Route path="monitoring/priority" element={<Navigate to="/workspace/tickets/critical" replace />} />
         </Route>
 
-        {/* SLA Governance & Engine Configuration (Screen 49 / Prompt 76-78) */}
-        <Route path="sla" element={<SlaConfigPage initialTab="sla" />} />
-        <Route path="sla/overview" element={<SlaConfigPage initialTab="sla" />} />
-        <Route path="sla/*" element={<SlaConfigPage initialTab="sla" />} />
+        {/* SLA Overview & Telemetry (Prompt 50) */}
+        <Route path="sla" element={<SlaOverviewPage />} />
+        <Route path="sla/overview" element={<SlaOverviewPage />} />
+        <Route path="sla/*" element={<SlaOverviewPage />} />
 
         {/* RCA Governance */}
         <Route path="rca" element={<RcaManagementPage />} />
+        <Route path="rca/:rcaId" element={<RcaDetailPage />} />
         <Route path="rca/*" element={<RcaManagementPage />} />
 
         {/* Team Discussions Hub (Screens 11 & 12 / Prompts 61-63) */}
@@ -236,6 +238,9 @@ export const AppRoutes = () => {
 
         {/* Workspace Settings, SLA, Notifications, Appearance & Profile (Screens 49 & 73) */}
         <Route path="settings" element={<Navigate to="/workspace/settings/sla" replace />} />
+        <Route path="settings/workspace" element={<SlaConfigPage initialTab="workspace" />} />
+        <Route path="settings/roles" element={<SlaConfigPage initialTab="roles" />} />
+        <Route path="settings/members" element={<SlaConfigPage initialTab="members" />} />
         <Route path="settings/sla" element={<SlaConfigPage initialTab="sla" />} />
         <Route path="settings/notifications" element={<SlaConfigPage initialTab="notifications" />} />
         <Route path="settings/appearance" element={<SlaConfigPage initialTab="appearance" />} />

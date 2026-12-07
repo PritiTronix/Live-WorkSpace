@@ -104,6 +104,7 @@ def create_application() -> FastAPI:
     os.makedirs(os.path.join(uploads_dir, "files"), exist_ok=True)
     os.makedirs(os.path.join(uploads_dir, "tasks"), exist_ok=True)
     os.makedirs(os.path.join(uploads_dir, "avatars"), exist_ok=True)
+    os.makedirs(os.path.join(uploads_dir, "org_logos"), exist_ok=True)
 
     @application.get("/health", tags=["Health"])
     async def health_check():

@@ -11,6 +11,7 @@ from sqlalchemy.orm import selectinload
 from backend.app.database import get_db
 from backend.app.dependencies import get_current_active_user
 from backend.app.models import Task, Ticket, Project, User, Membership
+from backend.app.services.project_auth import get_accessible_project_ids
 from backend.app.schemas import (
     AnalyticsDashboardResponse,
     AnalyticsKPIMetrics,
@@ -24,6 +25,12 @@ from backend.app.schemas import (
 )
 
 router = APIRouter()
+
+
+def _as_utc(dt: Optional[datetime]) -> Optional[datetime]:
+    if dt is None:
+        return None
+    return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
 
 
 def _format_duration(seconds: float) -> Optional[str]:
@@ -74,8 +81,12 @@ async def get_analytics_summary(
             "average_cycle_time_days": 0.0,
         }
 
-    p_res = await db.execute(select(Project.id).where(Project.organization_id == org_id))
-    org_project_ids = [pid for pid in p_res.scalars().all()]
+    org_project_ids = await get_accessible_project_ids(
+        db,
+        current_user,
+        organization_id=org_id,
+        allow_org_admin=False,
+    )
 
     if not org_project_ids:
         return {
@@ -150,10 +161,13 @@ async def get_analytics_dashboard(
             total_employees=0
         )
 
-    # 2. Get organization projects
-    p_res = await db.execute(select(Project).where(Project.organization_id == org_id))
-    org_projects = p_res.scalars().all()
-    org_project_ids = [p.id for p in org_projects]
+    # 2. Get accessible organization projects (respecting restricted project isolation)
+    org_project_ids = await get_accessible_project_ids(
+        db,
+        current_user,
+        organization_id=org_id,
+        allow_org_admin=False,
+    )
 
     if not org_project_ids:
         return AnalyticsDashboardResponse(
@@ -211,9 +225,15 @@ async def get_analytics_dashboard(
     t_res = await db.execute(t_query)
     all_tickets = t_res.scalars().all()
 
-    # Split into current period vs previous period
-    curr_tickets = [t for t in all_tickets if t.created_at and t.created_at >= window_start]
-    prev_tickets = [t for t in all_tickets if t.created_at and prev_window_start <= t.created_at < window_start]
+    # Split into current period vs previous period (timezone-safe for both SQLite & Postgres)
+    curr_tickets = [
+        t for t in all_tickets
+        if _as_utc(t.created_at) and _as_utc(t.created_at) >= window_start
+    ]
+    prev_tickets = [
+        t for t in all_tickets
+        if _as_utc(t.created_at) and prev_window_start <= _as_utc(t.created_at) < window_start
+    ]
 
     total_tickets = len(curr_tickets)
     resolved_tickets = [t for t in curr_tickets if (t.status or "").lower() in ("resolved", "closed")]
@@ -234,14 +254,14 @@ async def get_analytics_dashboard(
 
     # Calculate Mean First Reply for current & previous
     curr_first_replies = [
-        (t.first_response_at - t.created_at).total_seconds()
+        (_as_utc(t.first_response_at) - _as_utc(t.created_at)).total_seconds()
         for t in curr_tickets
-        if t.first_response_at and t.created_at and (t.first_response_at - t.created_at).total_seconds() >= 0
+        if t.first_response_at and t.created_at and (_as_utc(t.first_response_at) - _as_utc(t.created_at)).total_seconds() >= 0
     ]
     prev_first_replies = [
-        (t.first_response_at - t.created_at).total_seconds()
+        (_as_utc(t.first_response_at) - _as_utc(t.created_at)).total_seconds()
         for t in prev_tickets
-        if t.first_response_at and t.created_at and (t.first_response_at - t.created_at).total_seconds() >= 0
+        if t.first_response_at and t.created_at and (_as_utc(t.first_response_at) - _as_utc(t.created_at)).total_seconds() >= 0
     ]
 
     if curr_first_replies:
@@ -285,7 +305,7 @@ async def get_analytics_dashboard(
         for i in range(6):
             t_start = window_start + timedelta(hours=i * 4)
             t_end = t_start + timedelta(hours=4)
-            c_cnt = sum(1 for t in curr_tickets if t.created_at and t_start <= t.created_at < t_end)
+            c_cnt = sum(1 for t in curr_tickets if _as_utc(t.created_at) and t_start <= _as_utc(t.created_at) < t_end)
             trend_items.append(VelocityTrendItem(
                 period_label=f"{t_start.strftime('%H:%M')}",
                 created_count=c_cnt,
@@ -296,7 +316,7 @@ async def get_analytics_dashboard(
         for i in range(7):
             day = window_start + timedelta(days=i)
             day_end = day + timedelta(days=1)
-            c_cnt = sum(1 for t in curr_tickets if t.created_at and day <= t.created_at < day_end)
+            c_cnt = sum(1 for t in curr_tickets if _as_utc(t.created_at) and day <= _as_utc(t.created_at) < day_end)
             trend_items.append(VelocityTrendItem(
                 period_label=day.strftime("%a"),
                 created_count=c_cnt,
@@ -308,7 +328,7 @@ async def get_analytics_dashboard(
         for i in range(6):
             b_start = window_start + timedelta(days=i * interval_days)
             b_end = b_start + timedelta(days=interval_days)
-            c_cnt = sum(1 for t in curr_tickets if t.created_at and b_start <= t.created_at < b_end)
+            c_cnt = sum(1 for t in curr_tickets if _as_utc(t.created_at) and b_start <= _as_utc(t.created_at) < b_end)
             trend_items.append(VelocityTrendItem(
                 period_label=f"Wk {i+1} ({b_start.strftime('%b %d')})",
                 created_count=c_cnt,
@@ -378,18 +398,36 @@ async def get_analytics_dashboard(
     # 8. Squad SLA Compliance: Return empty list because no Squad entity/SLA target exists in DB (F-01)
     squad_sla: List[SquadSLAComplianceItem] = []
 
-    # 9. Employee Workload Table (Derived strictly from real ticket assignments)
+    # 9. Employee Workload Table (Derived strictly from active memberships & accessible ticket assignments)
     mem_users = (
         await db.execute(
             select(User)
             .join(Membership, Membership.user_id == User.id)
-            .where(Membership.organization_id == org_id, Membership.status == "active")
+            .where(
+                User.is_active.is_(True),
+                Membership.organization_id == org_id,
+                Membership.status == "active",
+            )
         )
     ).scalars().all()
-    legacy_users = (await db.execute(select(User).where(User.organization_id == org_id))).scalars().all()
+    susp_user_ids = set(
+        (
+            await db.execute(
+                select(Membership.user_id).where(
+                    Membership.organization_id == org_id,
+                    Membership.status != "active",
+                )
+            )
+        ).scalars().all()
+    )
+    legacy_users = (
+        await db.execute(
+            select(User).where(User.organization_id == org_id, User.is_active.is_(True))
+        )
+    ).scalars().all()
     org_users_map = {u.id: u for u in mem_users}
     for u in legacy_users:
-        if u.id not in org_users_map:
+        if u.id not in org_users_map and u.id not in susp_user_ids:
             org_users_map[u.id] = u
     org_users = list(org_users_map.values())
 
@@ -454,8 +492,12 @@ async def export_analytics_report(
             detail="Authenticated user does not belong to any organization."
         )
 
-    p_res = await db.execute(select(Project.id).where(Project.organization_id == org_id))
-    org_project_ids = [p for p in p_res.scalars().all()]
+    org_project_ids = await get_accessible_project_ids(
+        db,
+        current_user,
+        organization_id=org_id,
+        allow_org_admin=False,
+    )
 
     if not org_project_ids:
         t_query = select(Ticket).where(Ticket.id == "none")

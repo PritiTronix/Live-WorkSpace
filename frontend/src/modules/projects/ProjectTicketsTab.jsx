@@ -1,8 +1,13 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useContext } from 'react';
 import { useParams, useOutletContext, useNavigate, Link } from 'react-router-dom';
+import { AuthContext } from '../../context/AuthContext';
+import { authService } from '../../services/api';
 import ticketsService from '../../services/ticketsService';
 import CreateTicketModal from '../tickets/components/CreateTicketModal';
+import TicketActionModals from '../tickets/components/TicketActionModals';
+import TicketQuickActions from '../tickets/components/TicketQuickActions';
 import Avatar from '../../components/common/Avatar';
+import { SlaTimerPill, useSlaClock, formatTimestampInTz } from '../sla';
 
 const SEVERITY_COLORS = {
   blocker: 'bg-severity-blocker/15 text-severity-blocker border-severity-blocker/30',
@@ -30,10 +35,15 @@ export const ProjectTicketsTab = () => {
   const onProjectUpdated = outletContext?.onProjectUpdated;
   const navigate = useNavigate();
 
+  const authContext = useContext(AuthContext);
+  const currentUser = authContext?.user || authService.getCurrentUserSync();
   const [tickets, setTickets] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
   const [showCreateModal, setShowCreateModal] = useState(false);
+  const [activeModal, setActiveModal] = useState(null);
+  const [modalTicket, setModalTicket] = useState(null);
+  const slaNowMs = useSlaClock(tickets.length > 0, 1000);
 
   // Filter states
   const [search, setSearch] = useState('');
@@ -176,7 +186,7 @@ export const ProjectTicketsTab = () => {
                   <th className="py-3 px-4">Severity</th>
                   <th className="py-3 px-4">Status</th>
                   <th className="py-3 px-4">Assignee</th>
-                  <th className="py-3 px-4">Deadline</th>
+                  <th className="py-3 px-4">SLA / Deadline</th>
                   <th className="py-3 px-4 text-right">Actions</th>
                 </tr>
               </thead>
@@ -236,25 +246,30 @@ export const ProjectTicketsTab = () => {
                         <span className="font-body-sm text-body-sm text-text-muted italic">Unassigned</span>
                       )}
                     </td>
-                    <td className="py-3.5 px-4 font-body-sm text-body-sm text-text-secondary whitespace-nowrap">
-                      {ticket.deadline
-                        ? new Date(ticket.deadline).toLocaleDateString(undefined, {
-                            month: 'short',
-                            day: 'numeric',
-                            hour: '2-digit',
-                            minute: '2-digit',
-                          })
-                        : '—'}
+                    <td className="py-3.5 px-4 whitespace-nowrap">
+                      <div className="flex flex-col gap-1 items-start">
+                        <SlaTimerPill ticket={ticket} nowMs={slaNowMs} />
+                        {(ticket.sla_summary?.resolution_deadline || ticket.deadline) && (
+                          <span className="font-mono text-[11px] text-text-muted">
+                            {formatTimestampInTz(
+                              ticket.sla_summary?.resolution_deadline || ticket.deadline,
+                              ticket.sla_summary?.timezone || 'UTC',
+                              { includeDate: true }
+                            )}
+                          </span>
+                        )}
+                      </div>
                     </td>
                     <td className="py-3.5 px-4 text-right">
-                      <button
-                        type="button"
-                        onClick={() => navigate(`/workspace/tickets/${ticket.id}`)}
-                        className="p-1 rounded hover:bg-canvas-lavender text-text-muted hover:text-primary transition-colors"
-                        title="View details"
-                      >
-                        <span className="material-symbols-outlined text-[18px]">open_in_new</span>
-                      </button>
+                      <TicketQuickActions
+                        currentUser={currentUser}
+                        ticket={ticket}
+                        onOpenModal={(type, targetTicket) => {
+                          setActiveModal(type);
+                          setModalTicket(targetTicket);
+                        }}
+                        onNavigateDetails={(targetTicket) => navigate(`/workspace/tickets/${targetTicket.id}`)}
+                      />
                     </td>
                   </tr>
                 ))}
@@ -277,6 +292,20 @@ export const ProjectTicketsTab = () => {
           }}
         />
       )}
+
+      {/* Shared Ticket Workflow Modals (Prompts 42-45) */}
+      <TicketActionModals
+        activeModal={activeModal}
+        modalTicket={modalTicket}
+        onClose={() => {
+          setActiveModal(null);
+          setModalTicket(null);
+        }}
+        onUpdated={() => {
+          fetchTickets();
+          if (onProjectUpdated) onProjectUpdated();
+        }}
+      />
     </div>
   );
 };

@@ -1,7 +1,7 @@
 import uuid
 from datetime import datetime, timezone
 from typing import Optional
-from sqlalchemy import String, Text, Boolean, Integer, DateTime, ForeignKey, Index, text, UniqueConstraint, JSON
+from sqlalchemy import CheckConstraint, String, Text, Boolean, Integer, DateTime, ForeignKey, Index, text, UniqueConstraint, JSON
 from sqlalchemy.orm import Mapped, mapped_column, relationship, synonym
 from backend.app.database import Base
 
@@ -53,6 +53,7 @@ class User(Base):
     timezone: Mapped[Optional[str]] = mapped_column(String(50), nullable=True)
     last_active_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     on_call_role: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
+    notification_preferences: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
     email_verified: Mapped[bool] = mapped_column(Boolean, default=False)
     onboarding_completed: Mapped[bool] = mapped_column(Boolean, default=False, server_default=text("false"), nullable=False)
@@ -82,6 +83,12 @@ class Project(Base):
     color: Mapped[str] = mapped_column(String(50), default="bg-btn-primary")
     visibility: Mapped[str] = mapped_column(String(50), default="organization")  # organization, restricted
     sla_tier: Mapped[Optional[str]] = mapped_column(String(100), nullable=True, default=None)
+    sla_policy_mode: Mapped[str] = mapped_column(
+        String(32),
+        nullable=False,
+        default="inherit_workspace",
+        server_default=text("'inherit_workspace'"),
+    )
     lead_id: Mapped[Optional[str]] = mapped_column(String(36), ForeignKey("users.id"), nullable=True)
     start_date: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     target_date: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
@@ -98,6 +105,9 @@ class Project(Base):
     tasks: Mapped[list["Task"]] = relationship(back_populates="project", cascade="all, delete-orphan")
     sprints: Mapped[list["ProjectSprint"]] = relationship(back_populates="project", cascade="all, delete-orphan")
     milestones: Mapped[list["ProjectMilestone"]] = relationship(back_populates="project", cascade="all, delete-orphan")
+    sla_policy: Mapped[Optional["ProjectSLAPolicy"]] = relationship(
+        "ProjectSLAPolicy", back_populates="project", uselist=False, cascade="all, delete-orphan"
+    )
 
 
 class ProjectMember(Base):
@@ -175,7 +185,13 @@ class Ticket(Base):
     assignee_id: Mapped[Optional[str]] = mapped_column(String(36), ForeignKey("users.id"), nullable=True)
     reporter_id: Mapped[Optional[str]] = mapped_column(String(36), ForeignKey("users.id"), nullable=True)
     deadline: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    response_deadline: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True, index=True)
     first_response_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    resolved_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True, index=True)
+    paused_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    total_paused_seconds: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default=text("0"))
+    sla_cycle_version: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default=text("1"))
+    sla_policy_snapshot: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     steps_to_reproduce: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     diagnostic_trace: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     rca_trigger: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
@@ -183,17 +199,27 @@ class Ticket(Base):
     rca_action_items: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     version: Mapped[Optional[int]] = mapped_column(Integer, nullable=True, default=0, server_default=text("0"))
     task_id: Mapped[Optional[str]] = mapped_column(String(36), ForeignKey("tasks.id", ondelete="SET NULL"), nullable=True, index=True)
+    ack_status: Mapped[str] = mapped_column(String(20), default="accepted", server_default=text("'accepted'"), nullable=False, index=True)
+    assigned_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    assigned_by: Mapped[Optional[str]] = mapped_column(String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    ack_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    decline_reason: Mapped[Optional[str]] = mapped_column(String(300), nullable=True)
+    ack_overdue_notified_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
     updated_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), default=utc_now, onupdate=utc_now)
 
     project: Mapped["Project"] = relationship(back_populates="tickets")
     assignee: Mapped[Optional["User"]] = relationship("User", foreign_keys=[assignee_id], lazy="selectin")
     reporter: Mapped[Optional["User"]] = relationship("User", foreign_keys=[reporter_id], lazy="selectin")
+    assigner: Mapped[Optional["User"]] = relationship("User", foreign_keys=[assigned_by], lazy="selectin")
     task: Mapped[Optional["Task"]] = relationship("Task", foreign_keys=[task_id], back_populates="tickets", lazy="selectin")
     comments: Mapped[list["TicketComment"]] = relationship(back_populates="ticket", cascade="all, delete-orphan", lazy="selectin")
     attachments: Mapped[list["TicketAttachment"]] = relationship(back_populates="ticket", cascade="all, delete-orphan", lazy="selectin")
     activities: Mapped[list["TicketActivity"]] = relationship(back_populates="ticket", cascade="all, delete-orphan", lazy="selectin")
     handoffs: Mapped[list["TicketHandoff"]] = relationship(back_populates="ticket", cascade="all, delete-orphan", lazy="selectin")
+    sla_alert_events: Mapped[list["TicketSLAAlertEvent"]] = relationship(
+        "TicketSLAAlertEvent", back_populates="ticket", cascade="all, delete-orphan"
+    )
 
     @property
     def is_breached(self) -> bool:
@@ -214,6 +240,21 @@ class Ticket(Base):
     def overrun_seconds(self) -> Optional[int]:
         from backend.app.services.sla import check_ticket_sla_breach
         return check_ticket_sla_breach(self).overrun_seconds
+
+    @property
+    def is_overdue(self) -> bool:
+        from backend.app.services.sla import compute_ticket_ack_info
+        return compute_ticket_ack_info(self).is_overdue
+
+    @property
+    def awaiting_seconds(self) -> int:
+        from backend.app.services.sla import compute_ticket_ack_info
+        return compute_ticket_ack_info(self).awaiting_seconds
+
+    @property
+    def ack_limit_minutes(self) -> Optional[int]:
+        from backend.app.services.sla import compute_ticket_ack_info
+        return compute_ticket_ack_info(self).limit_minutes
 
 
 class TicketComment(Base):
@@ -544,6 +585,13 @@ class RCARecord(Base):
     immediate_mitigation: Mapped[str] = mapped_column(Text, nullable=False)
     preventative_actions: Mapped[Optional[str]] = mapped_column(Text, nullable=True, default="[]")
     impact_summary: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    timeline: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    current_version: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default=text("0"))
+    submitted_by_id: Mapped[Optional[str]] = mapped_column(String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    submitted_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    reviewed_by_id: Mapped[Optional[str]] = mapped_column(String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    reviewed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    review_feedback: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     status: Mapped[str] = mapped_column(String(50), default="draft")  # draft, under_review, approved, closed
     approved_by_id: Mapped[Optional[str]] = mapped_column(String(36), ForeignKey("users.id"), nullable=True)
     approved_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
@@ -552,7 +600,51 @@ class RCARecord(Base):
 
     ticket: Mapped["Ticket"] = relationship("Ticket")
     author: Mapped["User"] = relationship("User", foreign_keys=[author_id])
+    submitted_by: Mapped[Optional["User"]] = relationship("User", foreign_keys=[submitted_by_id])
+    reviewed_by: Mapped[Optional["User"]] = relationship("User", foreign_keys=[reviewed_by_id])
     approved_by: Mapped[Optional["User"]] = relationship("User", foreign_keys=[approved_by_id])
+    versions: Mapped[list["RCAVersion"]] = relationship(
+        "RCAVersion",
+        back_populates="rca",
+        cascade="all, delete-orphan",
+        order_by="desc(RCAVersion.version_number)",
+    )
+
+
+class RCAVersion(Base):
+    __tablename__ = "rca_versions"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=generate_uuid)
+    rca_id: Mapped[str] = mapped_column(String(36), ForeignKey("rca_records.id", ondelete="CASCADE"), nullable=False, index=True)
+    organization_id: Mapped[str] = mapped_column(String(36), ForeignKey("organizations.id", ondelete="CASCADE"), nullable=False, index=True)
+    version_number: Mapped[int] = mapped_column(Integer, nullable=False)
+    title: Mapped[str] = mapped_column(String(255), nullable=False)
+    severity: Mapped[str] = mapped_column(String(50), nullable=False, default="critical")
+    incident_date: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    impact_summary: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    five_whys: Mapped[Optional[str]] = mapped_column(Text, nullable=True, default="[]")
+    root_cause: Mapped[str] = mapped_column(Text, nullable=False)
+    immediate_mitigation: Mapped[str] = mapped_column(Text, nullable=False)
+    preventative_actions: Mapped[Optional[str]] = mapped_column(Text, nullable=True, default="[]")
+    timeline: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    author_id: Mapped[str] = mapped_column(String(36), ForeignKey("users.id"), nullable=False)
+    submitted_by_id: Mapped[str] = mapped_column(String(36), ForeignKey("users.id"), nullable=False)
+    submitted_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
+    review_status: Mapped[str] = mapped_column(String(50), nullable=False, default="under_review", server_default=text("'under_review'"))
+    reviewed_by_id: Mapped[Optional[str]] = mapped_column(String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    reviewed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    review_feedback: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
+
+    __table_args__ = (
+        UniqueConstraint("rca_id", "version_number", name="uq_rca_versions_rca_version"),
+        Index("ix_rca_versions_rca_version_desc", "rca_id", "version_number"),
+    )
+
+    rca: Mapped["RCARecord"] = relationship("RCARecord", back_populates="versions")
+    author: Mapped["User"] = relationship("User", foreign_keys=[author_id])
+    submitted_by: Mapped["User"] = relationship("User", foreign_keys=[submitted_by_id])
+    reviewed_by: Mapped[Optional["User"]] = relationship("User", foreign_keys=[reviewed_by_id])
 
 
 class SupportRequest(Base):
@@ -640,4 +732,63 @@ class AuditLog(Base):
 
     organization: Mapped[Optional["Organization"]] = relationship("Organization")
     actor: Mapped[Optional["User"]] = relationship("User", foreign_keys=[actor_id])
+
+
+class ProjectSLAPolicy(Base):
+    __tablename__ = "project_sla_policies"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=generate_uuid)
+    organization_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("organizations.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    project_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("projects.id", ondelete="CASCADE"), nullable=False, unique=True
+    )
+    sla_config: Mapped[str] = mapped_column(Text, nullable=False, default="{}")
+    updated_by_id: Mapped[Optional[str]] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now, onupdate=utc_now, nullable=False
+    )
+
+    project: Mapped["Project"] = relationship("Project", back_populates="sla_policy")
+    organization: Mapped["Organization"] = relationship("Organization")
+    updated_by: Mapped[Optional["User"]] = relationship("User", foreign_keys=[updated_by_id])
+
+
+class TicketSLAAlertEvent(Base):
+    __tablename__ = "ticket_sla_alert_events"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=generate_uuid)
+    organization_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("organizations.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    ticket_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("tickets.id", ondelete="CASCADE"), nullable=False
+    )
+    sla_cycle_version: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=1, server_default=text("1")
+    )
+    milestone: Mapped[str] = mapped_column(String(20), nullable=False)  # response | resolution
+    alert_level: Mapped[str] = mapped_column(String(20), nullable=False)  # warning | urgent | breach
+    triggered_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
+
+    __table_args__ = (
+        CheckConstraint("milestone IN ('response', 'resolution')", name="ck_sla_alert_milestone"),
+        CheckConstraint("alert_level IN ('warning', 'urgent', 'breach')", name="ck_sla_alert_level"),
+        UniqueConstraint(
+            "ticket_id",
+            "sla_cycle_version",
+            "milestone",
+            "alert_level",
+            name="uq_ticket_sla_alert_event_cycle",
+        ),
+        Index("ix_ticket_sla_alert_events_ticket_cycle", "ticket_id", "sla_cycle_version"),
+        Index("ix_ticket_sla_alert_events_org_triggered", "organization_id", "triggered_at"),
+    )
+
+    ticket: Mapped["Ticket"] = relationship("Ticket", back_populates="sla_alert_events")
+    organization: Mapped["Organization"] = relationship("Organization")
 

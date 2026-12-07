@@ -7,8 +7,33 @@ from __future__ import annotations
 
 from datetime import datetime
 from typing import List, Optional, Dict
-from pydantic import BaseModel, ConfigDict, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from backend.app.enums import TaskStatus, TaskPriority, TaskType
 from backend.app.schemas import TicketRead
+
+VALID_TASK_STATUSES = {e.value for e in TaskStatus}
+VALID_TASK_PRIORITIES = {e.value for e in TaskPriority}
+VALID_TASK_TYPES = {e.value for e in TaskType}
+
+
+def _validate_task_enums(model: BaseModel) -> None:
+    if getattr(model, "status", None) is not None:
+        normalized_status = model.status.strip().lower().replace("to_do", "todo")
+        if normalized_status not in VALID_TASK_STATUSES:
+            raise ValueError(f"Invalid task status: '{model.status}'")
+        model.status = normalized_status
+    if getattr(model, "priority", None) is not None:
+        normalized_priority = model.priority.strip().lower()
+        if normalized_priority not in VALID_TASK_PRIORITIES:
+            raise ValueError(f"Invalid task priority: '{model.priority}'")
+        model.priority = normalized_priority
+    if getattr(model, "task_type", None) is not None:
+        normalized_type = model.task_type.strip().lower()
+        if normalized_type not in VALID_TASK_TYPES:
+            raise ValueError(f"Invalid task type: '{model.task_type}'")
+        model.task_type = normalized_type
+        if hasattr(model, "type"):
+            model.type = normalized_type
 
 
 class BaseSchema(BaseModel):
@@ -122,7 +147,7 @@ class TaskCreate(BaseSchema):
     priority: str = "medium"        # TaskPriority enum value
     task_type: str = "feature"      # TaskType enum value
     type: Optional[str] = None
-    story_points: Optional[int] = None
+    story_points: Optional[int] = Field(default=None, ge=0)
     due_date: Optional[datetime] = None
     project_id: Optional[str] = None
     assignee_id: Optional[str] = None
@@ -131,6 +156,14 @@ class TaskCreate(BaseSchema):
     assigner_id: Optional[str] = None
     ticket_id: Optional[str] = None
     ticket_ids: Optional[List[str]] = None
+
+    @field_validator("title")
+    @classmethod
+    def validate_title_not_empty(cls, v: str) -> str:
+        cleaned = (v or "").strip()
+        if not cleaned:
+            raise ValueError("Task title cannot be empty")
+        return cleaned
 
     @model_validator(mode="after")
     def sync_assignee(self):
@@ -146,8 +179,7 @@ class TaskCreate(BaseSchema):
             self.reporter_id = self.assigner_id
         elif not self.assigner_id and self.reporter_id:
             self.assigner_id = self.reporter_id
-        if self.status:
-            self.status = self.status.lower().replace("to_do", "todo")
+        _validate_task_enums(self)
         return self
 
 
@@ -182,8 +214,7 @@ class TaskUpdate(BaseSchema):
             self.reporter_id = self.assigner_id
         elif not self.assigner_id and self.reporter_id:
             self.assigner_id = self.reporter_id
-        if self.status:
-            self.status = self.status.lower().replace("to_do", "todo")
+        _validate_task_enums(self)
         return self
 
 
@@ -192,8 +223,7 @@ class TaskStatusChange(BaseSchema):
 
     @model_validator(mode="after")
     def normalize_status(self):
-        if self.status:
-            self.status = self.status.lower().replace("to_do", "todo")
+        _validate_task_enums(self)
         return self
 
 
@@ -208,6 +238,8 @@ class TaskRead(BaseSchema):
     story_points: Optional[int] = None
     due_date: Optional[datetime] = None
     project_id: Optional[str] = None
+    project_name: Optional[str] = None
+    project_key: Optional[str] = None
     assignee_id: Optional[str] = None
     assigned_to_id: Optional[str] = None
     reporter_id: Optional[str] = None

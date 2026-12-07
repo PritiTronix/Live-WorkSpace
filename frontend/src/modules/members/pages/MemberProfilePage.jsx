@@ -60,6 +60,16 @@ export const MemberProfilePage = () => {
     };
   }, [id]);
 
+  useEffect(() => {
+    const handleProfileUpdated = (e) => {
+      if (e.detail?.id && e.detail.id === id) {
+        setMember((prev) => (prev ? { ...prev, ...e.detail } : prev));
+      }
+    };
+    window.addEventListener('user-profile-updated', handleProfileUpdated);
+    return () => window.removeEventListener('user-profile-updated', handleProfileUpdated);
+  }, [id]);
+
   // Live timezone clock updating every minute
   useEffect(() => {
     if (!member?.timezone) {
@@ -197,6 +207,11 @@ export const MemberProfilePage = () => {
                 <span className="text-xs text-[#9C9CA9] mt-0.5">
                   Department: <strong className="text-[#141529] dark:text-white">{member.department}</strong>
                 </span>
+              )}
+              {member.bio && (
+                <p className="text-xs text-[#5C5C70] dark:text-[#bab8d6] mt-2 max-w-2xl leading-relaxed">
+                  {member.bio}
+                </p>
               )}
             </div>
           </div>

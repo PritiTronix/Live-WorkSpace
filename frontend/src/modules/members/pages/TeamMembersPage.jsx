@@ -27,9 +27,19 @@ import { membersService } from '../../../services/membersService';
 import { authService, connectNotificationsWebSocket } from '../../../services/api';
 import InviteMemberModal from '../components/InviteMemberModal';
 import MemberDetailDrawer from '../components/MemberDetailDrawer';
+import RoleEditorModal from '../components/RoleEditorModal';
 import JoinCodeCard from '../components/JoinCodeCard';
 import JoinRequestsTable from '../components/JoinRequestsTable';
 import Avatar from '../../../components/common/Avatar';
+import { useToast } from '../../../context/ToastContext';
+import { EmptyState, ErrorState } from '../../design-system';
+import { resolveCollectionViewState } from '../../../utils/emptyStateResolver';
+import {
+  CANONICAL_ORG_ROLES,
+  canEditMemberRole,
+  getOrgRoleMeta,
+  matchesRoleFilter,
+} from '../../roles-permissions/constants/roleDefinitions';
 import {
   PRESENCE_STATUS,
   PRESENCE_CONFIG,
@@ -75,13 +85,11 @@ export const TeamMembersPage = () => {
   const [selectedMemberId, setSelectedMemberId] = useState(null);
   const [selectedMemberData, setSelectedMemberData] = useState(null);
   const [isDrawerOpen, setIsDrawerOpen] = useState(false);
-  const [toastMessage, setToastMessage] = useState(null);
+  const [roleEditorMember, setRoleEditorMember] = useState(null);
+  const toast = useToast();
 
-  const triggerToast = (msg) => {
-    setToastMessage(msg);
-    setTimeout(() => {
-      setToastMessage(null);
-    }, 3500);
+  const triggerToast = (msg, variant = 'success') => {
+    toast.showToast({ variant, message: msg });
   };
 
   // Helper to update URL search parameters while keeping navigation clean
@@ -186,8 +194,21 @@ export const TeamMembersPage = () => {
       }
     };
 
+    const handleMemberRoleUpdated = (e) => {
+      const { userId, role } = e.detail || {};
+      if (userId && role) {
+        setMembers((prev) => prev.map((m) => (m.id === userId ? { ...m, role } : m)));
+        setSelectedMemberData((prev) => (prev?.id === userId ? { ...prev, role } : prev));
+        if (currentUser?.id === userId) {
+          setCurrentUser((prev) => (prev ? { ...prev, role } : prev));
+        }
+        membersService.getSummary().then((s) => s && setSummaryData(s)).catch(() => {});
+      }
+    };
+
     window.addEventListener('user-profile-updated', handleProfileUpdated);
     window.addEventListener('presence-updated', handlePresenceUpdated);
+    window.addEventListener('member-role-updated', handleMemberRoleUpdated);
 
     // WebSocket real-time subscription for live presence and roster updates
     let ws = null;
@@ -204,6 +225,19 @@ export const TeamMembersPage = () => {
                   : m
               )
             );
+            membersService.getSummary().then((s) => s && setSummaryData(s)).catch(() => {});
+          } else if (
+            (event.event === 'member_role_updated' || event.type === 'member_role_updated') &&
+            event.data?.user_id &&
+            (event.data?.new_role || event.data?.role)
+          ) {
+            const { user_id } = event.data;
+            const role = event.data.new_role || event.data.role;
+            setMembers((prev) => prev.map((m) => (m.id === user_id ? { ...m, role } : m)));
+            setSelectedMemberData((prev) => (prev?.id === user_id ? { ...prev, role } : prev));
+            if (currentUser?.id === user_id) {
+              fetchCurrentUser();
+            }
             membersService.getSummary().then((s) => s && setSummaryData(s)).catch(() => {});
           } else if (event.event === 'roster_updated' || event.event === 'init') {
             membersService.getSummary().then((s) => s && setSummaryData(s)).catch(() => {});
@@ -227,6 +261,7 @@ export const TeamMembersPage = () => {
     return () => {
       window.removeEventListener('user-profile-updated', handleProfileUpdated);
       window.removeEventListener('presence-updated', handlePresenceUpdated);
+      window.removeEventListener('member-role-updated', handleMemberRoleUpdated);
       if (heartbeatTimer) clearInterval(heartbeatTimer);
       if (ws) {
         try { ws.close(); } catch {}
@@ -344,10 +379,7 @@ export const TeamMembersPage = () => {
         m.title?.toLowerCase().includes(q) ||
         m.department?.toLowerCase().includes(q);
 
-      const matchRole =
-        roleFilter === 'all' ||
-        m.role?.toLowerCase() === roleFilter.toLowerCase() ||
-        (roleFilter === 'project-manager' && m.role?.toLowerCase() === 'project_manager');
+      const matchRole = matchesRoleFilter(m.role, roleFilter);
 
       const { key: memberDeptKey } = normalizeDepartmentName(m.department);
       const matchDept =
@@ -822,11 +854,11 @@ export const TeamMembersPage = () => {
                   aria-label="Filter by member role"
                 >
                   <option value="all">Role: All Roles</option>
-                  <option value="owner">Owner</option>
-                  <option value="admin">Admin</option>
-                  <option value="manager">Manager</option>
-                  <option value="member">Member</option>
-                  <option value="viewer">Viewer</option>
+                  {CANONICAL_ORG_ROLES.map((r) => (
+                    <option key={r.id} value={r.id}>
+                      {r.label}
+                    </option>
+                  ))}
                 </select>
 
                 {hasActiveFilters && (
@@ -897,27 +929,57 @@ export const TeamMembersPage = () => {
               </div>
             </div>
 
-            {/* Empty State when filters yield 0 results */}
-            {filteredMembers.length === 0 && !loading && (
-              <div className="bg-white dark:bg-[#1a1b32] rounded-xl p-12 border border-[#E5E5EF] dark:border-[#2e2f41] text-center flex flex-col items-center justify-center space-y-3">
-                <Users className="w-10 h-10 text-[#9C9CA9]" />
-                <h3 className="text-base font-bold text-[#141529] dark:text-white">
-                  No matching team members found
-                </h3>
-                <p className="text-xs text-[#5C5C70] dark:text-[#cabeff] max-w-sm">
-                  No members matched your currently active filters. Try adjusting your department, status, presence, or search criteria.
-                </p>
-                {hasActiveFilters && (
-                  <button
-                    type="button"
-                    onClick={handleClearAllFilters}
-                    className="mt-2 px-4 py-2 bg-[#6040F0] hover:bg-[#5639D8] text-white text-xs font-bold rounded-lg transition-all cursor-pointer"
-                  >
-                    Clear All Filters
-                  </button>
-                )}
-              </div>
-            )}
+            {/* Empty State when filters yield 0 results (never shown on API error) */}
+            {(() => {
+              const membersViewState = resolveCollectionViewState({
+                loading,
+                error,
+                items: filteredMembers,
+                searchQuery,
+                hasActiveFilters:
+                  deptFilter !== 'all' ||
+                  statusFilter !== 'all' ||
+                  presenceFilter !== 'all' ||
+                  roleFilter !== 'all',
+              });
+              if (
+                membersViewState !== 'empty_search' &&
+                membersViewState !== 'empty_filtered' &&
+                membersViewState !== 'empty_data'
+              ) {
+                return null;
+              }
+              const isSearch = membersViewState === 'empty_search';
+              const isFiltered = membersViewState === 'empty_filtered';
+              return (
+                <EmptyState
+                  variant={isSearch ? 'search' : isFiltered ? 'filtered' : 'default'}
+                  icon={Users}
+                  title={
+                    isSearch
+                      ? 'No team members match your search'
+                      : isFiltered
+                      ? 'No matching team members found'
+                      : 'No team members yet'
+                  }
+                  description={
+                    isSearch || isFiltered
+                      ? 'No members matched your currently active filters. Try adjusting your department, status, presence, or search criteria.'
+                      : 'Invite teammates to collaborate in this workspace.'
+                  }
+                  canPerformAction={isAdminOrOwner && !isSearch && !isFiltered}
+                  action={{
+                    label: 'Invite Member',
+                    onClick: () => setIsInviteModalOpen(true),
+                  }}
+                  secondaryAction={
+                    hasActiveFilters
+                      ? { label: 'Clear All Filters', onClick: handleClearAllFilters }
+                      : null
+                  }
+                />
+              );
+            })()}
 
             {/* MAIN MEMBER VIEW: GRID */}
             {viewMode === 'grid' && filteredMembers.length > 0 && (
@@ -961,15 +1023,17 @@ export const TeamMembersPage = () => {
                               <span>{presCfg.label}</span>
                             </span>
 
-                            <span
-                              className={`px-2 py-0.5 rounded-full text-[10px] font-bold capitalize ${
-                                m.role === 'owner' || m.role === 'admin'
-                                  ? 'bg-[#eeecff] dark:bg-[#2e2f41] text-[#6040F0]'
-                                  : 'bg-[#F9F9FB] dark:bg-[#141529] text-[#5C5C70] dark:text-[#cabeff]'
-                              }`}
-                            >
-                              {m.role || 'Member'}
-                            </span>
+                            {(() => {
+                              const roleMeta = getOrgRoleMeta(m.role);
+                              return (
+                                <span
+                                  className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${roleMeta.badgeClass}`}
+                                  title={roleMeta.description}
+                                >
+                                  {roleMeta.shortLabel || roleMeta.label}
+                                </span>
+                              );
+                            })()}
                             <button
                               type="button"
                               onClick={() => openMemberDetail(m)}
@@ -1027,13 +1091,24 @@ export const TeamMembersPage = () => {
                           ></span>
                           <span>{isActiveAccount ? 'Active account' : 'Inactive'}</span>
                         </span>
-                        <button
-                          type="button"
-                          onClick={() => openMemberDetail(m)}
-                          className="text-xs text-[#6040F0] font-bold hover:underline cursor-pointer"
-                        >
-                          View Details →
-                        </button>
+                        <div className="flex items-center gap-3">
+                          {canEditMemberRole(currentUser, m) && (
+                            <button
+                              type="button"
+                              onClick={() => setRoleEditorMember(m)}
+                              className="text-xs font-semibold text-[#5C5C70] dark:text-[#cabeff] hover:text-[#6040F0] transition-colors cursor-pointer"
+                            >
+                              Change Role
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => openMemberDetail(m)}
+                            className="text-xs text-[#6040F0] font-bold hover:underline cursor-pointer"
+                          >
+                            View Details →
+                          </button>
+                        </div>
                       </div>
                     </div>
                   );
@@ -1093,9 +1168,17 @@ export const TeamMembersPage = () => {
                             </span>
                           </td>
                           <td className="px-5 py-3.5">
-                            <span className="capitalize font-semibold text-[#141529] dark:text-white">
-                              {m.role || 'member'}
-                            </span>
+                            {(() => {
+                              const roleMeta = getOrgRoleMeta(m.role);
+                              return (
+                                <span
+                                  className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-[11px] font-bold ${roleMeta.badgeClass}`}
+                                  title={roleMeta.description}
+                                >
+                                  {roleMeta.label}
+                                </span>
+                              );
+                            })()}
                           </td>
                           <td className="px-5 py-3.5 text-[#5C5C70] dark:text-[#cabeff]">
                             {deptLabel || '—'}
@@ -1117,16 +1200,30 @@ export const TeamMembersPage = () => {
                             {lastActiveText}
                           </td>
                           <td className="px-5 py-3.5 text-right">
-                            <button
-                              type="button"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                openMemberDetail(m);
-                              }}
-                              className="px-3 py-1 bg-[#eeecff] dark:bg-[#2e2f41] hover:bg-[#6040F0] hover:text-white text-[#6040F0] text-xs font-bold rounded-lg transition-all cursor-pointer"
-                            >
-                              View
-                            </button>
+                            <div className="inline-flex items-center justify-end gap-2">
+                              {canEditMemberRole(currentUser, m) && (
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setRoleEditorMember(m);
+                                  }}
+                                  className="px-2.5 py-1 bg-[#F5F4FC] dark:bg-[#242542] hover:bg-[#eeecff] text-[#5C5C70] dark:text-[#cabeff] hover:text-[#6040F0] text-xs font-semibold rounded-lg transition-all cursor-pointer"
+                                >
+                                  Change Role
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  openMemberDetail(m);
+                                }}
+                                className="px-3 py-1 bg-[#eeecff] dark:bg-[#2e2f41] hover:bg-[#6040F0] hover:text-white text-[#6040F0] text-xs font-bold rounded-lg transition-all cursor-pointer"
+                              >
+                                View
+                              </button>
+                            </div>
                           </td>
                         </tr>
                       );
@@ -1161,13 +1258,20 @@ export const TeamMembersPage = () => {
         }}
       />
 
-      {/* Toast Notification */}
-      {toastMessage && (
-        <div className="fixed bottom-6 right-6 z-50 bg-[#141529] text-white px-4 py-3 rounded-xl shadow-xl flex items-center gap-3 border border-[#2e2f41] animate-in fade-in slide-in-from-bottom-5">
-          <CheckCircle2 className="w-5 h-5 text-[#28C078]" />
-          <span className="text-sm font-medium">{toastMessage}</span>
-        </div>
-      )}
+      {/* Role Editor Modal */}
+      <RoleEditorModal
+        isOpen={Boolean(roleEditorMember)}
+        onClose={() => setRoleEditorMember(null)}
+        member={roleEditorMember}
+        currentUser={currentUser}
+        onRoleUpdated={(updatedData) => {
+          fetchMembers();
+          if (updatedData?.userId === currentUser?.id) {
+            fetchCurrentUser();
+          }
+          triggerToast('Member role successfully updated.');
+        }}
+      />
     </div>
   );
 };

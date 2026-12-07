@@ -1,12 +1,27 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useContext } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
+import { AuthContext } from '../../../context/AuthContext';
 import { useTickets } from '../hooks/useTickets';
 import TicketViewSwitcher from '../components/TicketViewSwitcher';
 import CreateTicketModal from '../components/CreateTicketModal';
+import TicketActionModals from '../components/TicketActionModals';
+import TicketQuickActions from '../components/TicketQuickActions';
 import { STATUS_CONFIG, SEVERITY_CONFIG } from '../constants/ticketConstants';
 import ErrorState from '../../design-system/components/ErrorState';
+import EmptyState from '../../design-system/components/EmptyState';
+import { useToast } from '../../../context/ToastContext';
+import { resolveCollectionViewState, COLLECTION_STATES } from '../../../utils/emptyStateResolver';
 import Avatar from '../../../components/common/Avatar';
 import { taskService } from '../../tasks/services/taskService';
+import ticketsService from '../../../services/ticketsService';
+import { authService, getApiErrorMessage } from '../../../services/api';
+import {
+  SlaTimerPill,
+  SlaAlertBanner,
+  SlaAlertDetailModal,
+  useSlaAlerts,
+  useSlaClock,
+} from '../../sla';
 
 /**
  * Screen 61: Ticket Management Dashboard (Prompts 36 & 37)
@@ -18,11 +33,18 @@ export const TicketsDashboardPage = () => {
   const [searchParams, setSearchParams] = useSearchParams();
 
   // Read URL query parameters
+  const urlAssignee = (searchParams.get('assignee') || 'all').toLowerCase();
   const urlSla = searchParams.get('sla') || 'all';
   const urlStatus = searchParams.get('status') || 'all';
   const urlSeverity = searchParams.get('severity') || 'all';
   const urlTaskId = searchParams.get('task_id') || 'all';
+  const urlAck = (searchParams.get('ack') || 'all').toLowerCase();
   const urlSearch = searchParams.get('search') || '';
+
+  const [assigneeFilter, setAssigneeFilter] = useState(urlAssignee);
+  const [myAssignedTickets, setMyAssignedTickets] = useState([]);
+  const [myAssignedLoading, setMyAssignedLoading] = useState(urlAssignee === 'me');
+  const [myAssignedError, setMyAssignedError] = useState(null);
 
   const {
     tickets,
@@ -41,6 +63,8 @@ export const TicketsDashboardPage = () => {
     setSlaFilter,
     taskFilter,
     setTaskFilter,
+    ackFilter,
+    setAckFilter,
     hasResolvedTickets,
     refetch,
   } = useTickets({
@@ -49,11 +73,21 @@ export const TicketsDashboardPage = () => {
     initialStatus: urlStatus,
     initialSla: urlSla,
     initialTaskId: urlTaskId,
+    initialAck: urlAck,
   });
 
   // Modal & Workspace Tasks for filter
+  const authContext = useContext(AuthContext);
+  const currentUser = authContext?.user || authService.getCurrentUserSync();
   const [showCreateModal, setShowCreateModal] = useState(false);
+  const [activeModal, setActiveModal] = useState(null);
+  const [modalTicket, setModalTicket] = useState(null);
   const [tasks, setTasks] = useState([]);
+  const [inspectAlert, setInspectAlert] = useState(null);
+  const [dismissedAlertIds, setDismissedAlertIds] = useState(() => new Set());
+  const { alerts: slaAlerts, fetchedAtMs: alertsFetchedAtMs } = useSlaAlerts();
+  const slaNowMs = useSlaClock(true, 1000);
+  const activeSlaBannerAlert = slaAlerts.find((a) => !dismissedAlertIds.has(a.id)) || null;
 
   useEffect(() => {
     taskService.list({ page_size: 100 })
@@ -82,6 +116,8 @@ export const TicketsDashboardPage = () => {
 
   // Sync state when URL search params change externally (browser back/forward)
   useEffect(() => {
+    const asg = (searchParams.get('assignee') || 'all').toLowerCase();
+    if (asg !== assigneeFilter) setAssigneeFilter(asg);
     const s = searchParams.get('sla') || 'all';
     if (s !== slaFilter) setSlaFilter(s);
     const st = searchParams.get('status') || 'all';
@@ -90,9 +126,50 @@ export const TicketsDashboardPage = () => {
     if (sev !== severityFilter) setSeverityFilter(sev);
     const tk = searchParams.get('task_id') || 'all';
     if (tk !== taskFilter) setTaskFilter(tk);
+    const ak = (searchParams.get('ack') || 'all').toLowerCase();
+    if (ak !== ackFilter) setAckFilter(ak);
     const q = searchParams.get('search') || '';
     if (q !== search) setSearch(q);
   }, [searchParams]);
+
+  const isMyTicketsFilter = assigneeFilter === 'me';
+
+  const fetchMyAssignedTickets = useCallback(async () => {
+    if (!isMyTicketsFilter) return;
+    setMyAssignedLoading(true);
+    setMyAssignedError(null);
+    try {
+      const params = {
+        assignee: 'me',
+        status: statusFilter !== 'all' ? statusFilter.toLowerCase() : 'active',
+      };
+      if (search.trim()) params.search = search.trim();
+      if (severityFilter !== 'all') params.severity = severityFilter.toLowerCase();
+      if (slaFilter !== 'all') params.sla = slaFilter.toLowerCase();
+      if (taskFilter && taskFilter !== 'all') params.task_id = taskFilter;
+      if (ackFilter && ackFilter !== 'all') params.ack = ackFilter.toLowerCase();
+
+      const data = await ticketsService.getTickets(params);
+      const items = Array.isArray(data) ? data : (data?.items || []);
+      setMyAssignedTickets(items);
+    } catch (err) {
+      console.error('Failed to load assigned tickets:', err);
+      setMyAssignedError(getApiErrorMessage(err, 'Failed to load tickets.'));
+      setMyAssignedTickets([]);
+    } finally {
+      setMyAssignedLoading(false);
+    }
+  }, [isMyTicketsFilter, search, severityFilter, statusFilter, slaFilter, taskFilter, ackFilter]);
+
+  useEffect(() => {
+    if (isMyTicketsFilter) {
+      fetchMyAssignedTickets();
+    }
+  }, [isMyTicketsFilter, fetchMyAssignedTickets, tickets]);
+
+  const displayedTickets = isMyTicketsFilter ? myAssignedTickets : tickets;
+  const displayedLoading = isMyTicketsFilter ? myAssignedLoading : loading;
+  const displayedError = isMyTicketsFilter ? myAssignedError : error;
 
   // Card filter actions
   const handleSlaCardClick = () => {
@@ -130,6 +207,11 @@ export const TicketsDashboardPage = () => {
     updateUrlParams({ task_id: val });
   };
 
+  const handleAckChange = (val) => {
+    setAckFilter(val);
+    updateUrlParams({ ack: val });
+  };
+
   return (
     <div className="p-space-lg max-w-7xl mx-auto w-full space-y-space-lg">
       {/* View Switcher Header & Toolbar */}
@@ -142,6 +224,8 @@ export const TicketsDashboardPage = () => {
         onStatusChange={handleStatusChange}
         taskFilter={taskFilter}
         onTaskChange={handleTaskChange}
+        ackFilter={ackFilter}
+        onAckChange={handleAckChange}
         tasks={tasks}
         onOpenCreateModal={() => setShowCreateModal(true)}
         isWsConnected={isWsConnected}
@@ -401,9 +485,49 @@ export const TicketsDashboardPage = () => {
       </div>
 
       {/* Active Filter Chips Bar */}
-      {(slaFilter === 'breached' || statusFilter !== 'all' || severityFilter !== 'all' || taskFilter !== 'all' || search.trim() !== '') && (
+      {(isMyTicketsFilter || ackFilter !== 'all' || slaFilter === 'breached' || statusFilter !== 'all' || severityFilter !== 'all' || taskFilter !== 'all' || search.trim() !== '') && (
         <div className="flex flex-wrap items-center gap-2 pt-1" role="region" aria-label="Active Filters">
           <span className="font-label-sm text-label-sm text-text-muted">Active Filters:</span>
+
+          {isMyTicketsFilter && (
+            <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold bg-primary/10 text-primary border border-primary/30 shadow-xs">
+              <span className="material-symbols-outlined text-sm">person</span>
+              <span>Assigned to me</span>
+              <button
+                type="button"
+                onClick={() => {
+                  setAssigneeFilter('all');
+                  updateUrlParams({ assignee: 'all' });
+                }}
+                className="hover:bg-primary/20 rounded-full p-0.5 ml-0.5 transition-colors flex items-center justify-center cursor-pointer"
+                aria-label="Remove Assigned to me filter"
+              >
+                <span className="material-symbols-outlined text-xs">close</span>
+              </button>
+            </span>
+          )}
+
+          {ackFilter !== 'all' && (
+            <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/30 shadow-xs">
+              <span className="material-symbols-outlined text-sm">hourglass_top</span>
+              <span>
+                {ackFilter === 'pending'
+                  ? 'Awaiting acknowledgment'
+                  : `Acknowledgment: ${ackFilter}`}
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  setAckFilter('all');
+                  updateUrlParams({ ack: 'all' });
+                }}
+                className="hover:bg-amber-500/20 rounded-full p-0.5 ml-0.5 transition-colors flex items-center justify-center cursor-pointer"
+                aria-label="Remove Awaiting acknowledgment filter"
+              >
+                <span className="material-symbols-outlined text-xs">close</span>
+              </button>
+            </span>
+          )}
 
           {slaFilter === 'breached' && (
             <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold bg-severity-blocker/15 text-severity-blocker border border-severity-blocker/30 shadow-xs">
@@ -497,12 +621,14 @@ export const TicketsDashboardPage = () => {
           <button
             type="button"
             onClick={() => {
+              setAssigneeFilter('all');
+              setAckFilter('all');
               setSlaFilter('all');
               setStatusFilter('all');
               setSeverityFilter('all');
               setTaskFilter('all');
               setSearch('');
-              updateUrlParams({ sla: 'all', status: 'all', severity: 'all', task_id: 'all', search: '' });
+              updateUrlParams({ assignee: 'all', ack: 'all', sla: 'all', status: 'all', severity: 'all', task_id: 'all', search: '' });
             }}
             className="text-xs text-text-muted hover:text-text-primary underline ml-1 cursor-pointer"
           >
@@ -511,29 +637,94 @@ export const TicketsDashboardPage = () => {
         </div>
       )}
 
+      {/* Active SLA Warning / Breach Alert Banner */}
+      {activeSlaBannerAlert && (
+        <SlaAlertBanner
+          alert={activeSlaBannerAlert}
+          onInspect={(a) => setInspectAlert(a)}
+          onDismiss={(id) => setDismissedAlertIds((prev) => new Set([...prev, id]))}
+        />
+      )}
+
       {/* Main Ticket Table View (Screen 61) */}
       <div className="bg-surface-card rounded-xl shadow-sm border border-border-subtle/50 overflow-hidden flex flex-col">
-        {loading ? (
+        {displayedLoading ? (
           <div className="flex items-center justify-center p-12">
             <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-primary" />
             <span className="ml-3 font-body-md text-text-secondary">Loading ticket records...</span>
           </div>
-        ) : error ? (
+        ) : displayedError ? (
           <div className="p-6">
             <ErrorState
-              variant={error === 'Cannot reach the server' ? 'network' : error === 'The filter is not valid' ? 'empty-search' : '500'}
-              title={error === 'Cannot reach the server' ? 'Connection Error' : error === 'The filter is not valid' ? 'Invalid Filter' : 'Unable to Load Tickets'}
-              description={error}
-              onRetry={() => refetch(true)}
+              variant={displayedError === 'Cannot reach the server' ? 'network' : displayedError === 'The filter is not valid' ? 'empty-search' : '500'}
+              title={displayedError === 'Cannot reach the server' ? 'Connection Error' : displayedError === 'The filter is not valid' ? 'Invalid Filter' : 'Unable to Load Tickets'}
+              description={displayedError}
+              onRetry={() => (isMyTicketsFilter ? fetchMyAssignedTickets() : refetch(true))}
               isRetrying={isRetrying}
             />
           </div>
-        ) : tickets.length === 0 ? (
-          <div className="p-space-2xl text-center">
-            <span className="material-symbols-outlined text-5xl text-text-muted mb-2">confirmation_number</span>
-            <h3 className="font-headline-sm text-headline-sm text-text-primary">No tickets found</h3>
-            <p className="font-body-sm text-text-secondary mt-1">Adjust filters or create a new ticket.</p>
-          </div>
+        ) : displayedTickets.length === 0 ? (
+          (() => {
+            const ticketViewState = resolveCollectionViewState({
+              loading: displayedLoading,
+              error: displayedError,
+              items: displayedTickets,
+              searchQuery,
+              hasActiveFilters:
+                statusFilter !== 'all' ||
+                severityFilter !== 'all' ||
+                slaFilter !== 'all' ||
+                ackFilter !== 'all' ||
+                assigneeFilter !== 'all' ||
+                taskIdFilter !== 'all',
+            });
+            const isSearch = ticketViewState === COLLECTION_STATES.EMPTY_SEARCH;
+            const isFiltered = ticketViewState === COLLECTION_STATES.EMPTY_FILTERED;
+            const userRole = (currentUser?.role || '').toLowerCase();
+            const canCreateTicket = userRole !== 'viewer';
+            return (
+              <div className="p-4">
+                <EmptyState
+                  variant={isSearch ? 'search' : isFiltered ? 'filtered' : 'default'}
+                  icon="confirmation_number"
+                  title={
+                    isSearch
+                      ? 'No Tickets Match Your Search'
+                      : isFiltered
+                      ? 'No Tickets Match Active Filters'
+                      : 'No Tickets Created Yet'
+                  }
+                  description={
+                    isSearch || isFiltered
+                      ? 'Adjust your search query or clear active status, severity, and SLA filters.'
+                      : 'Create a ticket to begin triage, SLA tracking, and incident resolution.'
+                  }
+                  canPerformAction={canCreateTicket}
+                  action={{
+                    label: 'New Ticket',
+                    onClick: () => setIsCreateModalOpen(true),
+                  }}
+                  secondaryAction={
+                    isSearch || isFiltered
+                      ? {
+                          label: 'Clear Filters',
+                          onClick: () => {
+                            setSearchQuery('');
+                            setStatusFilter('all');
+                            setSeverityFilter('all');
+                            setSlaFilter('all');
+                            setAckFilter('all');
+                            setAssigneeFilter('all');
+                            setTaskIdFilter('all');
+                          },
+                        }
+                      : null
+                  }
+                  className="border-0 shadow-none"
+                />
+              </div>
+            );
+          })()
         ) : (
           <div className="overflow-x-auto">
             <table className="w-full min-w-[700px] text-left font-body-sm text-body-sm">
@@ -544,12 +735,13 @@ export const TicketsDashboardPage = () => {
                   <th className="py-3 px-4">Project</th>
                   <th className="py-3 px-4">Severity</th>
                   <th className="py-3 px-4">Status</th>
+                  <th className="py-3 px-4">SLA Timer</th>
                   <th className="py-3 px-4">Assignee</th>
                   <th className="py-3 px-4 text-right">Actions</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-border-subtle/40">
-                {tickets.map((t) => {
+                {displayedTickets.map((t) => {
                   const sevKey = (t.severity || '').toLowerCase();
                   const stKey = (t.status || '').toLowerCase();
                   const sevConfig = SEVERITY_CONFIG[sevKey] || SEVERITY_CONFIG.minor;
@@ -616,13 +808,38 @@ export const TicketsDashboardPage = () => {
 
                       {/* Status Badge */}
                       <td className="py-3 px-4">
-                        <span className={`inline-flex items-center px-2.5 py-0.5 rounded-full font-label-sm text-label-sm font-semibold ${stConfig.badge}`}>
-                          {stKey === 'passed'
-                            ? (t.assignee?.full_name ? `Passed to ${t.assignee.full_name}` : 'Passed')
-                            : stKey === 'resolved'
-                            ? 'Legacy: resolved'
-                            : stConfig.label}
-                        </span>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className={`inline-flex items-center px-2.5 py-0.5 rounded-full font-label-sm text-label-sm font-semibold ${stConfig.badge}`}>
+                            {stKey === 'passed'
+                              ? (t.assignee?.full_name ? `Passed to ${t.assignee.full_name}` : 'Passed')
+                              : stKey === 'resolved'
+                              ? 'Legacy: resolved'
+                              : stConfig.label}
+                          </span>
+                          {(t.ack_status || '').toLowerCase() === 'pending' && (
+                            <span
+                              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full font-label-sm text-label-sm font-semibold ${
+                                t.is_overdue
+                                  ? 'bg-severity-blocker/15 text-severity-blocker border border-severity-blocker/30'
+                                  : 'bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/30'
+                              }`}
+                              title={t.assigned_at ? `Awaiting acknowledgment since ${new Date(t.assigned_at).toLocaleString()}` : 'Awaiting acknowledgment'}
+                            >
+                              <span className="material-symbols-outlined text-[13px]">{t.is_overdue ? 'schedule' : 'hourglass_top'}</span>
+                              <span>Awaiting acknowledgment</span>
+                              {t.is_overdue && <span className="uppercase text-[10px]">· Overdue</span>}
+                            </span>
+                          )}
+                        </div>
+                      </td>
+
+                      {/* SLA Timer Matrix Pill */}
+                      <td className="py-3 px-4 whitespace-nowrap">
+                        <SlaTimerPill
+                          ticket={t}
+                          nowMs={slaNowMs}
+                          fetchedAtMs={alertsFetchedAtMs}
+                        />
                       </td>
 
                       {/* Assignee Avatar */}
@@ -642,14 +859,15 @@ export const TicketsDashboardPage = () => {
 
                       {/* Actions */}
                       <td className="py-3 px-4 text-right" onClick={(e) => e.stopPropagation()}>
-                        <button
-                          type="button"
-                          onClick={() => navigate(`/workspace/tickets/${t.id}`)}
-                          className="text-text-muted hover:text-text-primary p-1 rounded hover:bg-canvas-lavender"
-                          aria-label={`View details for ticket ${t.ticket_number}`}
-                        >
-                          <span className="material-symbols-outlined text-lg">chevron_right</span>
-                        </button>
+                        <TicketQuickActions
+                          currentUser={currentUser}
+                          ticket={t}
+                          onOpenModal={(type, targetTicket) => {
+                            setActiveModal(type);
+                            setModalTicket(targetTicket);
+                          }}
+                          onNavigateDetails={(targetTicket) => navigate(`/workspace/tickets/${targetTicket.id}`)}
+                        />
                       </td>
                     </tr>
                   );
@@ -665,9 +883,33 @@ export const TicketsDashboardPage = () => {
         <CreateTicketModal
           isOpen={showCreateModal}
           onClose={() => setShowCreateModal(false)}
-          onTicketCreated={() => refetch()}
+          onTicketCreated={() => {
+            refetch();
+            if (isMyTicketsFilter) fetchMyAssignedTickets();
+          }}
         />
       )}
+
+      {/* Shared Ticket Workflow Modals (Prompts 42-45) */}
+      <TicketActionModals
+        activeModal={activeModal}
+        modalTicket={modalTicket}
+        onClose={() => {
+          setActiveModal(null);
+          setModalTicket(null);
+        }}
+        onUpdated={() => {
+          refetch();
+          if (isMyTicketsFilter) fetchMyAssignedTickets();
+        }}
+      />
+
+      {/* SLA Alert Inspection Modal */}
+      <SlaAlertDetailModal
+        alert={inspectAlert}
+        isOpen={Boolean(inspectAlert)}
+        onClose={() => setInspectAlert(null)}
+      />
     </div>
   );
 };

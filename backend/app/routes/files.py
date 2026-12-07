@@ -1,18 +1,27 @@
 import os
+import json
 import uuid
 from typing import List, Optional, Dict, Any
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import urlparse
 from fastapi import APIRouter, Depends, HTTPException, Query, UploadFile, File, Form, status
 from fastapi.responses import FileResponse
-from sqlalchemy import select, desc, func
+from sqlalchemy import select, desc, func, or_
 from sqlalchemy.orm import selectinload
 from sqlalchemy.ext.asyncio import AsyncSession
 from backend.app.core.config import settings
 from backend.app.database import get_db
 from backend.app.dependencies import get_current_active_user
-from backend.app.models import ProjectFile, Project, ProjectActivity, User
-from backend.app.schemas import ProjectFileCreate, ProjectFileRead
+from backend.app.models import AuditLog, ProjectFile, Project, ProjectActivity, User
+from backend.app.schemas import ProjectFileCreate, ProjectFileRead, ProjectFileUpdate
+from backend.app.services.project_auth import (
+    accessible_project_filter,
+    can_delete_project_file,
+    ensure_project_write_access,
+    get_accessible_project_or_404,
+    is_project_accessible,
+)
 from backend.app.utils.address_builder import build_file_download_url, build_public_url
 
 router = APIRouter()
@@ -20,13 +29,103 @@ router = APIRouter()
 FILES_DIR = os.path.abspath(os.path.join(settings.UPLOAD_DIR, "files"))
 os.makedirs(FILES_DIR, exist_ok=True)
 
+
+def _validate_safe_external_file_url(raw_url: Optional[str], safe_name: str) -> str:
+    """Validate optional external metadata file URLs without allowing unsafe schemes or internal download spoofing."""
+    if not raw_url or not str(raw_url).strip():
+        return build_public_url(f"/uploads/{safe_name}")
+
+    candidate = str(raw_url).strip()
+    parsed = urlparse(candidate)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid file_url: external metadata URLs must use http(s) with a valid host.",
+        )
+
+    lower_path = (parsed.path or "").lower()
+    if "/api/v1/files/" in lower_path or lower_path.startswith("/uploads/") or ".." in lower_path:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid file_url: internal file download or upload paths cannot be spoofed via metadata registration.",
+        )
+    return candidate
+
+
+def _is_within_files_dir(candidate_path: str) -> bool:
+    try:
+        Path(candidate_path).resolve().relative_to(Path(FILES_DIR).resolve())
+        return True
+    except ValueError:
+        return False
+
+
+def _format_bytes(num_bytes: int) -> str:
+    if not num_bytes or num_bytes <= 0:
+        return "0 B"
+    units = ("B", "KB", "MB", "GB", "TB")
+    size = float(num_bytes)
+    idx = 0
+    while size >= 1024 and idx < len(units) - 1:
+        size /= 1024.0
+        idx += 1
+    if idx == 0:
+        return f"{int(size)} B"
+    return f"{size:.1f} {units[idx]}"
+
+
+def _is_external_file_record(f: ProjectFile) -> bool:
+    url = (f.file_url or "").strip().lower()
+    is_internal = (
+        not url
+        or "/api/v1/files/" in url
+        or url.startswith("/uploads/")
+        or "/uploads/" in url
+    )
+    return (url.startswith("http://") or url.startswith("https://")) and not is_internal
+
+
+def _resolve_stored_file_path(f: ProjectFile) -> Optional[str]:
+    if not f or not f.id or "/" in f.id or "\\" in f.id or ".." in f.id:
+        return None
+    safe_name = os.path.basename((f.name or "").strip()).replace("..", "")
+    if not safe_name:
+        return None
+    stored_name = f"{f.id}_{safe_name}"
+    candidate = os.path.abspath(os.path.join(FILES_DIR, stored_name))
+    if not _is_within_files_dir(candidate):
+        return None
+    return candidate
+
+
+def _safe_header_filename(name: str) -> str:
+    cleaned = os.path.basename((name or "file").strip()).replace('"', "").replace("\r", "").replace("\n", "")
+    return cleaned or "file"
+
+
+ALLOWED_FILE_CATEGORIES = {"document", "design", "schema", "media", "archive"}
+
 ALLOWED_FILE_EXTENSIONS = {
     ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg",
-    ".pdf", ".doc", ".docx", ".txt", ".md",
+    ".pdf", ".doc", ".docx", ".txt", ".md", ".log",
     ".xls", ".xlsx", ".csv",
     ".json", ".yaml", ".yml", ".pcap", ".sql",
     ".zip", ".tar", ".gz", ".7z"
 }
+
+SAFE_INLINE_IMAGE_MIME = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+}
+
+SAFE_INLINE_TEXT_EXTENSIONS = {
+    ".txt", ".md", ".json", ".yaml", ".yml", ".csv", ".sql", ".log",
+}
+
+SAFE_INLINE_PDF_EXTENSIONS = {".pdf"}
 
 
 def detect_file_type(filename: str) -> str:
@@ -39,6 +138,8 @@ def detect_file_type(filename: str) -> str:
         return "document"
     if ext in (".json", ".yaml", ".yml", ".pcap", ".sql"):
         return "schema"
+    if ext in (".log",):
+        return "media"
     if ext in (".zip", ".tar", ".gz", ".7z"):
         return "archive"
     return "document"
@@ -46,27 +147,47 @@ def detect_file_type(filename: str) -> str:
 
 @router.get("/stats")
 async def get_files_stats(
+    project_id: Optional[str] = Query(None, description="Optional project ID or key"),
     current_user: User = Depends(get_current_active_user),
     db: AsyncSession = Depends(get_db)
 ) -> Dict[str, Any]:
-    """Summary statistics of workspace repository storage and file counts scoped to user organization."""
-    res = await db.execute(
+    """Summary statistics of repository storage and file counts scoped to authorized projects."""
+    query = (
         select(ProjectFile)
         .join(ProjectFile.project)
-        .where(Project.organization_id == current_user.organization_id)
+        .where(*accessible_project_filter(current_user, allow_org_admin=False))
     )
+    if project_id and project_id.lower() != "all":
+        query = query.where(or_(ProjectFile.project_id == project_id, Project.key == project_id))
+
+    res = await db.execute(query)
     files = res.scalars().all()
 
     total_files = len(files)
-    total_bytes = sum(f.size_bytes for f in files)
-    pdf_count = sum(1 for f in files if f.name.lower().endswith(".pdf"))
-    images_count = sum(1 for f in files if any(f.name.lower().endswith(x) for x in (".png", ".jpg", ".jpeg", ".webp", ".pcap", ".svg", ".gif")))
-    spreadsheets_count = sum(1 for f in files if any(f.name.lower().endswith(x) for x in (".xls", ".xlsx", ".csv")))
+    total_bytes = sum(max(0, int(f.size_bytes or 0)) for f in files)
+    external_link_count = sum(1 for f in files if _is_external_file_record(f))
+    uploaded_count = total_files - external_link_count
+    uploaded_bytes = sum(max(0, int(f.size_bytes or 0)) for f in files if not _is_external_file_record(f))
+    pdf_count = sum(1 for f in files if (f.name or "").lower().endswith(".pdf"))
+    images_count = sum(1 for f in files if any((f.name or "").lower().endswith(x) for x in (".png", ".jpg", ".jpeg", ".webp", ".pcap", ".svg", ".gif")))
+    spreadsheets_count = sum(1 for f in files if any((f.name or "").lower().endswith(x) for x in (".xls", ".xlsx", ".csv")))
+
+    by_type: Dict[str, Dict[str, int]] = {}
+    for f in files:
+        cat = (f.file_type or "document").lower()
+        entry = by_type.setdefault(cat, {"count": 0, "bytes": 0})
+        entry["count"] += 1
+        entry["bytes"] += max(0, int(f.size_bytes or 0))
 
     return {
         "total_files": total_files,
         "total_bytes": total_bytes,
-        "total_storage_formatted": f"{round(total_bytes / (1024 * 1024 * 1024), 1)} GB / 50 GB" if total_bytes > 0 else "0.0 GB / 50 GB",
+        "uploaded_count": uploaded_count,
+        "external_link_count": external_link_count,
+        "uploaded_bytes": uploaded_bytes,
+        "storage_limit_bytes": None,
+        "total_storage_formatted": _format_bytes(total_bytes),
+        "by_type": by_type,
         "pdf_count": pdf_count,
         "images_count": images_count,
         "spreadsheets_count": spreadsheets_count,
@@ -76,23 +197,24 @@ async def get_files_stats(
 @router.get("", response_model=List[ProjectFileRead])
 @router.get("/", response_model=List[ProjectFileRead], include_in_schema=False)
 async def list_files(
-    project_id: Optional[str] = Query(None, description="Filter files by project ID"),
+    project_id: Optional[str] = Query(None, description="Filter files by project ID or key"),
     file_type: Optional[str] = Query(None, description="Filter by type (document, design, schema, media, archive)"),
+    source_type: Optional[str] = Query(None, description="Filter by source (upload, external_link)"),
     search: Optional[str] = Query(None, description="Search by file name"),
     uploader_id: Optional[str] = Query(None, description="Filter by uploader user ID"),
     current_user: User = Depends(get_current_active_user),
     db: AsyncSession = Depends(get_db)
 ):
-    """List central workspace or project files scoped to authenticated tenant."""
+    """List central workspace or project files scoped to authenticated tenant and accessible projects."""
     query = (
         select(ProjectFile)
-        .options(selectinload(ProjectFile.uploader))
+        .options(selectinload(ProjectFile.uploader), selectinload(ProjectFile.project))
         .join(ProjectFile.project)
-        .where(Project.organization_id == current_user.organization_id)
+        .where(*accessible_project_filter(current_user, allow_org_admin=False))
     )
 
     if project_id and project_id.lower() != "all":
-        query = query.where(ProjectFile.project_id == project_id)
+        query = query.where(or_(ProjectFile.project_id == project_id, Project.key == project_id))
     if file_type and file_type.lower() != "all":
         query = query.where(ProjectFile.file_type == file_type.lower())
     if uploader_id and uploader_id.lower() != "all":
@@ -102,7 +224,13 @@ async def list_files(
 
     query = query.order_by(desc(ProjectFile.is_pinned), desc(ProjectFile.created_at))
     res = await db.execute(query)
-    return res.scalars().all()
+    items = res.scalars().all()
+
+    if source_type and source_type.lower() in ("upload", "external_link"):
+        want_external = source_type.lower() == "external_link"
+        items = [f for f in items if _is_external_file_record(f) == want_external]
+
+    return items
 
 
 @router.post("/upload", response_model=ProjectFileRead, status_code=status.HTTP_201_CREATED)
@@ -110,30 +238,24 @@ async def upload_file_multipart(
     file: UploadFile = File(...),
     project_id: Optional[str] = Form(None),
     linked_task_number: Optional[str] = Form(None),
+    file_type: Optional[str] = Form(None),
+    is_pinned: bool = Form(False),
     current_user: User = Depends(get_current_active_user),
     db: AsyncSession = Depends(get_db)
 ):
     """Multipart document upload with real file system storage and strict security validation."""
-    target_project_id = project_id
-    if not target_project_id:
-        p_res = await db.execute(
-            select(Project)
-            .where(Project.organization_id == current_user.organization_id)
-            .order_by(Project.created_at)
+    if not project_id or not str(project_id).strip():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Explicit project_id is required when uploading project files.",
         )
-        proj = p_res.scalars().first()
-        if not proj:
-            raise HTTPException(status_code=400, detail="No project available in your organization for upload")
-        target_project_id = proj.id
-    else:
-        p_res = await db.execute(
-            select(Project).where(
-                Project.id == target_project_id,
-                Project.organization_id == current_user.organization_id
-            )
-        )
-        if not p_res.scalars().first():
-            raise HTTPException(status_code=404, detail="Project not found or not in your organization")
+    target_project = await get_accessible_project_or_404(
+        db,
+        str(project_id).strip(),
+        current_user,
+    )
+    await ensure_project_write_access(db, target_project, current_user, action_label="upload project files")
+    target_project_id = target_project.id
 
     # Sanitize filename and prevent directory traversal
     raw_filename = file.filename or "uploaded_file.bin"
@@ -161,13 +283,15 @@ async def upload_file_multipart(
     file_path = os.path.abspath(os.path.join(FILES_DIR, stored_name))
 
     # Path traversal validation
-    if not file_path.startswith(FILES_DIR):
+    if not _is_within_files_dir(file_path):
         raise HTTPException(status_code=400, detail="Invalid file destination path")
 
+    os.makedirs(FILES_DIR, exist_ok=True)
     with open(file_path, "wb") as f_out:
         f_out.write(content)
 
-    detected_type = detect_file_type(safe_name)
+    requested_type = (file_type or "").strip().lower()
+    detected_type = requested_type if requested_type in ALLOWED_FILE_CATEGORIES else detect_file_type(safe_name)
     now = datetime.now(timezone.utc)
 
     new_file = ProjectFile(
@@ -178,8 +302,8 @@ async def upload_file_multipart(
         file_type=detected_type,
         size_bytes=size_bytes,
         file_url=build_file_download_url(safe_id),
-        is_pinned=False,
-        linked_task_number=linked_task_number.strip() if linked_task_number else None,
+        is_pinned=bool(is_pinned),
+        linked_task_number=linked_task_number.strip() if linked_task_number and linked_task_number.strip() else None,
         created_at=now,
     )
     db.add(new_file)
@@ -200,7 +324,9 @@ async def upload_file_multipart(
     await db.commit()
 
     res = await db.execute(
-        select(ProjectFile).options(selectinload(ProjectFile.uploader)).where(ProjectFile.id == new_file.id)
+        select(ProjectFile)
+        .options(selectinload(ProjectFile.uploader), selectinload(ProjectFile.project))
+        .where(ProjectFile.id == new_file.id)
     )
     return res.scalars().first()
 
@@ -211,26 +337,104 @@ async def download_file(
     current_user: User = Depends(get_current_active_user),
     db: AsyncSession = Depends(get_db)
 ):
-    """Download stored project file, ensuring tenant ownership."""
+    """Download stored project file, ensuring tenant ownership and safe headers."""
+    if not file_id or "/" in file_id or "\\" in file_id or ".." in file_id:
+        raise HTTPException(status_code=400, detail="Invalid file identifier")
+
     res = await db.execute(
         select(ProjectFile)
         .options(selectinload(ProjectFile.project))
         .where(ProjectFile.id == file_id)
     )
     f = res.scalars().first()
-    if not f or not f.project or f.project.organization_id != current_user.organization_id:
+    if not f or not f.project or not await is_project_accessible(db, f.project, current_user):
         raise HTTPException(status_code=404, detail="File not found")
 
-    stored_name = f"{f.id}_{f.name}"
-    file_path = os.path.abspath(os.path.join(FILES_DIR, stored_name))
+    if _is_external_file_record(f):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="External link records cannot be downloaded from server storage.",
+        )
 
-    if not file_path.startswith(FILES_DIR):
+    file_path = _resolve_stored_file_path(f)
+    if not file_path:
         raise HTTPException(status_code=400, detail="Invalid file path")
 
-    if os.path.exists(file_path):
-        return FileResponse(file_path, filename=f.name)
+    if os.path.isfile(file_path):
+        safe_dl_name = _safe_header_filename(f.name)
+        return FileResponse(
+            file_path,
+            filename=safe_dl_name,
+            media_type="application/octet-stream",
+            headers={
+                "Content-Disposition": f'attachment; filename="{safe_dl_name}"',
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
 
     raise HTTPException(status_code=404, detail="File content not found on server disk")
+
+
+@router.get("/{file_id}/preview")
+async def preview_file(
+    file_id: str,
+    current_user: User = Depends(get_current_active_user),
+    db: AsyncSession = Depends(get_db)
+):
+    """
+    Safe authenticated inline preview endpoint:
+    - Enforces project & restricted-project authorization (404 when inaccessible)
+    - Rejects external links (no server-side proxy/SSRF)
+    - Allows only raster images, PDF, and plain-text UTF-8 readable formats with nosniff
+    - Explicitly rejects SVG, HTML, executables, archives, and binary formats.
+    """
+    if not file_id or "/" in file_id or "\\" in file_id or ".." in file_id:
+        raise HTTPException(status_code=400, detail="Invalid file identifier")
+
+    res = await db.execute(
+        select(ProjectFile)
+        .options(selectinload(ProjectFile.project))
+        .where(ProjectFile.id == file_id)
+    )
+    f = res.scalars().first()
+    if not f or not f.project or not await is_project_accessible(db, f.project, current_user):
+        raise HTTPException(status_code=404, detail="File not found")
+
+    if _is_external_file_record(f):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={"code": "preview_not_supported", "message": "Inline preview is not available for external links."},
+        )
+
+    ext = Path(f.name or "").suffix.lower()
+    if ext in SAFE_INLINE_IMAGE_MIME:
+        media_type = SAFE_INLINE_IMAGE_MIME[ext]
+    elif ext in SAFE_INLINE_PDF_EXTENSIONS:
+        media_type = "application/pdf"
+    elif ext in SAFE_INLINE_TEXT_EXTENSIONS:
+        media_type = "text/plain; charset=utf-8"
+    else:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={"code": "preview_not_supported", "message": f"Inline preview is not supported for '{ext or 'this'}' files."},
+        )
+
+    file_path = _resolve_stored_file_path(f)
+    if not file_path:
+        raise HTTPException(status_code=400, detail="Invalid file path")
+    if not os.path.isfile(file_path):
+        raise HTTPException(status_code=404, detail="File content not found on server disk")
+
+    safe_dl_name = _safe_header_filename(f.name)
+    return FileResponse(
+        file_path,
+        filename=safe_dl_name,
+        media_type=media_type,
+        headers={
+            "Content-Disposition": f'inline; filename="{safe_dl_name}"',
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
 
 
 @router.post("", response_model=ProjectFileRead, status_code=status.HTTP_201_CREATED)
@@ -241,50 +445,90 @@ async def create_project_file(
     current_user: User = Depends(get_current_active_user),
     db: AsyncSession = Depends(get_db)
 ):
-    """Register file metadata linked to project within tenant."""
-    p_res = await db.execute(
-        select(Project).where(
-            Project.id == project_id,
-            Project.organization_id == current_user.organization_id
-        )
+    """Register external link / file metadata linked to an authorized project within tenant."""
+    target_project = await get_accessible_project_or_404(
+        db,
+        project_id,
+        current_user,
     )
-    if not p_res.scalars().first():
-        raise HTTPException(status_code=404, detail="Project not found or does not belong to your organization")
+    await ensure_project_write_access(db, target_project, current_user, action_label="register project files")
 
     safe_name = os.path.basename(file_in.name.strip()).replace("..", "")
+    if not safe_name:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="File or link name cannot be empty.")
+
+    validated_url = _validate_safe_external_file_url(file_in.file_url, safe_name)
+    requested_type = (file_in.file_type or "document").strip().lower()
+    safe_type = requested_type if requested_type in ALLOWED_FILE_CATEGORIES else "document"
     now = datetime.now(timezone.utc)
     new_file = ProjectFile(
-        project_id=project_id,
+        project_id=target_project.id,
         uploader_id=current_user.id,
         name=safe_name,
-        file_type=(file_in.file_type or "document").lower(),
-        size_bytes=file_in.size_bytes or 1024,
-        file_url=build_public_url(file_in.file_url or f"/uploads/{safe_name}"),
+        file_type=safe_type,
+        size_bytes=max(0, int(file_in.size_bytes or 0)),
+        file_url=validated_url,
         is_pinned=bool(file_in.is_pinned),
-        linked_task_number=file_in.linked_task_number,
+        linked_task_number=file_in.linked_task_number.strip() if file_in.linked_task_number and file_in.linked_task_number.strip() else None,
         created_at=now,
     )
     db.add(new_file)
     await db.flush()
 
     activity = ProjectActivity(
-        project_id=project_id,
+        project_id=target_project.id,
         actor_id=current_user.id,
         action="file_uploaded",
         category="files",
         target_type="file",
         target_id=new_file.id,
         target_title=new_file.name,
-        details=f"File uploaded ({new_file.file_type})",
+        details=f"External link added ({new_file.file_type})" if _is_external_file_record(new_file) else f"File registered ({new_file.file_type})",
         created_at=now,
     )
     db.add(activity)
     await db.commit()
 
     res = await db.execute(
-        select(ProjectFile).options(selectinload(ProjectFile.uploader)).where(ProjectFile.id == new_file.id)
+        select(ProjectFile)
+        .options(selectinload(ProjectFile.uploader), selectinload(ProjectFile.project))
+        .where(ProjectFile.id == new_file.id)
     )
     return res.scalars().first()
+
+
+@router.patch("/{file_id}", response_model=ProjectFileRead)
+async def update_project_file(
+    file_id: str,
+    file_in: ProjectFileUpdate,
+    current_user: User = Depends(get_current_active_user),
+    db: AsyncSession = Depends(get_db)
+):
+    """Update project file metadata (e.g. pin/unpin or linked deliverable) for authorized writers."""
+    res = await db.execute(
+        select(ProjectFile)
+        .options(selectinload(ProjectFile.project))
+        .where(ProjectFile.id == file_id)
+    )
+    f = res.scalars().first()
+    if not f or not f.project or not await is_project_accessible(db, f.project, current_user):
+        raise HTTPException(status_code=404, detail="File not found")
+
+    await ensure_project_write_access(db, f.project, current_user, action_label="update project files")
+
+    if file_in.is_pinned is not None:
+        f.is_pinned = bool(file_in.is_pinned)
+    if file_in.linked_task_number is not None:
+        cleaned = file_in.linked_task_number.strip()
+        f.linked_task_number = cleaned if cleaned else None
+
+    await db.commit()
+    res_out = await db.execute(
+        select(ProjectFile)
+        .options(selectinload(ProjectFile.uploader), selectinload(ProjectFile.project))
+        .where(ProjectFile.id == f.id)
+    )
+    return res_out.scalars().first()
 
 
 @router.delete("/{file_id}", status_code=status.HTTP_200_OK)
@@ -300,17 +544,44 @@ async def delete_project_file(
         .where(ProjectFile.id == file_id)
     )
     f = res.scalars().first()
-    if not f or not f.project or f.project.organization_id != current_user.organization_id:
+    if not f or not f.project or not await is_project_accessible(db, f.project, current_user):
         raise HTTPException(status_code=404, detail="File not found")
 
-    stored_name = f"{f.id}_{f.name}"
+    if not await can_delete_project_file(db, f.project, f.uploader_id, current_user):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only organization owners, authorized administrators, designated project leads, or non-viewer original uploaders can delete project files.",
+        )
+
+    org_id = f.project.organization_id
+    proj_id = f.project_id
+    file_name = f.name
+    uploader_id = f.uploader_id
+    stored_name = f"{f.id}_{file_name}"
     file_path = os.path.abspath(os.path.join(FILES_DIR, stored_name))
-    if file_path.startswith(FILES_DIR) and os.path.exists(file_path):
+
+    db.add(
+        AuditLog(
+            organization_id=org_id,
+            actor_id=current_user.id,
+            action="project_file_deleted",
+            details=json.dumps(
+                {
+                    "file_id": file_id,
+                    "project_id": proj_id,
+                    "name": file_name,
+                    "uploader_id": uploader_id,
+                }
+            ),
+        )
+    )
+    await db.delete(f)
+    await db.commit()
+
+    if _is_within_files_dir(file_path) and os.path.exists(file_path):
         try:
             os.remove(file_path)
         except Exception:
             pass
 
-    await db.delete(f)
-    await db.commit()
-    return {"success": True, "message": f"File '{f.name}' deleted", "id": file_id}
+    return {"success": True, "message": f"File '{file_name}' deleted", "id": file_id}

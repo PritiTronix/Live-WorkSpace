@@ -11,8 +11,9 @@ from sqlalchemy.orm import selectinload
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.app.database import get_db
-from backend.app.dependencies import get_current_user_id
+from backend.app.dependencies import get_current_active_user, require_roles
 from backend.app.models import TicketActivity, Ticket, Project, User, ProjectActivity, AuditLog, Membership, TaskActivity, Task
+from backend.app.services.project_auth import get_accessible_project_ids, is_project_accessible
 from backend.app.schemas import (
     AuditLogsListResponse,
     AuditLogItemRead,
@@ -168,19 +169,21 @@ async def list_legacy_project_audit_logs(
     category: Optional[str] = Query(None, description="Filter by category"),
     actor_id: Optional[str] = Query(None, description="Filter by actor user ID"),
     search: Optional[str] = Query(None, description="Search in target_title or details"),
-    current_user_id: str = Depends(get_current_user_id),
+    current_user: User = Depends(require_roles(["owner", "admin"])),
     db: AsyncSession = Depends(get_db)
 ):
-    """Legacy ProjectActivity endpoint for backward compatibility (organization scoped)."""
-    user_res = await db.execute(select(User).where(User.id == current_user_id))
-    current_user = user_res.scalar_one_or_none()
+    """Legacy ProjectActivity endpoint for backward compatibility (organization & restricted-project scoped)."""
     org_id = current_user.organization_id if current_user else None
 
     if not org_id:
         return []
 
-    p_res = await db.execute(select(Project.id).where(Project.organization_id == org_id))
-    org_project_ids = [pid for pid in p_res.scalars().all()]
+    org_project_ids = await get_accessible_project_ids(
+        db,
+        current_user,
+        organization_id=org_id,
+        allow_org_admin=False,
+    )
 
     if not org_project_ids:
         return []
@@ -191,7 +194,9 @@ async def list_legacy_project_audit_logs(
         .where(ProjectActivity.project_id.in_(org_project_ids))
     )
 
-    if project_id and project_id in org_project_ids:
+    if project_id:
+        if project_id not in org_project_ids:
+            return []
         query = query.where(ProjectActivity.project_id == project_id)
     if category and category.lower() != "all":
         query = query.where(ProjectActivity.category == category.lower())
@@ -209,12 +214,10 @@ async def list_legacy_project_audit_logs(
 
 @router.get("/actors")
 async def list_audit_actors(
-    current_user_id: str = Depends(get_current_user_id),
+    current_user: User = Depends(require_roles(["owner", "admin"])),
     db: AsyncSession = Depends(get_db)
 ):
     """List genuine organization actors/users for the audit filter dropdown (F-12)."""
-    user_res = await db.execute(select(User).where(User.id == current_user_id))
-    current_user = user_res.scalar_one_or_none()
     org_id = current_user.organization_id if current_user else None
 
     if not org_id:
@@ -258,12 +261,10 @@ async def list_audit_logs(
     actor_id: Optional[str] = Query(None, description="Filter by actor ID"),
     page: int = Query(1, ge=1, description="Page number"),
     page_size: int = Query(25, ge=1, le=100, description="Page size"),
-    current_user_id: str = Depends(get_current_user_id),
+    current_user: User = Depends(require_roles(["owner", "admin"])),
     db: AsyncSession = Depends(get_db)
 ) -> AuditLogsListResponse:
     """Retrieve paginated organization-scoped activity logs for Screen 2 (zero fabricated metrics)."""
-    user_res = await db.execute(select(User).where(User.id == current_user_id))
-    current_user = user_res.scalar_one_or_none()
     org_id = current_user.organization_id if current_user else None
 
     # Strict Tenant Isolation: if user has no org, return empty structure (F-07)
@@ -325,9 +326,13 @@ async def list_audit_logs(
             )
         )
 
-    # Fetch organization project IDs
-    p_res = await db.execute(select(Project.id).where(Project.organization_id == org_id))
-    org_project_ids = [pid for pid in p_res.scalars().all()]
+    # Fetch accessible organization project IDs (respecting restricted project isolation)
+    org_project_ids = await get_accessible_project_ids(
+        db,
+        current_user,
+        organization_id=org_id,
+        allow_org_admin=False,
+    )
 
     base_query = None
     if org_project_ids:
@@ -387,7 +392,7 @@ async def list_audit_logs(
         count_res = await db.execute(select(func.count()).select_from(base_query.subquery()))
         ticket_count = count_res.scalar() or 0
 
-    # Base query for TaskActivity (Task 3 Activity Feed)
+    # Base query for TaskActivity (Task 3 Activity Feed) scoped to accessible projects
     task_act_query = (
         select(TaskActivity)
         .join(Task, TaskActivity.task_id == Task.id)
@@ -395,7 +400,10 @@ async def list_audit_logs(
             selectinload(TaskActivity.task),
             selectinload(TaskActivity.actor)
         )
-        .where(TaskActivity.organization_id == org_id)
+        .where(
+            TaskActivity.organization_id == org_id,
+            or_(Task.project_id.is_(None), Task.project_id.in_(org_project_ids)),
+        )
     )
     if cutoff:
         task_act_query = task_act_query.where(TaskActivity.created_at >= cutoff)
@@ -469,17 +477,25 @@ async def list_audit_logs(
     )
     v_prev_audit = (await db.execute(audit_prev_query)).scalar() or 0
 
-    # 24h task activities count
+    # 24h task activities count scoped to accessible projects
     task_24h_query = (
         select(func.count(TaskActivity.id))
-        .where(TaskActivity.organization_id == org_id)
+        .join(Task, TaskActivity.task_id == Task.id)
+        .where(
+            TaskActivity.organization_id == org_id,
+            or_(Task.project_id.is_(None), Task.project_id.in_(org_project_ids)),
+        )
         .where(TaskActivity.created_at >= cutoff_24h)
     )
     v24_task = (await db.execute(task_24h_query)).scalar() or 0
 
     task_prev_query = (
         select(func.count(TaskActivity.id))
-        .where(TaskActivity.organization_id == org_id)
+        .join(Task, TaskActivity.task_id == Task.id)
+        .where(
+            TaskActivity.organization_id == org_id,
+            or_(Task.project_id.is_(None), Task.project_id.in_(org_project_ids)),
+        )
         .where(TaskActivity.created_at >= cutoff_48h)
         .where(TaskActivity.created_at < cutoff_24h)
     )
@@ -616,12 +632,10 @@ async def list_audit_logs(
 @router.get("/{log_id}", response_model=AuditLogDetailRead)
 async def get_audit_log_detail(
     log_id: str,
-    current_user_id: str = Depends(get_current_user_id),
+    current_user: User = Depends(require_roles(["owner", "admin"])),
     db: AsyncSession = Depends(get_db)
 ) -> AuditLogDetailRead:
-    """Retrieve full detail for a single audit log event with strict tenant authorization (F-06)."""
-    user_res = await db.execute(select(User).where(User.id == current_user_id))
-    current_user = user_res.scalar_one_or_none()
+    """Retrieve full detail for a single audit log event with strict tenant & project authorization (F-06)."""
     org_id = current_user.organization_id if current_user else None
 
     if not org_id:
@@ -630,7 +644,14 @@ async def get_audit_log_detail(
             detail=f"Audit log entry {log_id} not found."
         )
 
-    # Scoped query ensuring the ticket belongs to the user's organization
+    accessible_project_ids = await get_accessible_project_ids(
+        db,
+        current_user,
+        organization_id=org_id,
+        allow_org_admin=False,
+    )
+
+    # Scoped query ensuring the ticket belongs to the user's organization and accessible projects
     query = (
         select(TicketActivity)
         .join(Ticket, TicketActivity.ticket_id == Ticket.id)
@@ -640,7 +661,7 @@ async def get_audit_log_detail(
             selectinload(TicketActivity.actor)
         )
         .where(TicketActivity.id == log_id)
-        .where(Project.organization_id == org_id)
+        .where(Project.organization_id == org_id, Ticket.project_id.in_(accessible_project_ids))
     )
     res = await db.execute(query)
     a = res.scalar_one_or_none()
@@ -655,6 +676,19 @@ async def get_audit_log_detail(
         audit_res = await db.execute(audit_query)
         al = audit_res.scalar_one_or_none()
         if al:
+            if al.details:
+                try:
+                    parsed_details = json.loads(al.details)
+                    det_proj_id = parsed_details.get("project_id") if isinstance(parsed_details, dict) else None
+                    if det_proj_id and det_proj_id not in accessible_project_ids:
+                        raise HTTPException(
+                            status_code=status.HTTP_404_NOT_FOUND,
+                            detail=f"Audit log entry {log_id} not found."
+                        )
+                except HTTPException:
+                    raise
+                except Exception:
+                    pass
             u = al.actor
             fingerprint = _compute_record_fingerprint(al.id, None, al.actor_id, al.action, al.created_at)
             log_ref = f"#LOG-{abs(hash(al.id)) % 90000 + 10000}"
@@ -699,13 +733,17 @@ async def get_audit_log_detail(
         task_act_res = await db.execute(
             select(TaskActivity)
             .options(
-                selectinload(TaskActivity.task),
+                selectinload(TaskActivity.task).selectinload(Task.project),
                 selectinload(TaskActivity.actor)
             )
             .where(TaskActivity.id == log_id, TaskActivity.organization_id == org_id)
         )
         ta = task_act_res.scalar_one_or_none()
-        if not ta:
+        if not ta or (
+            ta.task
+            and ta.task.project_id
+            and not await is_project_accessible(db, ta.task.project, current_user, allow_org_admin=False)
+        ):
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail=f"Audit log entry {log_id} not found."
@@ -820,12 +858,10 @@ async def get_audit_log_detail(
 @router.post("/export")
 async def export_audit_logs(
     req: AuditLogExportRequest,
-    current_user_id: str = Depends(get_current_user_id),
+    current_user: User = Depends(require_roles(["owner", "admin"])),
     db: AsyncSession = Depends(get_db)
 ):
     """Export organization-scoped activity logs with real domain filtering (F-07, F-08)."""
-    user_res = await db.execute(select(User).where(User.id == current_user_id))
-    current_user = user_res.scalar_one_or_none()
     org_id = current_user.organization_id if current_user else None
 
     if not org_id:
@@ -834,9 +870,13 @@ async def export_audit_logs(
             detail="Authenticated user does not belong to any organization."
         )
 
-    # Get org projects
-    p_res = await db.execute(select(Project.id).where(Project.organization_id == org_id))
-    org_project_ids = [pid for pid in p_res.scalars().all()]
+    # Get accessible org projects
+    org_project_ids = await get_accessible_project_ids(
+        db,
+        current_user,
+        organization_id=org_id,
+        allow_org_admin=False,
+    )
 
     if not org_project_ids:
         activities = []

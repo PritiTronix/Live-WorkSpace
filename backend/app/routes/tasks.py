@@ -4,6 +4,7 @@ Enforces strict organization isolation, active JWT authentication, and real-time
 """
 from __future__ import annotations
 
+import asyncio
 import json
 from datetime import datetime, timezone
 from typing import List, Optional
@@ -19,10 +20,24 @@ from backend.app.dependencies import get_current_active_user
 from backend.app.models import (
     Task, Project, User, ProjectActivity, TaskComment, TaskAttachment,
     TaskActivity, Ticket, TicketActivity, TicketComment, TicketAttachment,
-    TicketHandoff, AuditLog, Membership
+    TicketHandoff, AuditLog, Membership, ProjectMember
 )
 from backend.app.enums import TaskStatus, TaskPriority, TaskType
-from backend.app.core.websockets import ws_manager, authenticate_ws
+from backend.app.core.websockets import ws_manager, authenticate_ws, revalidate_ws_membership
+from backend.app.services.membership_auth import normalize_org_role
+from backend.app.services.project_auth import (
+    accessible_project_filter,
+    broadcast_project_ws,
+    CONTRIBUTOR_PROJECT_ROLES,
+    ensure_project_write_access,
+    get_accessible_project_ids,
+    get_accessible_project_or_404,
+    get_restricted_project_authorized_user_ids,
+    is_effective_project_viewer,
+    is_project_accessible,
+    is_restricted_project,
+)
+from backend.app.routes.notifications import create_in_app_notifications, broadcast_notification_events
 from backend.app.services.metrics import get_my_tasks_stats
 from backend.app.schemas import TicketRead
 from backend.app.routes.tasks_schemas import (
@@ -61,10 +76,15 @@ TASK_DETAIL_FIELDS = {
 TASK_STATUS_FIELDS = {"status"}
 
 
-def _compute_task_permissions(t: Task, current_user: Optional[User]) -> TaskPermissions:
-    if not current_user:
+def _compute_task_permissions(
+    t: Task,
+    current_user: Optional[User],
+    *,
+    is_read_only_viewer: bool = False,
+) -> TaskPermissions:
+    if not current_user or is_read_only_viewer:
         return TaskPermissions(can_edit_details=False, can_change_status=False, can_delete=False)
-    user_role = (current_user.role or "").lower().strip()
+    user_role = normalize_org_role(current_user.role)
     is_owner_or_admin = user_role in ("owner", "admin")
     is_creator = (current_user.id == t.reporter_id)
     is_assignee = (current_user.id == t.assignee_id)
@@ -188,7 +208,12 @@ def _format_task_activity_read(act: TaskActivity, actor: Optional[User]) -> Task
     )
 
 
-def _format_task_read(t: Task, current_user: Optional[User] = None) -> TaskRead:
+def _format_task_read(
+    t: Task,
+    current_user: Optional[User] = None,
+    *,
+    is_read_only_viewer: Optional[bool] = None,
+) -> TaskRead:
     assignee_actor = _build_actor_schema(getattr(t, "assignee", None), getattr(t, "assignee_id", None))
     reporter_actor = _build_actor_schema(getattr(t, "reporter", None), getattr(t, "reporter_id", None))
     tickets_list = getattr(t, "tickets", None) or []
@@ -196,6 +221,12 @@ def _format_task_read(t: Task, current_user: Optional[User] = None) -> TaskRead:
     open_t_count = sum(
         1 for tk in tickets_list
         if (getattr(tk, "status", None) or "").lower() not in ("closed", "resolved")
+    )
+    project_obj = getattr(t, "project", None)
+    eff_viewer = (
+        is_read_only_viewer
+        if is_read_only_viewer is not None
+        else (normalize_org_role(getattr(current_user, "role", None)) == "viewer" if current_user else False)
     )
     return TaskRead(
         id=t.id,
@@ -208,6 +239,8 @@ def _format_task_read(t: Task, current_user: Optional[User] = None) -> TaskRead:
         story_points=t.story_points,
         due_date=t.due_date,
         project_id=t.project_id,
+        project_name=project_obj.name if project_obj else None,
+        project_key=project_obj.key if project_obj else None,
         assignee_id=t.assignee_id,
         assigned_to_id=t.assignee_id,
         reporter_id=t.reporter_id,
@@ -223,7 +256,7 @@ def _format_task_read(t: Task, current_user: Optional[User] = None) -> TaskRead:
         assignee=assignee_actor,
         reporter=reporter_actor,
         assigner=reporter_actor,
-        permissions=_compute_task_permissions(t, current_user),
+        permissions=_compute_task_permissions(t, current_user, is_read_only_viewer=eff_viewer),
     )
 
 
@@ -244,6 +277,30 @@ async def task_enums():
 # Task List / Filter (Multi-Tenant Scoped)
 # ---------------------------------------------------------------------------
 
+async def _get_authorized_task(
+    task_id: str,
+    current_user: User,
+    db: AsyncSession,
+    *,
+    options=None,
+    require_write: bool = False,
+) -> Task:
+    stmt = (
+        select(Task)
+        .options(selectinload(Task.project), *(options or ()))
+        .where(Task.id == task_id, Task.organization_id == current_user.organization_id)
+    )
+    res = await db.execute(stmt)
+    task = res.scalars().first()
+    if not task:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Task not found")
+    if task.project_id and not await is_project_accessible(db, task.project, current_user):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Task not found")
+    if require_write:
+        await ensure_project_write_access(db, task.project, current_user, action_label="modify tasks")
+    return task
+
+
 @router.get("", response_model=TaskListResponse, summary="List tasks (paginated + filtered)")
 @router.get("/", response_model=TaskListResponse, include_in_schema=False)
 async def list_tasks(
@@ -260,13 +317,17 @@ async def list_tasks(
     db: AsyncSession = Depends(get_db),
 ):
     """
-    Return all workspace tasks matching criteria, strictly scoped to current user's organization.
+    Return all workspace tasks matching criteria, strictly scoped to current user's organization and accessible projects.
     """
     target_assignee = assignee_id or assigned_to_id
     if target_assignee and target_assignee.lower() == "all":
         target_assignee = None
 
-    base_filter = [Task.organization_id == current_user.organization_id]
+    accessible_project_ids = await get_accessible_project_ids(db, current_user, allow_org_admin=False)
+    base_filter = [
+        Task.organization_id == current_user.organization_id,
+        or_(Task.project_id.is_(None), Task.project_id.in_(accessible_project_ids)),
+    ]
 
     if project_id and project_id.lower() != "all":
         base_filter.append(Task.project_id == project_id)
@@ -298,6 +359,7 @@ async def list_tasks(
     query = (
         select(Task)
         .options(
+            selectinload(Task.project),
             selectinload(Task.assignee),
             selectinload(Task.reporter),
             selectinload(Task.comments),
@@ -312,7 +374,38 @@ async def list_tasks(
     res = await db.execute(query)
     tasks = res.scalars().all()
 
-    items = [_format_task_read(t, current_user) for t in tasks]
+    task_proj_ids = list({t.project_id for t in tasks if t.project_id})
+    pm_roles_by_proj: dict[str, str] = {}
+    if task_proj_ids:
+        pm_res = await db.execute(
+            select(ProjectMember.project_id, ProjectMember.role).where(
+                ProjectMember.project_id.in_(task_proj_ids),
+                ProjectMember.user_id == current_user.id,
+            )
+        )
+        pm_roles_by_proj = {
+            pid: (prole or "").strip().lower()
+            for pid, prole in pm_res.all()
+        }
+
+    eff_org_role = normalize_org_role(current_user.role)
+    items = []
+    for t in tasks:
+        if eff_org_role == "owner":
+            is_ro = False
+        elif not t.project_id or not t.project:
+            is_ro = eff_org_role == "viewer"
+        elif t.project.lead_id == current_user.id:
+            is_ro = False
+        else:
+            pm_r = pm_roles_by_proj.get(t.project_id)
+            if pm_r == "viewer":
+                is_ro = True
+            elif eff_org_role == "viewer":
+                is_ro = pm_r not in CONTRIBUTOR_PROJECT_ROLES
+            else:
+                is_ro = False
+        items.append(_format_task_read(t, current_user, is_read_only_viewer=is_ro))
     return TaskListResponse(items=items, total=total, page=page, page_size=page_size)
 
 
@@ -339,10 +432,12 @@ async def list_my_tasks(
         current_user=current_user,
         db=db,
     )
+    accessible_project_ids = await get_accessible_project_ids(db, current_user, allow_org_admin=False)
     my_stats = await get_my_tasks_stats(
         db=db,
         user_id=current_user.id,
         organization_id=current_user.organization_id,
+        accessible_project_ids=accessible_project_ids,
     )
     resp.stats = my_stats
     resp.todo_count = my_stats["todo"]
@@ -363,22 +458,21 @@ async def get_task(
     current_user: User = Depends(get_current_active_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """Fetch single task by ID, scoped to user's organization."""
-    res = await db.execute(
-        select(Task)
-        .options(
+    """Fetch single task by ID, scoped to user's organization and accessible projects."""
+    t = await _get_authorized_task(
+        task_id,
+        current_user,
+        db,
+        options=(
             selectinload(Task.assignee),
             selectinload(Task.reporter),
             selectinload(Task.comments),
             selectinload(Task.attachments),
             selectinload(Task.tickets),
-        )
-        .where(Task.id == task_id, Task.organization_id == current_user.organization_id)
+        ),
     )
-    t = res.scalars().first()
-    if not t:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Task not found")
-    return _format_task_read(t, current_user)
+    is_ro = await is_effective_project_viewer(db, t.project, current_user)
+    return _format_task_read(t, current_user, is_read_only_viewer=is_ro)
 
 
 @router.post("", response_model=TaskRead, status_code=status.HTTP_201_CREATED, summary="Create task")
@@ -394,7 +488,7 @@ async def create_task(
     task_id = str(uuid4())
 
     # RBAC: Changing assigner from self requires elevated privilege (owner, admin, manager, lead)
-    user_role = (current_user.role or "").lower()
+    user_role = normalize_org_role(current_user.role)
     can_change_assigner = user_role in ("owner", "admin", "manager", "lead")
     if assigner_id != current_user.id and not can_change_assigner:
         raise HTTPException(
@@ -424,43 +518,47 @@ async def create_task(
                 detail="Assigner does not belong to your organization"
             )
 
-    # Validate project belongs to user's organization
+    # Validate project belongs to user's organization, restricted access, and write permission (non-Viewer)
     project = None
     if payload.project_id:
-        p_res = await db.execute(
-            select(Project).where(
-                Project.id == payload.project_id,
-                Project.organization_id == current_user.organization_id
-            )
-        )
-        project = p_res.scalars().first()
-        if not project:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="Referenced project does not exist or does not belong to your organization"
-            )
+        project = await get_accessible_project_or_404(db, payload.project_id, current_user)
+    await ensure_project_write_access(db, project, current_user, action_label="create tasks")
 
-    # Validate assignee belongs to organization
-    if assignee_id and assignee_id != current_user.id:
-        u_res = await db.execute(
-            select(User)
-            .outerjoin(Membership, Membership.user_id == User.id)
-            .where(
-                User.id == assignee_id,
-                or_(
-                    User.organization_id == current_user.organization_id,
-                    and_(
-                        Membership.organization_id == current_user.organization_id,
-                        Membership.status == "active",
+    # Validate assignee belongs to organization and project
+    if assignee_id:
+        if assignee_id != current_user.id:
+            u_res = await db.execute(
+                select(User)
+                .outerjoin(Membership, Membership.user_id == User.id)
+                .where(
+                    User.id == assignee_id,
+                    User.is_active.is_(True),
+                    or_(
+                        User.organization_id == current_user.organization_id,
+                        and_(
+                            Membership.organization_id == current_user.organization_id,
+                            Membership.status == "active",
+                        ),
                     ),
-                ),
+                )
             )
-        )
-        if not u_res.scalars().first():
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Assignee does not belong to your organization"
+            if not u_res.scalars().first():
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Assignee does not belong to your organization"
+                )
+        if project:
+            pm_res = await db.execute(
+                select(ProjectMember).where(
+                    ProjectMember.project_id == project.id,
+                    ProjectMember.user_id == assignee_id,
+                )
             )
+            if not pm_res.scalars().first() and project.lead_id != assignee_id:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail="Assignee must be a member of the selected project"
+                )
 
     # Generate sequential project-specific task number or org-level task number
     prefix = project.key if project else "TASK"
@@ -593,12 +691,36 @@ async def create_task(
             )
             db.add(tick_act)
 
+    assign_ws_events = []
+    if assignee_id and assignee_id != current_user.id:
+        can_notify_assignee = True
+        if project and is_restricted_project(project):
+            authorized_ids = await get_restricted_project_authorized_user_ids(db, project)
+            can_notify_assignee = assignee_id in authorized_ids
+        if can_notify_assignee:
+            actor_name = _get_actor_display_name(current_user)
+            assign_ws_events = create_in_app_notifications(
+                db,
+                organization_id=current_user.organization_id,
+                recipient_ids=[assignee_id],
+                notif_type="task_assigned",
+                title="New Task Assigned to You",
+                body=f"{actor_name} assigned task {new_task.task_number} ({new_task.title}) to you",
+                actor_id=current_user.id,
+                target_id=new_task.id,
+                target_type="task",
+                target_route=f"/workspace/tasks?task_id={new_task.id}",
+            )
+
     await db.commit()
+    if assign_ws_events:
+        await broadcast_notification_events(assign_ws_events)
 
     # Re-fetch with relationships loaded
     res = await db.execute(
         select(Task)
         .options(
+            selectinload(Task.project),
             selectinload(Task.assignee),
             selectinload(Task.reporter),
             selectinload(Task.comments),
@@ -608,17 +730,22 @@ async def create_task(
         .where(Task.id == task_id)
     )
     saved_task = res.scalars().first()
-    task_read = _format_task_read(saved_task, current_user)
+    is_ro = await is_effective_project_viewer(db, saved_task.project, current_user)
+    task_read = _format_task_read(saved_task, current_user, is_read_only_viewer=is_ro)
 
-    # Real-time broadcast to organization workspace
-    await ws_manager.broadcast_to_workspace(
+    # Real-time broadcast scoped cleanly for restricted projects
+    await broadcast_project_ws(
+        db,
+        saved_task.project,
         current_user.organization_id,
-        {"event": "task_created", "task": task_read.model_dump(mode="json")}
+        payload={"event": "task_created", "task": task_read.model_dump(mode="json")},
     )
     act_read = _format_task_activity_read(task_activity, current_user)
-    await ws_manager.broadcast_to_workspace(
+    await broadcast_project_ws(
+        db,
+        saved_task.project,
         current_user.organization_id,
-        {"event": "task_activity", "activity": act_read.model_dump(mode="json")}
+        payload={"event": "task_activity", "activity": act_read.model_dump(mode="json")},
     )
 
     return task_read
@@ -655,22 +782,21 @@ async def update_task(
             }
         )
 
-    res = await db.execute(
-        select(Task)
-        .options(
+    t = await _get_authorized_task(
+        task_id,
+        current_user,
+        db,
+        options=(
             selectinload(Task.assignee),
             selectinload(Task.reporter),
             selectinload(Task.comments),
             selectinload(Task.attachments),
             selectinload(Task.tickets),
-        )
-        .where(Task.id == task_id, Task.organization_id == current_user.organization_id)
+        ),
+        require_write=True,
     )
-    t = res.scalars().first()
-    if not t:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Task not found")
 
-    user_role = (current_user.role or "").lower().strip()
+    user_role = normalize_org_role(current_user.role)
     is_admin_or_owner = user_role in ("owner", "admin")
     is_creator = (current_user.id == t.reporter_id)
     is_assignee = (current_user.id == t.assignee_id)
@@ -778,31 +904,49 @@ async def update_task(
             t.task_type = new_type
             _log_field_activity("field_updated", "task_type", old_task_type, new_type)
 
-    if payload.story_points is not None and "story_points" in provided_fields:
+    if "story_points" in provided_fields:
         if payload.story_points != old_story_points:
             t.story_points = payload.story_points
-            _log_field_activity("field_updated", "story_points", str(old_story_points) if old_story_points is not None else None, str(payload.story_points))
+            _log_field_activity(
+                "field_updated",
+                "story_points",
+                str(old_story_points) if old_story_points is not None else None,
+                str(payload.story_points) if payload.story_points is not None else None,
+            )
 
-    if payload.due_date is not None and "due_date" in provided_fields:
+    if "due_date" in provided_fields:
         if payload.due_date != old_due_date:
             t.due_date = payload.due_date
-            _log_field_activity("field_updated", "due_date", old_due_date.isoformat() if old_due_date else None, payload.due_date.isoformat() if payload.due_date else None)
+            _log_field_activity(
+                "field_updated",
+                "due_date",
+                old_due_date.isoformat() if old_due_date else None,
+                payload.due_date.isoformat() if payload.due_date else None,
+            )
 
+    effective_project = t.project
     if payload.project_id is not None and "project_id" in provided_fields:
-        p_res = await db.execute(
-            select(Project).where(
-                Project.id == payload.project_id,
-                Project.organization_id == current_user.organization_id
-            )
+        effective_project = await get_accessible_project_or_404(
+            db,
+            payload.project_id,
+            current_user,
+            allow_org_admin=False,
         )
-        if not p_res.scalars().first():
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="Referenced project does not exist or does not belong to your organization"
-            )
-        if payload.project_id != old_project_id:
-            t.project_id = payload.project_id
-            _log_field_activity("field_updated", "project_id", old_project_id, payload.project_id)
+        if effective_project.id != old_project_id:
+            if is_restricted_project(effective_project) and t.assignee_id:
+                pm_check = await db.execute(
+                    select(ProjectMember.id).where(
+                        ProjectMember.project_id == effective_project.id,
+                        ProjectMember.user_id == t.assignee_id,
+                    )
+                )
+                if not pm_check.scalars().first() and effective_project.lead_id != t.assignee_id:
+                    raise HTTPException(
+                        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                        detail="Current assignee must be a member of the destination restricted project",
+                    )
+            t.project_id = effective_project.id
+            _log_field_activity("field_updated", "project_id", old_project_id, effective_project.id)
 
     target_assigner = payload.assigner_id or payload.reporter_id
     if target_assigner is not None and bool(provided_fields & {"assigner_id", "reporter_id"}):
@@ -836,36 +980,52 @@ async def update_task(
             t.reporter_id = target_assigner
             _log_field_activity("field_updated", "reporter_id", old_reporter_id, target_assigner)
 
-    target_assignee = payload.assignee_id or payload.assigned_to_id
-    if target_assignee is not None and bool(provided_fields & {"assignee_id", "assigned_to_id"}):
+    reassign_ws_events = []
+    if bool(provided_fields & {"assignee_id", "assigned_to_id"}):
+        target_assignee = payload.assignee_id or payload.assigned_to_id
         new_assignee_user = None
-        if target_assignee != current_user.id:
-            u_res = await db.execute(
-                select(User)
-                .outerjoin(Membership, Membership.user_id == User.id)
-                .where(
-                    User.id == target_assignee,
-                    or_(
-                        User.organization_id == current_user.organization_id,
-                        and_(
-                            Membership.organization_id == current_user.organization_id,
-                            Membership.status == "active",
+        if target_assignee:
+            if target_assignee != current_user.id:
+                u_res = await db.execute(
+                    select(User)
+                    .outerjoin(Membership, Membership.user_id == User.id)
+                    .where(
+                        User.id == target_assignee,
+                        User.is_active.is_(True),
+                        or_(
+                            User.organization_id == current_user.organization_id,
+                            and_(
+                                Membership.organization_id == current_user.organization_id,
+                                Membership.status == "active",
+                            ),
                         ),
-                    ),
+                    )
                 )
-            )
-            new_assignee_user = u_res.scalars().first()
-            if not new_assignee_user:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail="Assignee does not belong to your organization"
+                new_assignee_user = u_res.scalars().first()
+                if not new_assignee_user:
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail="Assignee does not belong to your organization"
+                    )
+            else:
+                new_assignee_user = current_user
+            if effective_project and is_restricted_project(effective_project):
+                pm_check = await db.execute(
+                    select(ProjectMember.id).where(
+                        ProjectMember.project_id == effective_project.id,
+                        ProjectMember.user_id == target_assignee,
+                    )
                 )
-        else:
-            new_assignee_user = current_user
+                if not pm_check.scalars().first() and effective_project.lead_id != target_assignee:
+                    raise HTTPException(
+                        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                        detail="Assignee must be a member of the selected restricted project",
+                    )
 
         if target_assignee != old_assignee_id:
+            old_assignee_obj = t.assignee
             t.assignee_id = target_assignee
-            old_name = _get_actor_display_name(t.assignee) if t.assignee else "Unassigned"
+            old_name = _get_actor_display_name(old_assignee_obj) if old_assignee_obj else "Unassigned"
             new_name = _get_actor_display_name(new_assignee_user) if new_assignee_user else "Unassigned"
             _log_field_activity(
                 "assignee_changed",
@@ -874,14 +1034,36 @@ async def update_task(
                 target_assignee,
                 meta={"old_assignee_name": old_name, "new_assignee_name": new_name}
             )
+            if target_assignee and target_assignee != current_user.id:
+                can_notify_assignee = True
+                if t.project and is_restricted_project(t.project):
+                    authorized_ids = await get_restricted_project_authorized_user_ids(db, t.project)
+                    can_notify_assignee = target_assignee in authorized_ids
+                if can_notify_assignee:
+                    actor_name = _get_actor_display_name(current_user)
+                    reassign_ws_events = create_in_app_notifications(
+                        db,
+                        organization_id=current_user.organization_id,
+                        recipient_ids=[target_assignee],
+                        notif_type="task_assigned",
+                        title="Task Assigned to You",
+                        body=f"{actor_name} assigned task {t.task_number} ({t.title}) to you",
+                        actor_id=current_user.id,
+                        target_id=t.id,
+                        target_type="task",
+                        target_route=f"/workspace/tasks?task_id={t.id}",
+                    )
 
     t.updated_at = now
     await db.commit()
+    if reassign_ws_events:
+        await broadcast_notification_events(reassign_ws_events)
 
     # Re-fetch with relationships loaded
     refetch = await db.execute(
         select(Task)
         .options(
+            selectinload(Task.project),
             selectinload(Task.assignee),
             selectinload(Task.reporter),
             selectinload(Task.comments),
@@ -891,17 +1073,22 @@ async def update_task(
         .where(Task.id == task_id)
     )
     updated_task = refetch.scalars().first()
-    task_read = _format_task_read(updated_task, current_user)
+    is_ro = await is_effective_project_viewer(db, updated_task.project, current_user)
+    task_read = _format_task_read(updated_task, current_user, is_read_only_viewer=is_ro)
 
-    await ws_manager.broadcast_to_workspace(
+    await broadcast_project_ws(
+        db,
+        updated_task.project,
         current_user.organization_id,
-        {"event": "task_updated", "task": task_read.model_dump(mode="json")}
+        payload={"event": "task_updated", "task": task_read.model_dump(mode="json")},
     )
     for act in activities_to_broadcast:
         act_read = _format_task_activity_read(act, current_user)
-        await ws_manager.broadcast_to_workspace(
+        await broadcast_project_ws(
+            db,
+            updated_task.project,
             current_user.organization_id,
-            {"event": "task_activity", "activity": act_read.model_dump(mode="json")}
+            payload={"event": "task_activity", "activity": act_read.model_dump(mode="json")},
         )
     return task_read
 
@@ -933,14 +1120,9 @@ async def change_task_status(
     except Exception:
         pass
 
-    res = await db.execute(
-        select(Task).where(Task.id == task_id, Task.organization_id == current_user.organization_id)
-    )
-    t = res.scalars().first()
-    if not t:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Task not found")
+    t = await _get_authorized_task(task_id, current_user, db, require_write=True)
 
-    user_role = (current_user.role or "").lower().strip()
+    user_role = normalize_org_role(current_user.role)
     is_admin_or_owner = user_role in ("owner", "admin")
     is_creator = (current_user.id == t.reporter_id)
     is_assignee = (current_user.id == t.assignee_id)
@@ -955,9 +1137,11 @@ async def change_task_status(
         )
 
     res = await update_task(task_id, TaskUpdate(status=payload.status), request=request, current_user=current_user, db=db)
-    await ws_manager.broadcast_to_workspace(
+    await broadcast_project_ws(
+        db,
+        t.project,
         current_user.organization_id,
-        {"event": "task_status_changed", "task_id": task_id, "status": payload.status}
+        payload={"event": "task_status_changed", "task_id": task_id, "status": payload.status},
     )
     return res
 
@@ -969,14 +1153,9 @@ async def delete_task(
     db: AsyncSession = Depends(get_db),
 ):
     """Delete task and broadcast deletion event (restricted to creator, owner, or admin)."""
-    res = await db.execute(
-        select(Task).where(Task.id == task_id, Task.organization_id == current_user.organization_id)
-    )
-    t = res.scalars().first()
-    if not t:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Task not found")
+    t = await _get_authorized_task(task_id, current_user, db, require_write=True)
 
-    user_role = (current_user.role or "").lower().strip()
+    user_role = normalize_org_role(current_user.role)
     is_admin_or_owner = user_role in ("owner", "admin")
     is_creator = (current_user.id == t.reporter_id)
 
@@ -1028,12 +1207,21 @@ async def delete_task(
         )
         db.add(audit)
 
+    precomputed_recipients = (
+        await get_restricted_project_authorized_user_ids(db, t.project, include_admins=False)
+        if t.project and is_restricted_project(t.project)
+        else None
+    )
+
     await db.delete(t)
     await db.commit()
 
-    await ws_manager.broadcast_to_workspace(
+    await broadcast_project_ws(
+        db,
+        None,
         current_user.organization_id,
-        {"event": "task_deleted", "task_id": task_id}
+        payload={"event": "task_deleted", "task_id": task_id},
+        precomputed_user_ids=precomputed_recipients,
     )
 
 
@@ -1088,11 +1276,7 @@ async def list_comments(
     db: AsyncSession = Depends(get_db),
 ):
     """List comments for a task in user's organization."""
-    t_res = await db.execute(
-        select(Task).where(Task.id == task_id, Task.organization_id == current_user.organization_id)
-    )
-    if not t_res.scalars().first():
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Task not found")
+    await _get_authorized_task(task_id, current_user, db)
 
     res = await db.execute(
         select(TaskComment)
@@ -1112,11 +1296,7 @@ async def add_comment(
     db: AsyncSession = Depends(get_db),
 ):
     """Add a new comment to a task."""
-    t_res = await db.execute(
-        select(Task).where(Task.id == task_id, Task.organization_id == current_user.organization_id)
-    )
-    if not t_res.scalars().first():
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Task not found")
+    task = await _get_authorized_task(task_id, current_user, db, require_write=True)
 
     cid = str(uuid4())
     now = datetime.now(timezone.utc)
@@ -1151,14 +1331,18 @@ async def add_comment(
     saved_comment = c_res.scalars().first()
     comment_read = _build_comment_read(saved_comment)
 
-    await ws_manager.broadcast_to_workspace(
+    await broadcast_project_ws(
+        db,
+        task.project,
         current_user.organization_id,
-        {"event": "comment_added", "task_id": task_id, "comment": comment_read.model_dump(mode="json")}
+        payload={"event": "comment_added", "task_id": task_id, "comment": comment_read.model_dump(mode="json")},
     )
     act_read = _format_task_activity_read(act, current_user)
-    await ws_manager.broadcast_to_workspace(
+    await broadcast_project_ws(
+        db,
+        task.project,
         current_user.organization_id,
-        {"event": "task_activity", "activity": act_read.model_dump(mode="json")}
+        payload={"event": "task_activity", "activity": act_read.model_dump(mode="json")},
     )
     return comment_read
 
@@ -1173,12 +1357,7 @@ async def update_comment(
     db: AsyncSession = Depends(get_db),
 ):
     """Edit comment body."""
-    t_res = await db.execute(
-        select(Task).where(Task.id == task_id, Task.organization_id == current_user.organization_id)
-    )
-    task = t_res.scalars().first()
-    if not task:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Task not found")
+    task = await _get_authorized_task(task_id, current_user, db, require_write=True)
 
     c_res = await db.execute(
         select(TaskComment).options(selectinload(TaskComment.author)).where(TaskComment.id == comment_id, TaskComment.task_id == task_id)
@@ -1214,14 +1393,18 @@ async def update_comment(
     await db.commit()
 
     comment_read = _build_comment_read(comment)
-    await ws_manager.broadcast_to_workspace(
+    await broadcast_project_ws(
+        db,
+        task.project,
         current_user.organization_id,
-        {"event": "comment_updated", "task_id": task_id, "comment": comment_read.model_dump(mode="json")}
+        payload={"event": "comment_updated", "task_id": task_id, "comment": comment_read.model_dump(mode="json")},
     )
     act_read = _format_task_activity_read(act, current_user)
-    await ws_manager.broadcast_to_workspace(
+    await broadcast_project_ws(
+        db,
+        task.project,
         current_user.organization_id,
-        {"event": "task_activity", "activity": act_read.model_dump(mode="json")}
+        payload={"event": "task_activity", "activity": act_read.model_dump(mode="json")},
     )
     return comment_read
 
@@ -1234,12 +1417,7 @@ async def delete_comment(
     db: AsyncSession = Depends(get_db),
 ):
     """Delete a task comment."""
-    t_res = await db.execute(
-        select(Task).where(Task.id == task_id, Task.organization_id == current_user.organization_id)
-    )
-    task = t_res.scalars().first()
-    if not task:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Task not found")
+    task = await _get_authorized_task(task_id, current_user, db, require_write=True)
 
     c_res = await db.execute(
         select(TaskComment).where(TaskComment.id == comment_id, TaskComment.task_id == task_id)
@@ -1271,14 +1449,18 @@ async def delete_comment(
     await db.delete(comment)
     await db.commit()
 
-    await ws_manager.broadcast_to_workspace(
+    await broadcast_project_ws(
+        db,
+        task.project,
         current_user.organization_id,
-        {"event": "comment_deleted", "task_id": task_id, "comment_id": comment_id}
+        payload={"event": "comment_deleted", "task_id": task_id, "comment_id": comment_id},
     )
     act_read = _format_task_activity_read(act, current_user)
-    await ws_manager.broadcast_to_workspace(
+    await broadcast_project_ws(
+        db,
+        task.project,
         current_user.organization_id,
-        {"event": "task_activity", "activity": act_read.model_dump(mode="json")}
+        payload={"event": "task_activity", "activity": act_read.model_dump(mode="json")},
     )
 
 
@@ -1293,11 +1475,7 @@ async def list_attachments(
     db: AsyncSession = Depends(get_db),
 ):
     """List file attachment metadata for a task."""
-    t_res = await db.execute(
-        select(Task).where(Task.id == task_id, Task.organization_id == current_user.organization_id)
-    )
-    if not t_res.scalars().first():
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Task not found")
+    await _get_authorized_task(task_id, current_user, db)
 
     res = await db.execute(
         select(TaskAttachment).where(TaskAttachment.task_id == task_id).order_by(TaskAttachment.created_at.asc())
@@ -1326,11 +1504,7 @@ async def register_attachment(
     db: AsyncSession = Depends(get_db),
 ):
     """Register attachment metadata after upload."""
-    t_res = await db.execute(
-        select(Task).where(Task.id == task_id, Task.organization_id == current_user.organization_id)
-    )
-    if not t_res.scalars().first():
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Task not found")
+    task = await _get_authorized_task(task_id, current_user, db, require_write=True)
 
     aid = str(uuid4())
     now = datetime.now(timezone.utc)
@@ -1373,9 +1547,11 @@ async def register_attachment(
         created_at=now,
     )
     act_read = _format_task_activity_read(act, current_user)
-    await ws_manager.broadcast_to_workspace(
+    await broadcast_project_ws(
+        db,
+        task.project,
         current_user.organization_id,
-        {"event": "task_activity", "activity": act_read.model_dump(mode="json")}
+        payload={"event": "task_activity", "activity": act_read.model_dump(mode="json")},
     )
     return att_read
 
@@ -1388,12 +1564,7 @@ async def delete_attachment(
     db: AsyncSession = Depends(get_db),
 ):
     """Delete a task attachment."""
-    t_res = await db.execute(
-        select(Task).where(Task.id == task_id, Task.organization_id == current_user.organization_id)
-    )
-    task = t_res.scalars().first()
-    if not task:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Task not found")
+    task = await _get_authorized_task(task_id, current_user, db, require_write=True)
 
     a_res = await db.execute(
         select(TaskAttachment).where(TaskAttachment.id == attachment_id, TaskAttachment.task_id == task_id)
@@ -1427,9 +1598,11 @@ async def delete_attachment(
     await db.commit()
 
     act_read = _format_task_activity_read(act, current_user)
-    await ws_manager.broadcast_to_workspace(
+    await broadcast_project_ws(
+        db,
+        task.project,
         current_user.organization_id,
-        {"event": "task_activity", "activity": act_read.model_dump(mode="json")}
+        payload={"event": "task_activity", "activity": act_read.model_dump(mode="json")},
     )
 
 
@@ -1451,12 +1624,7 @@ async def link_ticket(
     if not target_ticket_id:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="ticket_id is required")
 
-    t_res = await db.execute(
-        select(Task).where(Task.id == task_id, Task.organization_id == current_user.organization_id)
-    )
-    task = t_res.scalars().first()
-    if not task:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Task not found")
+    task = await _get_authorized_task(task_id, current_user, db, require_write=True)
 
     tick_res = await db.execute(
         select(Ticket)
@@ -1464,8 +1632,9 @@ async def link_ticket(
         .where(Ticket.id == target_ticket_id)
     )
     ticket = tick_res.scalars().first()
-    if not ticket or (ticket.project and ticket.project.organization_id != current_user.organization_id):
+    if not ticket or not await is_project_accessible(db, ticket.project, current_user):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Ticket not found")
+    await ensure_project_write_access(db, ticket.project, current_user, action_label="link tickets to tasks")
 
     # If task has a project, ticket must belong to the same project
     if task.project_id and ticket.project_id and ticket.project_id != task.project_id:
@@ -1509,9 +1678,11 @@ async def link_ticket(
     await db.commit()
 
     act_read = _format_task_activity_read(act, current_user)
-    await ws_manager.broadcast_to_workspace(
+    await broadcast_project_ws(
+        db,
+        task.project or ticket.project,
         current_user.organization_id,
-        {"event": "task_activity", "activity": act_read.model_dump(mode="json")}
+        payload={"event": "task_activity", "activity": act_read.model_dump(mode="json")},
     )
     return {"status": "linked", "task_id": task.id, "ticket_id": ticket.id, "ticket_number": ticket.ticket_number}
 
@@ -1525,14 +1696,10 @@ async def get_task_tickets(
     db: AsyncSession = Depends(get_db),
 ):
     """
-    Get paginated tickets linked to this task, organization scoped.
+    Get paginated tickets linked to this task, organization and restricted-project scoped.
     """
-    t_res = await db.execute(
-        select(Task).where(Task.id == task_id, Task.organization_id == current_user.organization_id)
-    )
-    task = t_res.scalars().first()
-    if not task:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Task not found")
+    await _get_authorized_task(task_id, current_user, db)
+    accessible_project_ids = await get_accessible_project_ids(db, current_user, allow_org_admin=False)
 
     count_res = await db.execute(
         select(func.count(Ticket.id))
@@ -1540,6 +1707,7 @@ async def get_task_tickets(
         .where(
             Ticket.task_id == task_id,
             Project.organization_id == current_user.organization_id,
+            Ticket.project_id.in_(accessible_project_ids),
         )
     )
     total = count_res.scalar() or 0
@@ -1562,6 +1730,7 @@ async def get_task_tickets(
         .where(
             Ticket.task_id == task_id,
             Project.organization_id == current_user.organization_id,
+            Ticket.project_id.in_(accessible_project_ids),
         )
         .order_by(desc(Ticket.created_at))
         .offset((page - 1) * page_size)
@@ -1582,12 +1751,7 @@ async def unlink_ticket(
     db: AsyncSession = Depends(get_db),
 ):
     """Unlink a ticket from this task."""
-    t_res = await db.execute(
-        select(Task).where(Task.id == task_id, Task.organization_id == current_user.organization_id)
-    )
-    task = t_res.scalars().first()
-    if not task:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Task not found")
+    task = await _get_authorized_task(task_id, current_user, db, require_write=True)
 
     tick_res = await db.execute(
         select(Ticket)
@@ -1626,9 +1790,11 @@ async def unlink_ticket(
     await db.commit()
 
     act_read = _format_task_activity_read(act, current_user)
-    await ws_manager.broadcast_to_workspace(
+    await broadcast_project_ws(
+        db,
+        task.project or ticket.project,
         current_user.organization_id,
-        {"event": "task_activity", "activity": act_read.model_dump(mode="json")}
+        payload={"event": "task_activity", "activity": act_read.model_dump(mode="json")},
     )
     return {"status": "unlinked", "task_id": task.id, "ticket_id": ticket.id}
 
@@ -1649,12 +1815,7 @@ async def get_task_activity(
     Get paginated task activity log, newest first, max page size 50.
     Scoped to current user's organization and only visible to authorized viewers.
     """
-    t_res = await db.execute(
-        select(Task).where(Task.id == task_id, Task.organization_id == current_user.organization_id)
-    )
-    task = t_res.scalars().first()
-    if not task:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Task not found")
+    await _get_authorized_task(task_id, current_user, db)
 
     count_res = await db.execute(
         select(func.count(TaskActivity.id)).where(
@@ -1701,12 +1862,23 @@ async def tasks_ws(
     if not user:
         return
 
-    target_ws = workspace_id or user.organization_id
-    await ws_manager.connect(websocket, target_ws)
+    target_ws = user.organization_id or workspace_id
+    await ws_manager.connect(websocket, target_ws, user_id=user.id)
     try:
         while True:
-            await websocket.receive_text()
+            try:
+                await asyncio.wait_for(websocket.receive_text(), timeout=45.0)
+            except asyncio.TimeoutError:
+                if not await revalidate_ws_membership(
+                    websocket, user.id, target_ws, db, min_interval_seconds=45
+                ):
+                    break
+                continue
+            if not await revalidate_ws_membership(websocket, user.id, target_ws, db):
+                break
     except WebSocketDisconnect:
-        ws_manager.disconnect(websocket, target_ws)
+        pass
     except Exception:
-        ws_manager.disconnect(websocket, target_ws)
+        pass
+    finally:
+        ws_manager.disconnect(websocket, target_ws, user_id=user.id)

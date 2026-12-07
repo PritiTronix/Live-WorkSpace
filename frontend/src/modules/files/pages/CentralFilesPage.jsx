@@ -5,6 +5,9 @@ import FileUploadModal from '../components/FileUploadModal';
 import FilePreviewDrawer from '../components/FilePreviewDrawer';
 import { authService, DEFAULT_USER } from '../../../services/api';
 import ErrorState from '../../design-system/components/ErrorState';
+import EmptyState from '../../design-system/components/EmptyState';
+import { resolveCollectionViewState, COLLECTION_STATES } from '../../../utils/emptyStateResolver';
+import { canWriteInProject, getEffectiveOrgRole } from '../../roles-permissions/constants/roleDefinitions';
 
 export const CentralFilesPage = () => {
   const [files, setFiles] = useState([]);
@@ -25,8 +28,10 @@ export const CentralFilesPage = () => {
 
   // Determine user permissions for upload
   const currentUser = authService.getCurrentUserSync();
-  const userRole = (currentUser?.memberships?.[0]?.role || currentUser?.role || 'member').toLowerCase();
-  const canUpload = userRole !== 'viewer';
+  const userRole = getEffectiveOrgRole(currentUser);
+  const canUpload =
+    userRole !== 'viewer' ||
+    projectList.some((p) => canWriteInProject(currentUser, p));
 
   // Load projects for project association and display mapping
   useEffect(() => {
@@ -162,9 +167,9 @@ export const CentralFilesPage = () => {
         ) : (
           <>
             <div className="flex flex-col gap-2 rounded-xl p-6 bg-surface-card border border-border-subtle shadow-sm">
-              <p className="text-text-secondary text-sm font-medium">Total Storage</p>
+              <p className="text-text-secondary text-sm font-medium">Total Storage Used</p>
               <p className="text-text-primary text-2xl font-bold tracking-tight">
-                {stats?.total_storage_formatted || (stats?.total_bytes ? formatBytes(stats.total_bytes) + ' / 50 GB' : '0.0 GB / 50 GB')}
+                {stats?.total_storage_formatted || formatBytes(stats?.total_bytes ?? files.reduce((sum, f) => sum + (f.size_bytes || 0), 0))}
               </p>
             </div>
             <div className="flex flex-col gap-2 rounded-xl p-6 bg-surface-card border border-border-subtle shadow-sm">
@@ -394,31 +399,50 @@ export const CentralFilesPage = () => {
         )
       ) : sortedFiles.length === 0 ? (
         /* Empty State */
-        <div className="bg-surface-card rounded-xl border border-border-subtle p-12 shadow-sm flex flex-col items-center justify-center text-center my-6">
-          <div className="w-16 h-16 rounded-2xl bg-canvas-lavender flex items-center justify-center text-primary mb-4 shadow-xs">
-            <span className="material-symbols-outlined text-3xl">folder_open</span>
-          </div>
-          <h3 className="font-headline-md text-headline-md text-text-primary mb-1">
-            {searchQuery.trim() || selectedType !== 'all' || selectedProject !== 'all'
-              ? 'No matching documents'
-              : 'No files yet'}
-          </h3>
-          <p className="font-body-md text-body-md text-text-secondary max-w-md mb-6 leading-relaxed">
-            {searchQuery.trim() || selectedType !== 'all' || selectedProject !== 'all'
-              ? 'No files matched your active filters or search term. Try adjusting your search query or reset your filters.'
-              : 'Your workspace repository currently has no files uploaded. Upload architecture specs, incident traces, or project documentation to collaborate.'}
-          </p>
-          {canUpload && (
-            <button
-              onClick={() => setIsUploadModalOpen(true)}
-              type="button"
-              className="px-5 py-2.5 rounded-lg bg-btn-primary hover:bg-primary-hover text-on-primary font-label-md text-label-md shadow-sm transition-all flex items-center gap-2 cursor-pointer"
-            >
-              <span className="material-symbols-outlined text-base">cloud_upload</span>
-              <span>Upload Document</span>
-            </button>
-          )}
-        </div>
+        (() => {
+          const filesViewState = resolveCollectionViewState({
+            loading,
+            error,
+            items: sortedFiles,
+            searchQuery,
+            hasActiveFilters: selectedType !== 'all' || selectedProject !== 'all' || selectedUploader !== 'all',
+          });
+          const isSearch = filesViewState === COLLECTION_STATES.EMPTY_SEARCH;
+          const isFiltered = filesViewState === COLLECTION_STATES.EMPTY_FILTERED;
+          return (
+            <div className="my-6">
+              <EmptyState
+                variant={isSearch ? 'search' : isFiltered ? 'filtered' : 'default'}
+                icon="folder_open"
+                title={isSearch || isFiltered ? 'No matching documents' : 'No files yet'}
+                description={
+                  isSearch || isFiltered
+                    ? 'No files matched your active filters or search term. Try adjusting your search query or reset your filters.'
+                    : 'Your workspace repository currently has no files uploaded. Upload architecture specs, incident traces, or project documentation to collaborate.'
+                }
+                canPerformAction={canUpload}
+                action={{
+                  label: 'Upload Document',
+                  icon: 'cloud_upload',
+                  onClick: () => setIsUploadModalOpen(true),
+                }}
+                secondaryAction={
+                  isSearch || isFiltered
+                    ? {
+                        label: 'Reset Filters',
+                        onClick: () => {
+                          setSearchQuery('');
+                          setSelectedType('all');
+                          setSelectedProject('all');
+                          setSelectedUploader('all');
+                        },
+                      }
+                    : null
+                }
+              />
+            </div>
+          );
+        })()
       ) : viewMode === 'table' ? (
         /* Primary Files Table */
         <div className="bg-surface-card rounded-xl border border-border-subtle shadow-sm overflow-hidden mb-8">
@@ -568,6 +592,11 @@ export const CentralFilesPage = () => {
       {/* File Preview Drawer */}
       <FilePreviewDrawer
         file={selectedFileForPreview}
+        project={
+          selectedFileForPreview?.project ||
+          projectList.find((p) => p.id === selectedFileForPreview?.project_id) ||
+          null
+        }
         isOpen={Boolean(selectedFileForPreview)}
         onClose={() => setSelectedFileForPreview(null)}
         onFileDeleted={handleFileDeleted}

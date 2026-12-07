@@ -72,6 +72,10 @@ export const NotificationDetailModal = ({
         return 'View Ticket';
       case 'comment':
       case 'mention':
+      case 'announcement_posted':
+      case 'discussion_posted':
+      case 'discussion_reply':
+      case 'discussion_mention':
         return 'View Discussion';
       default:
         return 'Open Related Item';

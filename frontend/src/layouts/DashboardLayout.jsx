@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { Outlet, Link, useLocation, useNavigate } from 'react-router-dom';
 import Sidebar from '../components/navigation/Sidebar';
 import GlobalTopBar from '../components/navigation/GlobalTopBar';
@@ -16,6 +16,9 @@ import KeyboardShortcutsModal from '../components/modals/KeyboardShortcutsModal'
 import ErrorBoundary from '../components/common/ErrorBoundary';
 import { isSidebarItemActive } from '../utils/navigation';
 import { lockScroll, unlockScroll } from '../utils/scrollLock';
+import { useTheme } from '../context/ThemeContext';
+import { useToast } from '../context/ToastContext';
+import { resolveSidebarCollapsed } from '../utils/themeResolution';
 
 /**
  * DashboardLayout
@@ -29,15 +32,16 @@ import { lockScroll, unlockScroll } from '../utils/scrollLock';
 export const DashboardLayout = () => {
   const location = useLocation();
   const navigate = useNavigate();
+  const { appearance } = useTheme();
+  const toast = useToast();
+  const preferredSidebarMode = appearance?.sidebar_mode || 'expanded';
 
   // Detect active project context from URL when inside a project workspace
   const projectPathMatch = location.pathname.match(/\/workspace\/projects\/([^/]+)/);
   const currentProjectId = projectPathMatch ? projectPathMatch[1] : undefined;
   const [isSidebarCollapsed, setIsSidebarCollapsed] = useState(() => {
-    if (typeof window !== 'undefined') {
-      return window.innerWidth >= 768 && window.innerWidth < 1180;
-    }
-    return false;
+    const vw = typeof window !== 'undefined' ? window.innerWidth : 1280;
+    return resolveSidebarCollapsed(preferredSidebarMode, vw);
   });
   const [isMobileSidebarOpen, setIsMobileSidebarOpen] = useState(false);
   const [isSearchOpen, setIsSearchOpen] = useState(false);
@@ -56,9 +60,19 @@ export const DashboardLayout = () => {
   const [openTicketsCount, setOpenTicketsCount] = useState(0);
   const [workspaceName, setWorkspaceName] = useState(() => {
     const syncUser = authService.getCurrentUserSync();
-    return syncUser?.memberships?.[0]?.organization_name || syncUser?.organization_summary?.name || syncUser?.organization?.name || '';
+    return syncUser?.organization?.name || syncUser?.organization_summary?.name || syncUser?.memberships?.[0]?.name || syncUser?.memberships?.[0]?.organization_name || '';
   });
   const [currentProjectName, setCurrentProjectName] = useState(null);
+  const lastToastedTaskIdRef = useRef(null);
+  const badgeRefreshTimerRef = useRef(null);
+  const badgeRequestSeqRef = useRef(0);
+  const badgeAbortRef = useRef(null);
+
+  // Sync global persisted sidebar display preference
+  useEffect(() => {
+    const vw = typeof window !== 'undefined' ? window.innerWidth : 1280;
+    setIsSidebarCollapsed(resolveSidebarCollapsed(preferredSidebarMode, vw));
+  }, [preferredSidebarMode]);
 
   // Responsive Breakpoint Handler: automatically adapt sidebar on tablet vs desktop
   useEffect(() => {
@@ -69,9 +83,9 @@ export const DashboardLayout = () => {
       if (currentWidth >= 768 && currentWidth < 1180 && lastWidth >= 1180) {
         setIsSidebarCollapsed(true);
       }
-      // Crossing from tablet into desktop -> expand sidebar
+      // Crossing from tablet into desktop -> restore persisted sidebar preference
       else if (currentWidth >= 1180 && lastWidth < 1180) {
-        setIsSidebarCollapsed(false);
+        setIsSidebarCollapsed(preferredSidebarMode === 'collapsed');
       }
       // Close mobile drawer if resized to tablet/desktop
       if (currentWidth >= 768) {
@@ -82,55 +96,119 @@ export const DashboardLayout = () => {
 
     window.addEventListener('resize', handleResize);
     return () => window.removeEventListener('resize', handleResize);
-  }, []);
+  }, [preferredSidebarMode]);
 
-  // Fetch workspace and live badges
+  // Fetch workspace and live badges without overwriting valid values on transient errors
   const refreshBadges = async () => {
+    if (badgeAbortRef.current) {
+      badgeAbortRef.current.abort();
+    }
+    const controller = new AbortController();
+    badgeAbortRef.current = controller;
+    badgeRequestSeqRef.current += 1;
+    const reqSeq = badgeRequestSeqRef.current;
+
     try {
-      const [uRes, iCount, metrics, priorityTkts] = await Promise.all([
+      const [uRes, iCount, metricsRes, priorityTktsRes] = await Promise.allSettled([
         notificationService.getUnreadCount(),
         notificationService.getInboxCount(),
-        dashboardService.getMetrics(),
-        dashboardService.getPriorityTickets(),
+        dashboardService.getMetrics({}, { signal: controller.signal }),
+        dashboardService.getPriorityTickets({}, { signal: controller.signal }),
       ]);
-      const payload = uRes?.data || uRes;
-      const totalUnread = typeof payload === 'object' && payload !== null
-        ? (payload.unread_count ?? 0)
-        : (Number(payload) || 0);
-      const notifBreachCount = typeof payload === 'object' && payload !== null
-        ? (payload.sla_breach_count ?? 0)
-        : 0;
 
-      setUnreadCount(totalUnread);
-      setInboxCount(iCount || 0);
-      if (metrics) {
-        setSlaBreachCount(metrics.sla_breached ?? notifBreachCount ?? 0);
-        setOpenTicketsCount(metrics.open_tickets || 0);
-      } else {
-        setSlaBreachCount(notifBreachCount || 0);
+      if (controller.signal.aborted || reqSeq !== badgeRequestSeqRef.current) {
+        return;
       }
-      if (priorityTkts) {
-        setPriorityIssuesCount(priorityTkts.length || 0);
+
+      let notifBreachCount = null;
+      if (uRes.status === 'fulfilled') {
+        const payload = uRes.value?.data || uRes.value;
+        const totalUnread = typeof payload === 'object' && payload !== null
+          ? (payload.unread_count ?? 0)
+          : (Number(payload) || 0);
+        notifBreachCount = typeof payload === 'object' && payload !== null
+          ? (payload.sla_breach_count ?? null)
+          : null;
+        setUnreadCount(totalUnread);
+      }
+
+      if (iCount.status === 'fulfilled') {
+        setInboxCount(iCount.value || 0);
+      }
+
+      if (metricsRes.status === 'fulfilled' && metricsRes.value && typeof metricsRes.value === 'object') {
+        const m = metricsRes.value;
+        if (typeof m.sla_breached === 'number' && Number.isFinite(m.sla_breached)) {
+          setSlaBreachCount(m.sla_breached);
+        } else if (typeof notifBreachCount === 'number') {
+          setSlaBreachCount(notifBreachCount);
+        }
+        if (typeof m.open_tickets === 'number' && Number.isFinite(m.open_tickets)) {
+          setOpenTicketsCount(m.open_tickets);
+        }
+      } else if (typeof notifBreachCount === 'number') {
+        setSlaBreachCount(notifBreachCount);
+      }
+
+      if (priorityTktsRes.status === 'fulfilled' && Array.isArray(priorityTktsRes.value)) {
+        setPriorityIssuesCount(priorityTktsRes.value.length || 0);
       }
     } catch (err) {
-      console.warn('Failed to refresh badges:', err);
+      if (err?.name !== 'CanceledError' && err?.code !== 'ERR_CANCELED') {
+        console.warn('Failed to refresh badges:', err);
+      }
     }
+  };
+
+  const scheduleRefreshBadges = () => {
+    if (badgeRefreshTimerRef.current) {
+      clearTimeout(badgeRefreshTimerRef.current);
+    }
+    badgeRefreshTimerRef.current = setTimeout(() => {
+      badgeRefreshTimerRef.current = null;
+      refreshBadges();
+    }, 150);
   };
 
   useEffect(() => {
     authService.getCurrentUser().then((u) => {
-      const orgName = u?.memberships?.[0]?.organization_name || u?.organization_summary?.name || u?.organization?.name;
+      const orgName = u?.organization?.name || u?.organization_summary?.name || u?.memberships?.[0]?.name || u?.memberships?.[0]?.organization_name;
       if (orgName) setWorkspaceName(orgName);
     });
-    refreshBadges();
+
+    const handleWorkspaceSettingsUpdated = (e) => {
+      if (e.detail?.name) {
+        setWorkspaceName(e.detail.name);
+      }
+    };
+    const handleAuthUserUpdated = (e) => {
+      const u = e.detail;
+      const orgName = u?.organization?.name || u?.organization_summary?.name || u?.memberships?.[0]?.name || u?.memberships?.[0]?.organization_name;
+      if (orgName) setWorkspaceName(orgName);
+    };
+    window.addEventListener('workspace-settings-updated', handleWorkspaceSettingsUpdated);
+    window.addEventListener('auth-user-updated', handleAuthUserUpdated);
 
     const ws = connectDashboardWebSocket((event) => {
+      const evName = (event?.event || event?.type || '').toLowerCase();
       if (
-        event.type === 'METRICS_UPDATE' ||
-        event.type === 'PRIORITY_TICKETS_UPDATE' ||
-        event.type === 'NOTIFICATION_NEW'
+        evName === 'metrics_update' ||
+        evName === 'priority_tickets_update' ||
+        evName === 'notification_new' ||
+        evName === 'task_created' ||
+        evName === 'task_updated' ||
+        evName === 'task_status_changed' ||
+        evName === 'task_deleted' ||
+        evName === 'ticket_created' ||
+        evName === 'ticket_updated' ||
+        evName === 'ticket_deleted' ||
+        evName === 'ticket_status_changed' ||
+        evName === 'ticket_severity_changed' ||
+        evName === 'project_created' ||
+        evName === 'project_updated' ||
+        evName === 'project_deleted'
       ) {
-        refreshBadges();
+        scheduleRefreshBadges();
       }
     });
 
@@ -141,20 +219,73 @@ export const DashboardLayout = () => {
         event?.event === 'notification_read' ||
         event?.event === 'all_notifications_read'
       ) {
-        refreshBadges();
+        scheduleRefreshBadges();
       }
     });
 
     const handleNotifUpdate = () => {
-      refreshBadges();
+      scheduleRefreshBadges();
+    };
+    const handleTaskCreatedToast = (e) => {
+      scheduleRefreshBadges();
+      const created = e?.detail;
+      if (!created) return;
+      if (created.id && lastToastedTaskIdRef.current === created.id) return;
+      if (created.id) lastToastedTaskIdRef.current = created.id;
+
+      const label = created.task_number ? `${created.task_number}: ${created.title}` : (created.title || 'Task');
+      toast.success(`Created task ${label}`, {
+        dedupeKey: created.id ? `task-created-${created.id}` : undefined,
+        action: created.id
+          ? {
+              label: 'View Tasks',
+              onClick: () => navigate('/workspace/tasks'),
+            }
+          : undefined,
+      });
     };
     window.addEventListener('notifications-updated', handleNotifUpdate);
+    window.addEventListener('task-created', handleTaskCreatedToast);
+    window.addEventListener('task-updated', handleNotifUpdate);
+    window.addEventListener('task-deleted', handleNotifUpdate);
+    window.addEventListener('ticket-created', handleNotifUpdate);
+    window.addEventListener('ticket-updated', handleNotifUpdate);
+    window.addEventListener('ticket-deleted', handleNotifUpdate);
 
-    return () => {
-      window.removeEventListener('notifications-updated', handleNotifUpdate);
+    const handleWorkspaceRevoked = () => {
+      if (badgeRefreshTimerRef.current) clearTimeout(badgeRefreshTimerRef.current);
+      if (badgeAbortRef.current) badgeAbortRef.current.abort();
+      setUnreadCount(0);
+      setInboxCount(0);
+      setSlaBreachCount(0);
+      setPriorityIssuesCount(0);
+      setOpenTicketsCount(0);
+      setWorkspaceName('');
       if (ws) safeCloseWebSocket(ws);
       if (notifWs) safeCloseWebSocket(notifWs);
     };
+    window.addEventListener('workspace-access-revoked', handleWorkspaceRevoked);
+
+    return () => {
+      window.removeEventListener('workspace-settings-updated', handleWorkspaceSettingsUpdated);
+      window.removeEventListener('auth-user-updated', handleAuthUserUpdated);
+      window.removeEventListener('notifications-updated', handleNotifUpdate);
+      window.removeEventListener('task-created', handleTaskCreatedToast);
+      window.removeEventListener('task-updated', handleNotifUpdate);
+      window.removeEventListener('task-deleted', handleNotifUpdate);
+      window.removeEventListener('ticket-created', handleNotifUpdate);
+      window.removeEventListener('ticket-updated', handleNotifUpdate);
+      window.removeEventListener('ticket-deleted', handleNotifUpdate);
+      window.removeEventListener('workspace-access-revoked', handleWorkspaceRevoked);
+      if (badgeRefreshTimerRef.current) clearTimeout(badgeRefreshTimerRef.current);
+      if (badgeAbortRef.current) badgeAbortRef.current.abort();
+      if (ws) safeCloseWebSocket(ws);
+      if (notifWs) safeCloseWebSocket(notifWs);
+    };
+  }, []);
+
+  useEffect(() => {
+    scheduleRefreshBadges();
   }, [location.pathname]);
 
   // Dynamic breadcrumbs based on active route and verified tenant data
@@ -219,6 +350,15 @@ export const DashboardLayout = () => {
     }
     if (path.startsWith('/workspace/analytics')) {
       return [workspaceName, 'Reports'];
+    }
+    if (path === '/workspace/settings/workspace') {
+      return [workspaceName, 'Settings', 'Workspace Settings'];
+    }
+    if (path === '/workspace/settings/roles') {
+      return [workspaceName, 'Settings', 'Roles & Permissions'];
+    }
+    if (path === '/workspace/settings/members') {
+      return [workspaceName, 'Settings', 'Member Management'];
     }
     if (path === '/workspace/settings/sla') {
       return [workspaceName, 'Settings', 'SLA Config'];
@@ -461,11 +601,11 @@ export const DashboardLayout = () => {
       <CreateTaskModal
         isOpen={isCreateTaskModalOpen}
         onClose={() => setIsCreateTaskModalOpen(false)}
+        defaultProjectId={currentProjectId || ''}
         onCreateTask={async (payload) => {
-          await taskService.create({
-            ...payload,
-            project_id: payload.project_id || currentProjectId,
-          });
+          const created = await taskService.create(payload);
+          window.dispatchEvent(new CustomEvent('task-created', { detail: created }));
+          return created;
         }}
       />
 
@@ -476,6 +616,7 @@ export const DashboardLayout = () => {
         onTicketCreated={() => {
           setIsCreateTicketModalOpen(false);
           window.dispatchEvent(new CustomEvent('ticket-created'));
+          toast.success('Ticket created successfully.');
         }}
       />
 
@@ -485,6 +626,7 @@ export const DashboardLayout = () => {
         onProjectCreated={() => {
           setIsCreateProjectModalOpen(false);
           window.dispatchEvent(new CustomEvent('project-created'));
+          toast.success('Project created successfully.');
         }}
       />
 
@@ -493,6 +635,7 @@ export const DashboardLayout = () => {
         onClose={() => setIsInviteMemberModalOpen(false)}
         onMemberInvited={() => {
           setIsInviteMemberModalOpen(false);
+          toast.success('Workspace invitation sent.');
         }}
       />
 
@@ -501,6 +644,7 @@ export const DashboardLayout = () => {
         onClose={() => setIsFileUploadModalOpen(false)}
         onFileUploaded={() => {
           setIsFileUploadModalOpen(false);
+          toast.success('File uploaded to workspace.');
         }}
       />
 
@@ -509,6 +653,7 @@ export const DashboardLayout = () => {
         onClose={() => setIsCreateDiscussionModalOpen(false)}
         onDiscussionCreated={() => {
           setIsCreateDiscussionModalOpen(false);
+          toast.success('Discussion thread published.');
         }}
       />
 

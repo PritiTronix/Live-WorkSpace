@@ -1,22 +1,118 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import { discussionsService } from '../../../services/discussionsService';
+import { projectsService, getApiErrorMessage } from '../../../services/api';
 import { lockScroll, unlockScroll } from '../../../utils/scrollLock';
 import DiscussionAttachmentPicker from './DiscussionAttachmentPicker';
+import DiscussionAttachmentList from './DiscussionAttachmentList';
 
-export const CreateDiscussionModal = ({ isOpen, onClose, onDiscussionCreated }) => {
+const TYPE_OPTIONS = [
+  {
+    key: 'announcement',
+    label: 'Announcement',
+    icon: 'campaign',
+    iconClass: 'text-severity-critical',
+    hint: 'Broadcast high-priority notices and updates to authorized members.',
+  },
+  {
+    key: 'general',
+    label: 'General',
+    icon: 'forum',
+    iconClass: 'text-primary',
+    hint: 'General ideation, team updates, and asynchronous feedback.',
+  },
+  {
+    key: 'question',
+    label: 'Question',
+    icon: 'help',
+    iconClass: 'text-status-open',
+    hint: 'Pose technical questions and crowdsource solutions from the team.',
+  },
+  {
+    key: 'rfc',
+    label: 'RFC',
+    icon: 'architecture',
+    iconClass: 'text-btn-primary',
+    hint: 'Share technical proposals, system designs, and architectural reviews.',
+  },
+];
+
+export const CreateDiscussionModal = ({
+  isOpen,
+  onClose,
+  onDiscussionCreated,
+  discussionToEdit = null,
+}) => {
   const triggerRef = useRef(null);
   const modalRef = useRef(null);
-  const [discussionType, setDiscussionType] = useState('discussion'); // announcement, discussion, question
-  const [audienceScope, setAudienceScope] = useState('All Engineering & SRE');
+  const isEditing = Boolean(discussionToEdit?.id);
+
+  const [discussionType, setDiscussionType] = useState('general');
+  const [projects, setProjects] = useState([]);
+  const [selectedProjectId, setSelectedProjectId] = useState('');
   const [title, setTitle] = useState('');
   const [content, setContent] = useState('');
   const [isPinned, setIsPinned] = useState(false);
   const [sendNotification, setSendNotification] = useState(true);
+  const [existingAttachments, setExistingAttachments] = useState([]);
   const [attachmentIds, setAttachmentIds] = useState([]);
+  const [pickerKey, setPickerKey] = useState(0);
   const [isUploadingAttachments, setIsUploadingAttachments] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [error, setError] = useState(null);
+
+  // Initialize form state when modal opens or edit target changes
+  useEffect(() => {
+    if (!isOpen) return;
+    setError(null);
+    if (discussionToEdit) {
+      const cat = String(discussionToEdit.category || 'general').toLowerCase();
+      setDiscussionType(cat === 'discussion' ? 'general' : cat);
+      setSelectedProjectId(discussionToEdit.project_id || '');
+      setTitle(discussionToEdit.title || '');
+      setContent(discussionToEdit.content || '');
+      setIsPinned(Boolean(discussionToEdit.is_pinned));
+      setExistingAttachments(Array.isArray(discussionToEdit.attachments) ? discussionToEdit.attachments : []);
+      setAttachmentIds([]);
+      setPickerKey((k) => k + 1);
+    } else {
+      setDiscussionType('general');
+      setTitle('');
+      setContent('');
+      setIsPinned(false);
+      setSendNotification(true);
+      setExistingAttachments([]);
+      setAttachmentIds([]);
+      setPickerKey((k) => k + 1);
+    }
+  }, [isOpen, discussionToEdit]);
+
+  // Load real accessible projects for target audience / project selection
+  useEffect(() => {
+    if (!isOpen || isEditing) return undefined;
+    let mounted = true;
+    projectsService
+      .getProjects()
+      .then((list) => {
+        if (!mounted) return;
+        const valid = Array.isArray(list) ? list : [];
+        setProjects(valid);
+        if (valid.length > 0) {
+          const defaultProj =
+            valid.find((p) => (p.visibility || 'organization').toLowerCase() !== 'restricted') ||
+            valid[0];
+          setSelectedProjectId(defaultProj.id);
+        } else {
+          setSelectedProjectId('');
+        }
+      })
+      .catch(() => {
+        if (mounted) setProjects([]);
+      });
+    return () => {
+      mounted = false;
+    };
+  }, [isOpen, isEditing]);
 
   // Focus management & body scroll lock
   useEffect(() => {
@@ -60,31 +156,48 @@ export const CreateDiscussionModal = ({ isOpen, onClose, onDiscussionCreated }) 
       return;
     }
     if (!content.trim()) {
-      setError('Please provide specification or message content.');
+      setError('Please provide discussion message content.');
       return;
     }
 
     try {
       setIsSubmitting(true);
       setError(null);
-      const payload = {
-        title: title.trim(),
-        content: content.trim(),
-        category: discussionType,
-        is_pinned: isPinned,
-        attachment_ids: attachmentIds.length > 0 ? attachmentIds : undefined,
-      };
-      const created = await discussionsService.createDiscussion(payload);
-      if (onDiscussionCreated) {
-        onDiscussionCreated(created);
+
+      let result;
+      if (isEditing) {
+        result = await discussionsService.updateDiscussion(discussionToEdit.id, {
+          title: title.trim(),
+          content: content.trim(),
+          category: discussionType,
+          is_pinned: isPinned,
+        });
+        window.dispatchEvent(new CustomEvent('discussion-updated', { detail: result }));
+      } else {
+        const payload = {
+          title: title.trim(),
+          content: content.trim(),
+          category: discussionType,
+          is_pinned: isPinned,
+          send_notification: sendNotification,
+          attachment_ids: attachmentIds.length > 0 ? attachmentIds : undefined,
+        };
+        result = await discussionsService.createDiscussion(payload, selectedProjectId || null);
+        window.dispatchEvent(new CustomEvent('discussion-created', { detail: result }));
       }
-      onClose();
+
+      if (onDiscussionCreated) {
+        onDiscussionCreated(result);
+      }
+      onClose?.();
     } catch (err) {
-      setError(err?.response?.data?.detail?.message || err?.response?.data?.detail || 'Failed to create discussion');
+      setError(getApiErrorMessage(err, isEditing ? 'Failed to update discussion' : 'Failed to create discussion'));
     } finally {
       setIsSubmitting(false);
     }
   };
+
+  const activeTypeMeta = TYPE_OPTIONS.find((t) => t.key === discussionType) || TYPE_OPTIONS[1];
 
   const modalContent = (
     <div
@@ -95,7 +208,10 @@ export const CreateDiscussionModal = ({ isOpen, onClose, onDiscussionCreated }) 
       }}
       className="fixed inset-0 z-50 flex items-center justify-center p-2 sm:p-4 bg-slate-900/40 backdrop-blur-xs overflow-y-auto"
     >
-      <div className="relative bg-surface-card w-full max-w-2xl rounded-2xl shadow-2xl border border-border-subtle overflow-hidden my-auto max-h-[92vh] overflow-y-auto animate-in fade-in zoom-in-95 duration-200">
+      <div
+        ref={modalRef}
+        className="relative bg-surface-card w-full max-w-2xl rounded-2xl shadow-2xl border border-border-subtle overflow-hidden my-auto max-h-[92vh] overflow-y-auto animate-in fade-in zoom-in-95 duration-200"
+      >
         {/* Modal Top Accent Banner */}
         <div className="h-1.5 bg-gradient-to-r from-btn-primary via-primary-light to-secondary-container" />
 
@@ -106,14 +222,13 @@ export const CreateDiscussionModal = ({ isOpen, onClose, onDiscussionCreated }) 
               <span className="material-symbols-outlined text-[22px]">forum</span>
             </div>
             <div>
-              <div className="flex items-center gap-2">
-                <h2 className="font-headline-md text-headline-md text-text-primary">Create Discussion</h2>
-                <span className="px-2 py-0.5 rounded-md bg-canvas-lavender text-text-secondary font-label-sm text-label-sm">
-                  Prompt 62
-                </span>
-              </div>
+              <h2 className="font-headline-md text-headline-md text-text-primary">
+                {isEditing ? 'Edit Discussion' : 'Create Discussion'}
+              </h2>
               <p className="font-body-sm text-body-sm text-text-secondary mt-0.5">
-                Broadcast architecture decisions, updates, or query engineers
+                {isEditing
+                  ? 'Update discussion title, category, message, or pin status'
+                  : 'Broadcast announcements, architecture RFCs, or questions to your workspace'}
               </p>
             </div>
           </div>
@@ -138,74 +253,66 @@ export const CreateDiscussionModal = ({ isOpen, onClose, onDiscussionCreated }) 
           {/* Segmented Type Selector */}
           <div className="flex flex-col gap-1.5">
             <label className="font-label-sm text-label-sm text-text-secondary uppercase tracking-wider">
-              Discussion Type
+              Discussion Category
             </label>
-            <div className="grid grid-cols-3 gap-1.5 p-1 bg-canvas-lavender rounded-xl">
-              <button
-                type="button"
-                onClick={() => setDiscussionType('announcement')}
-                className={`flex items-center justify-center gap-1.5 py-2 px-2.5 rounded-lg font-label-md text-label-md transition-all ${
-                  discussionType === 'announcement'
-                    ? 'bg-surface-card text-btn-primary shadow-sm font-semibold'
-                    : 'text-text-secondary hover:text-text-primary'
-                }`}
-              >
-                <span className="material-symbols-outlined text-[18px] text-severity-critical">campaign</span>
-                <span className="truncate">Announcement</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setDiscussionType('discussion')}
-                className={`flex items-center justify-center gap-1.5 py-2 px-2.5 rounded-lg font-label-md text-label-md transition-all ${
-                  discussionType === 'discussion'
-                    ? 'bg-surface-card text-btn-primary shadow-sm font-semibold'
-                    : 'text-text-secondary hover:text-text-primary'
-                }`}
-              >
-                <span className="material-symbols-outlined text-[18px] text-primary">forum</span>
-                <span className="truncate">Discussion</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setDiscussionType('question')}
-                className={`flex items-center justify-center gap-1.5 py-2 px-2.5 rounded-lg font-label-md text-label-md transition-all ${
-                  discussionType === 'question'
-                    ? 'bg-surface-card text-btn-primary shadow-sm font-semibold'
-                    : 'text-text-secondary hover:text-text-primary'
-                }`}
-              >
-                <span className="material-symbols-outlined text-[18px] text-status-open">help</span>
-                <span className="truncate">Question</span>
-              </button>
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 p-1 bg-canvas-lavender rounded-xl">
+              {TYPE_OPTIONS.map((opt) => (
+                <button
+                  key={opt.key}
+                  type="button"
+                  onClick={() => setDiscussionType(opt.key)}
+                  className={`flex items-center justify-center gap-1.5 py-2 px-2.5 rounded-lg font-label-md text-label-md transition-all ${
+                    discussionType === opt.key
+                      ? 'bg-surface-card text-btn-primary shadow-sm font-semibold'
+                      : 'text-text-secondary hover:text-text-primary'
+                  }`}
+                >
+                  <span className={`material-symbols-outlined text-[18px] ${opt.iconClass}`}>
+                    {opt.icon}
+                  </span>
+                  <span className="truncate">{opt.label}</span>
+                </button>
+              ))}
             </div>
             <p className="font-body-sm text-body-sm text-text-muted text-[11px] px-1">
-              {discussionType === 'announcement' && '📢 Broadcast high-priority notices and maintenance windows to the team.'}
-              {discussionType === 'discussion' && '💬 General ideation, tech design proposals, and asynchronous team feedback.'}
-              {discussionType === 'question' && '❓ Pose technical questions and crowdsource solutions from engineers.'}
+              {activeTypeMeta.hint}
             </p>
           </div>
 
-          {/* Audience Context Selector */}
-          <div className="flex flex-col gap-1.5">
-            <label className="font-label-sm text-label-sm text-text-secondary uppercase tracking-wider">
-              Target Audience Scope
-            </label>
-            <div className="relative">
-              <select
-                value={audienceScope}
-                onChange={(e) => setAudienceScope(e.target.value)}
-                className="w-full h-10 px-3.5 bg-canvas-main border border-border-subtle rounded-lg text-text-primary font-label-md text-label-md appearance-none focus:outline-none focus:ring-2 focus:ring-btn-primary/20"
-              >
-                <option value="All Engineering & SRE">All Engineering & SRE (36 members)</option>
-                <option value="Entire Workspace">Entire Workspace (48 members)</option>
-                <option value="Product & Design">Product & Design (12 members)</option>
-                <option value="Infrastructure Core">Infrastructure Core (10 members)</option>
-              </select>
-              <span className="material-symbols-outlined absolute right-3 top-2.5 text-text-muted pointer-events-none text-[18px]">
-                expand_more
-              </span>
+          {/* Real Target Project & Visibility Scope Selector */}
+          {!isEditing && (
+            <div className="flex flex-col gap-1.5">
+              <label className="font-label-sm text-label-sm text-text-secondary uppercase tracking-wider">
+                Target Project &amp; Audience Visibility
+              </label>
+              <div className="relative">
+                {projects.length > 0 ? (
+                  <>
+                    <select
+                      value={selectedProjectId}
+                      onChange={(e) => setSelectedProjectId(e.target.value)}
+                      className="w-full h-10 px-3.5 bg-canvas-main border border-border-subtle rounded-lg text-text-primary font-label-md text-label-md appearance-none focus:outline-none focus:ring-2 focus:ring-btn-primary/20"
+                    >
+                      {projects.map((proj) => (
+                        <option key={proj.id} value={proj.id}>
+                          {(proj.visibility || '').toLowerCase() === 'restricted'
+                            ? `${proj.name} — Project Members Only`
+                            : `${proj.name} — Entire Workspace`}
+                        </option>
+                      ))}
+                    </select>
+                    <span className="material-symbols-outlined absolute right-3 top-2.5 text-text-muted pointer-events-none text-[18px]">
+                      expand_more
+                    </span>
+                  </>
+                ) : (
+                  <div className="px-3.5 py-2.5 rounded-lg bg-canvas-main border border-border-subtle text-text-muted text-xs">
+                    No accessible projects found in this organization. Create a project first to post discussions.
+                  </div>
+                )}
+              </div>
             </div>
-          </div>
+          )}
 
           {/* Title Field */}
           <div className="flex flex-col gap-1.5">
@@ -219,16 +326,16 @@ export const CreateDiscussionModal = ({ isOpen, onClose, onDiscussionCreated }) 
               type="text"
               value={title}
               onChange={(e) => setTitle(e.target.value)}
-              placeholder="e.g. RFC: Implementing WebSocket Health Heartbeats in Gateway v4"
+              placeholder="e.g. RFC: Implementing WebSocket Health Heartbeats"
               maxLength={120}
               className="w-full h-11 px-3.5 bg-surface-card border border-border-subtle rounded-lg font-label-lg text-label-lg text-text-primary focus:outline-none focus:ring-2 focus:ring-btn-primary/20 placeholder:text-text-muted shadow-sm transition-all"
             />
           </div>
 
-          {/* Rich Text Editor Container */}
+          {/* Message Editor Container */}
           <div className="flex flex-col gap-1">
             <label className="font-label-sm text-label-sm text-text-secondary uppercase tracking-wider">
-              Specification & Message <span className="text-severity-blocker">*</span>
+              Message &amp; Details <span className="text-severity-blocker">*</span>
             </label>
             <div className="rounded-xl overflow-hidden border border-border-subtle bg-surface-card shadow-sm">
               {/* Formatting Toolbar */}
@@ -274,35 +381,57 @@ export const CreateDiscussionModal = ({ isOpen, onClose, onDiscussionCreated }) 
                 >
                   <span className="material-symbols-outlined text-[18px]">integration_instructions</span>
                 </button>
-                <div className="ml-auto flex items-center gap-1 text-text-muted text-[11px] pr-1.5">
-                  <span className="material-symbols-outlined text-[14px]">markdown</span>
-                  <span>Markdown Supported</span>
-                </div>
+                <button
+                  type="button"
+                  onClick={() => setContent((prev) => prev + ' #topic')}
+                  className="p-1.5 rounded hover:bg-surface-card text-text-secondary hover:text-text-primary transition-colors"
+                  title="Add Hashtag Topic"
+                >
+                  <span className="material-symbols-outlined text-[18px]">tag</span>
+                </button>
               </div>
               <textarea
                 value={content}
                 onChange={(e) => setContent(e.target.value)}
                 rows={5}
-                placeholder="Detail proposal objectives, risks, benchmark comparisons, and questions for reviewer feedback..."
+                placeholder="Share context, details, questions, and optional #hashtags for topic filtering..."
                 className="w-full p-3.5 bg-surface-card font-body-md text-body-md text-text-primary placeholder:text-text-muted focus:outline-none resize-none"
               />
             </div>
           </div>
 
+          {/* Existing attachments (in edit mode) */}
+          {isEditing && existingAttachments.length > 0 && (
+            <div className="space-y-1">
+              <span className="font-label-sm text-label-sm text-text-secondary uppercase tracking-wider block">
+                Existing Attachments
+              </span>
+              <DiscussionAttachmentList
+                attachments={existingAttachments}
+                discussionId={discussionToEdit.id}
+                canDelete={true}
+                onAttachmentDeleted={(deletedId) =>
+                  setExistingAttachments((prev) => prev.filter((a) => a.id !== deletedId))
+                }
+              />
+            </div>
+          )}
+
           {/* Attachments Section */}
           <div className="space-y-1">
             <span className="font-label-sm text-label-sm text-text-secondary uppercase tracking-wider block mb-1">
-              Attached Artifacts &amp; Files
+              {isEditing ? 'Add Attachments' : 'Attached Files'}
             </span>
             <DiscussionAttachmentPicker
-              discussionId="new"
+              key={pickerKey}
+              discussionId={isEditing ? discussionToEdit.id : 'new'}
               onAttachmentIdsChange={setAttachmentIds}
               onUploadingChange={setIsUploadingAttachments}
               maxFiles={5}
             />
           </div>
 
-          {/* Admin Flags */}
+          {/* Options */}
           <div className="p-3.5 bg-canvas-lavender/40 rounded-xl space-y-2.5 border border-border-subtle">
             <label className="flex items-center gap-3 cursor-pointer select-none">
               <input
@@ -314,51 +443,59 @@ export const CreateDiscussionModal = ({ isOpen, onClose, onDiscussionCreated }) 
               <div className="flex items-center gap-1.5">
                 <span className="material-symbols-outlined text-[18px] text-severity-critical">push_pin</span>
                 <span className="font-label-md text-label-md text-text-primary">
-                  Pin this discussion to the top of the feed
+                  Pin this discussion to Pinned Notices
                 </span>
               </div>
             </label>
-            <label className="flex items-center gap-3 cursor-pointer select-none">
-              <input
-                type="checkbox"
-                checked={sendNotification}
-                onChange={(e) => setSendNotification(e.target.checked)}
-                className="w-4 h-4 rounded text-btn-primary focus:ring-btn-primary"
-              />
-              <div className="flex items-center gap-1.5">
-                <span className="material-symbols-outlined text-[18px] text-text-secondary">notifications_active</span>
-                <span className="font-label-md text-label-md text-text-primary">
-                  Send instant notification to channel members (Slack & Email)
-                </span>
-              </div>
-            </label>
+            {!isEditing && (
+              <label className="flex items-center gap-3 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={sendNotification}
+                  onChange={(e) => setSendNotification(e.target.checked)}
+                  className="w-4 h-4 rounded text-btn-primary focus:ring-btn-primary"
+                />
+                <div className="flex items-center gap-1.5">
+                  <span className="material-symbols-outlined text-[18px] text-text-secondary">
+                    notifications_active
+                  </span>
+                  <span className="font-label-md text-label-md text-text-primary">
+                    Send in-app notification to authorized members
+                  </span>
+                </div>
+              </label>
+            )}
           </div>
 
           {/* Footer Actions */}
-          <div className="pt-space-sm flex items-center justify-between border-t border-border-subtle">
-            <div className="flex items-center gap-2 text-text-muted font-body-sm text-body-sm">
-              <span className="material-symbols-outlined text-[16px]">lock_reset</span>
-              <span>Draft autosaved</span>
-            </div>
-            <div className="flex items-center gap-space-sm">
-              <button
-                type="button"
-                onClick={onClose}
-                className="px-4 py-2 rounded-lg font-label-md text-label-md text-text-secondary hover:text-text-primary hover:bg-canvas-lavender transition-all"
-              >
-                Cancel
-              </button>
-              <button
-                type="submit"
-                disabled={isSubmitting || isUploadingAttachments}
-                className="px-5 py-2 rounded-lg bg-btn-primary hover:bg-primary-hover text-on-primary font-label-md text-label-md shadow-md flex items-center gap-1.5 transition-all disabled:opacity-50 cursor-pointer disabled:cursor-not-allowed"
-              >
-                <span className="material-symbols-outlined text-[18px]">
-                  {isSubmitting ? 'progress_activity' : 'send'}
-                </span>
-                <span>{isSubmitting ? 'Publishing...' : isUploadingAttachments ? 'Uploading files...' : 'Publish Discussion'}</span>
-              </button>
-            </div>
+          <div className="pt-space-sm flex items-center justify-end gap-space-sm border-t border-border-subtle">
+            <button
+              type="button"
+              onClick={onClose}
+              className="px-4 py-2 rounded-lg font-label-md text-label-md text-text-secondary hover:text-text-primary hover:bg-canvas-lavender transition-all"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={isSubmitting || isUploadingAttachments || (!isEditing && projects.length === 0)}
+              className="px-5 py-2 rounded-lg bg-btn-primary hover:bg-primary-hover text-on-primary font-label-md text-label-md shadow-md flex items-center gap-1.5 transition-all disabled:opacity-50 cursor-pointer disabled:cursor-not-allowed"
+            >
+              <span className="material-symbols-outlined text-[18px]">
+                {isSubmitting ? 'progress_activity' : 'send'}
+              </span>
+              <span>
+                {isSubmitting
+                  ? isEditing
+                    ? 'Saving...'
+                    : 'Publishing...'
+                  : isUploadingAttachments
+                  ? 'Uploading files...'
+                  : isEditing
+                  ? 'Save Changes'
+                  : 'Publish Discussion'}
+              </span>
+            </button>
           </div>
         </form>
       </div>
@@ -369,4 +506,3 @@ export const CreateDiscussionModal = ({ isOpen, onClose, onDiscussionCreated }) 
 };
 
 export default CreateDiscussionModal;
-

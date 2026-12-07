@@ -12,6 +12,7 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel
 from sqlalchemy import select, func, or_, and_
 from sqlalchemy.orm import selectinload
+from sqlalchemy.orm.attributes import set_committed_value
 from sqlalchemy.ext.asyncio import AsyncSession
 from jose import jwt
 
@@ -20,15 +21,31 @@ from backend.app.database import get_db
 from backend.app.dependencies import get_current_active_user, get_current_user_id, require_roles, oauth2_scheme
 from backend.app.core.security import verify_password, get_password_hash
 from backend.app.models import (
-    User, Ticket, Task, ProjectMember, Project, UserInvitation,
-    ProjectActivity, Organization, RCARecord, Membership
+    AuditLog, User, Ticket, Task, ProjectMember, Project, UserInvitation,
+    ProjectActivity, Organization, RCARecord, Membership, WorkspaceSetting
 )
 from backend.app.schemas import (
     UserRead, UserUpdateProfile, UserChangePassword, UserInviteRequest, UserUpdateRole,
+    UserAppearanceUpdate,
     OperationalVelocity, ActiveOperationalQueue, QueueItem, OrganizationSummary, UserMembershipRead
 )
 from backend.app.core.websockets import ws_manager
-from backend.app.utils.address_builder import generate_avatar_signed_url, verify_avatar_signature, build_public_url
+from backend.app.services.membership_auth import resolve_user_membership_context, normalize_org_role
+from backend.app.services.project_auth import get_accessible_project_ids
+from backend.app.utils.address_builder import (
+    generate_avatar_signed_url,
+    verify_avatar_signature,
+    build_public_url,
+    generate_org_logo_signed_url,
+)
+from backend.app.utils.image_validation import validate_image_signature
+from backend.app.utils.user_prefs import (
+    extract_user_bio,
+    merge_user_bio,
+    extract_user_appearance,
+    merge_user_appearance,
+    resolve_effective_appearance,
+)
 from backend.app.services.workforce import (
     get_organization_workforce_data,
     compute_user_presence,
@@ -45,44 +62,6 @@ router = APIRouter()
 
 AVATARS_DIR = os.path.abspath(os.path.join(settings.UPLOAD_DIR, "avatars"))
 os.makedirs(AVATARS_DIR, exist_ok=True)
-
-
-def validate_image_signature(content: bytes) -> str:
-    """
-    Validates file signature strictly by magic bytes.
-    Returns format ('jpeg', 'png', 'webp').
-    Rejects SVG and any disguised or unsupported formats.
-    """
-    if len(content) < 12:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Invalid image file: file too small or empty."
-        )
-
-    # Reject SVG: check magic bytes/content for <svg or <?xml
-    head_1024 = content[:1024].lower()
-    if b"<svg" in head_1024 or b"<?xml" in head_1024:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="SVG format is not permitted. Only JPG, PNG, and WebP images are allowed."
-        )
-
-    # JPEG: FF D8 FF
-    if content.startswith(b"\xff\xd8\xff"):
-        return "jpeg"
-
-    # PNG: 89 50 4E 47 0D 0A 1A 0A
-    if content.startswith(b"\x89PNG\r\n\x1a\n"):
-        return "png"
-
-    # WebP: RIFF....WEBP
-    if content.startswith(b"RIFF") and content[8:12] == b"WEBP":
-        return "webp"
-
-    raise HTTPException(
-        status_code=status.HTTP_400_BAD_REQUEST,
-        detail="Unsupported or disguised image format. Only JPG, PNG, and WebP images are allowed."
-    )
 
 
 def delete_user_avatar_file(user_id: str) -> None:
@@ -111,48 +90,51 @@ async def build_user_profile_response(user: User, db: AsyncSession) -> UserRead:
     quarter_label = f"Q{quarter} {now.year}"
     quarter_start = datetime(now.year, 3 * quarter - 2, 1, tzinfo=timezone.utc)
 
+    auth_ctx = await resolve_user_membership_context(user, db=db, check_pending_invite=True)
+    effective_org_id = auth_ctx.organization_id if auth_ctx.authorized else None
+    effective_role = auth_ctx.role if auth_ctx.authorized else "member"
+
     # 1. Organization info
     org_summary = None
-    if user.organization_id:
-        org_res = await db.execute(select(Organization).where(Organization.id == user.organization_id))
+    if effective_org_id:
+        org_res = await db.execute(select(Organization).where(Organization.id == effective_org_id))
         org = org_res.scalars().first()
         if org:
             org_summary = OrganizationSummary(
                 id=org.id,
                 name=org.name,
+                slug=getattr(org, "slug", None),
+                logo_path=generate_org_logo_signed_url(org.id) if getattr(org, "logo_path", None) else None,
                 plan=getattr(org, "plan", None),
                 industry=getattr(org, "industry", None),
                 industry_other=getattr(org, "industry_other", None),
             )
 
     # 1b. Active Memberships
-    m_res = await db.execute(
-        select(Membership)
-        .options(selectinload(Membership.organization))
-        .where(Membership.user_id == user.id, Membership.status == "active")
-    )
-    memberships = m_res.scalars().all()
     user_memberships = [
         UserMembershipRead(
-            id=m.organization_id,
-            name=m.organization.name if m.organization else "",
-            role=m.role,
-            plan=m.organization.plan if m.organization else None,
+            id=org_item["id"],
+            name=org_item["name"],
+            role=org_item["role"],
+            plan=org_item.get("plan"),
         )
-        for m in memberships
+        for org_item in auth_ctx.active_organizations
     ]
-    org_required = len(user_memberships) == 0
+    org_required = not auth_ctx.authorized
 
-    # 2. Operational Velocity (assigned or resolved by user in current quarter)
-    tk_res = await db.execute(
-        select(Ticket)
-        .join(Project, Ticket.project_id == Project.id)
-        .where(
-            Ticket.assignee_id == user.id,
-            Project.organization_id == user.organization_id
+    # 2. Operational Velocity (assigned or resolved by user in current quarter within authorized org)
+    if effective_org_id:
+        tk_res = await db.execute(
+            select(Ticket)
+            .join(Project, Ticket.project_id == Project.id)
+            .where(
+                Ticket.assignee_id == user.id,
+                Project.organization_id == effective_org_id
+            )
         )
-    )
-    user_tickets = tk_res.scalars().all()
+        user_tickets = tk_res.scalars().all()
+    else:
+        user_tickets = []
 
     # Resolved in current quarter
     resolved_in_q = [
@@ -220,25 +202,28 @@ async def build_user_profile_response(user: User, db: AsyncSession) -> UserRead:
     open_tickets = [t for t in user_tickets if (t.status or "").lower() not in ("resolved", "closed")]
     high_priority_tickets = [t for t in open_tickets if (t.severity or "").lower() in ("blocker", "critical")]
 
-    # Tasks assigned to user
-    task_res = await db.execute(
-        select(Task).where(
-            Task.assignee_id == user.id,
-            Task.organization_id == user.organization_id
+    # Tasks & RCAs assigned to user within authorized organization
+    if effective_org_id:
+        task_res = await db.execute(
+            select(Task).where(
+                Task.assignee_id == user.id,
+                Task.organization_id == effective_org_id
+            )
         )
-    )
-    user_tasks = task_res.scalars().all()
-    open_tasks = [t for t in user_tasks if (t.status or "").lower() not in ("done", "cancelled")]
+        user_tasks = task_res.scalars().all()
+        open_tasks = [t for t in user_tasks if (t.status or "").lower() not in ("done", "cancelled")]
 
-    # RCAs authored by user or in review
-    rca_res = await db.execute(
-        select(RCARecord).where(
-            RCARecord.author_id == user.id,
-            RCARecord.organization_id == user.organization_id
+        rca_res = await db.execute(
+            select(RCARecord).where(
+                RCARecord.author_id == user.id,
+                RCARecord.organization_id == effective_org_id
+            )
         )
-    )
-    user_rcas = rca_res.scalars().all()
-    active_rcas = [r for r in user_rcas if (r.status or "").lower() in ("draft", "under_review")]
+        user_rcas = rca_res.scalars().all()
+        active_rcas = [r for r in user_rcas if (r.status or "").lower() in ("draft", "under_review")]
+    else:
+        open_tasks = []
+        active_rcas = []
 
     # Top items across queue
     top_items: List[QueueItem] = []
@@ -291,7 +276,7 @@ async def build_user_profile_response(user: User, db: AsyncSession) -> UserRead:
         full_name=user.full_name,
         display_name=user.display_name,
         is_active=user.is_active,
-        role=user.role,
+        role=effective_role,
         title=user.title,
         avatar_url=user.avatar_url,
         department=user.department,
@@ -302,8 +287,12 @@ async def build_user_profile_response(user: User, db: AsyncSession) -> UserRead:
         timezone=user.timezone,
         last_active_at=user.last_active_at,
         on_call_role=user.on_call_role,
-        organization_id=user.organization_id,
+        bio=extract_user_bio(user),
+        appearance_preferences=extract_user_appearance(user),
+        organization_id=effective_org_id,
         organization_required=org_required,
+        membership_status=auth_ctx.membership_status,
+        access_revoked_reason=None if auth_ctx.authorized else auth_ctx.reason_code,
         memberships=user_memberships,
         created_at=user.created_at,
         operational_velocity=op_velocity,
@@ -355,31 +344,34 @@ async def _process_user_profile_update(
     payload: UserUpdateProfile,
     db: AsyncSession
 ) -> UserRead:
+    fields_set = payload.model_fields_set
     if payload.full_name is not None:
         clean_name = payload.full_name.strip()
         if clean_name:
             current_user.full_name = clean_name
-    if payload.display_name is not None:
-        current_user.display_name = payload.display_name.strip() or None
-    if payload.title is not None:
-        current_user.title = payload.title.strip() or None
-    if payload.department is not None:
-        current_user.department = payload.department.strip() or None
-    if payload.phone is not None:
-        current_user.phone = payload.phone.strip() or None
-    if payload.slack_handle is not None:
-        current_user.slack_handle = payload.slack_handle.strip().lstrip("@") or None
-    if payload.avatar_url is not None:
-        clean_avatar = payload.avatar_url.strip()
+    if "display_name" in fields_set:
+        current_user.display_name = payload.display_name.strip() if payload.display_name else None
+    if "title" in fields_set:
+        current_user.title = payload.title.strip() if payload.title else None
+    if "department" in fields_set:
+        current_user.department = payload.department.strip() if payload.department else None
+    if "phone" in fields_set:
+        current_user.phone = payload.phone.strip() if payload.phone else None
+    if "slack_handle" in fields_set:
+        current_user.slack_handle = payload.slack_handle.strip().lstrip("@") if payload.slack_handle else None
+    if "avatar_url" in fields_set:
+        clean_avatar = payload.avatar_url.strip() if payload.avatar_url else ""
         if not clean_avatar:
             delete_user_avatar_file(current_user.id)
             current_user.avatar_url = None
         else:
             current_user.avatar_url = clean_avatar
-    if payload.timezone is not None:
-        current_user.timezone = payload.timezone.strip() or None
-    if payload.on_call_role is not None:
-        current_user.on_call_role = payload.on_call_role.strip() or None
+    if "timezone" in fields_set:
+        current_user.timezone = payload.timezone.strip() if payload.timezone else None
+    if "on_call_role" in fields_set:
+        current_user.on_call_role = payload.on_call_role.strip() if payload.on_call_role else None
+    if "bio" in fields_set:
+        merge_user_bio(current_user, payload.bio)
 
     await db.commit()
     await db.refresh(current_user)
@@ -415,9 +407,12 @@ async def upload_user_avatar_by_id(
     return await _process_avatar_upload(current_user, file, db)
 
 
+MAX_AVATAR_BYTES = 5 * 1024 * 1024
+
+
 async def _process_avatar_upload(current_user: User, file: UploadFile, db: AsyncSession) -> UserRead:
-    content = await file.read()
-    if len(content) > 5 * 1024 * 1024:
+    content = await file.read(MAX_AVATAR_BYTES + 1)
+    if len(content) > MAX_AVATAR_BYTES:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="File size exceeds maximum allowed 5MB limit."
@@ -572,6 +567,77 @@ async def get_user_avatar_file(
     )
 
 
+async def _resolve_user_appearance_payload(user: User, db: AsyncSession) -> Dict[str, Any]:
+    """Return resolved personal appearance preferences, falling back to active org default only if unset."""
+    ws_appearance_config = None
+    if user.organization_id:
+        res = await db.execute(
+            select(WorkspaceSetting.appearance_config).where(
+                WorkspaceSetting.organization_id == user.organization_id
+            )
+        )
+        ws_appearance_config = res.scalar_one_or_none()
+    return resolve_effective_appearance(user, ws_appearance_config)
+
+
+@router.get("/me/appearance")
+async def get_my_appearance_preferences(
+    current_user: User = Depends(get_current_active_user),
+    db: AsyncSession = Depends(get_db),
+) -> Dict[str, Any]:
+    """Retrieve personal appearance preferences for the authenticated user."""
+    return await _resolve_user_appearance_payload(current_user, db)
+
+
+@router.patch("/me/appearance")
+async def update_my_appearance_preferences(
+    payload: UserAppearanceUpdate,
+    current_user: User = Depends(get_current_active_user),
+    db: AsyncSession = Depends(get_db),
+) -> Dict[str, Any]:
+    """Persist personal appearance preferences for the authenticated user only."""
+    patch = payload.model_dump(exclude_unset=True)
+    updated = merge_user_appearance(current_user, patch)
+    await db.commit()
+    await db.refresh(current_user)
+    return {**updated, "source": "personal"}
+
+
+@router.get("/{user_id}/appearance")
+async def get_user_appearance_by_id(
+    user_id: str,
+    current_user: User = Depends(get_current_active_user),
+    db: AsyncSession = Depends(get_db),
+) -> Dict[str, Any]:
+    """Retrieve appearance preferences for own user ID only."""
+    if user_id != current_user.id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You are not authorized to view another user's personal appearance preferences.",
+        )
+    return await _resolve_user_appearance_payload(current_user, db)
+
+
+@router.patch("/{user_id}/appearance")
+async def update_user_appearance_by_id(
+    user_id: str,
+    payload: UserAppearanceUpdate,
+    current_user: User = Depends(get_current_active_user),
+    db: AsyncSession = Depends(get_db),
+) -> Dict[str, Any]:
+    """Persist appearance preferences for own user ID only."""
+    if user_id != current_user.id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You are not authorized to modify another user's personal appearance preferences.",
+        )
+    patch = payload.model_dump(exclude_unset=True)
+    updated = merge_user_appearance(current_user, patch)
+    await db.commit()
+    await db.refresh(current_user)
+    return {**updated, "source": "personal"}
+
+
 @router.post("/change-password")
 async def change_password(
     payload: UserChangePassword,
@@ -596,6 +662,42 @@ async def change_password(
     return {"success": True, "message": "Password credentials updated successfully"}
 
 
+async def _verify_caller_org_admin_or_owner(current_user: User, db: AsyncSession) -> tuple[str, str]:
+    """
+    Verify caller belongs to an active organization and holds Owner or Admin authority
+    via active Membership (never falling back to stale User.role when membership is suspended).
+    """
+    org_id = current_user.organization_id
+    if not org_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={"code": "organization_required", "message": "User has no associated organization workspace."},
+        )
+
+    auth_ctx = await resolve_user_membership_context(
+        current_user,
+        db=db,
+        target_org_id=org_id,
+        check_pending_invite=True,
+    )
+    if not auth_ctx.authorized:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "code": auth_ctx.reason_code or "membership_suspended",
+                "message": auth_ctx.reason_message or "Your organization membership is suspended or inactive.",
+            },
+        )
+    caller_role = auth_ctx.role or "member"
+
+    if caller_role not in ("owner", "admin"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Operation requires Owner or Administrator permissions in this organization.",
+        )
+    return org_id, caller_role
+
+
 @router.post("/invite")
 async def invite_member(
     payload: UserInviteRequest,
@@ -607,9 +709,26 @@ async def invite_member(
     Protected by RBAC: only owner and admin can invite members.
     Generates single-use cryptographically secure invitation token and sets tenant organization.
     """
+    org_id, caller_role = await _verify_caller_org_admin_or_owner(current_user, db)
+    invite_role = (payload.role or "member").strip().lower()
+    allowed_invite_roles = {
+        "owner", "admin", "manager", "lead", "member", "viewer",
+        "employee", "developer", "project_manager",
+    }
+    if invite_role not in allowed_invite_roles:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Invalid invitation role '{payload.role}'.",
+        )
+    if invite_role == "owner" and caller_role != "owner":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only workspace owners can invite members with the Owner role.",
+        )
+
     email_clean = str(payload.email).lower().strip()
     u_res = await db.execute(
-        select(User).where(User.email == email_clean, User.organization_id == current_user.organization_id)
+        select(User).where(User.email == email_clean, User.organization_id == org_id)
     )
     existing_user = u_res.scalars().first()
 
@@ -620,8 +739,8 @@ async def invite_member(
     # Record secure invitation in database
     invitation = UserInvitation(
         email=email_clean,
-        organization_id=current_user.organization_id,
-        role=payload.role.lower(),
+        organization_id=org_id,
+        role=invite_role,
         token=invitation_token,
         invited_by_id=current_user.id,
         status="pending",
@@ -638,11 +757,11 @@ async def invite_member(
             email=email_clean,
             hashed_password=get_password_hash(temp_random_secret),
             full_name=derived_name,
-            role=payload.role.lower(),
+            role=invite_role,
             department="Engineering",
             is_active=True,
             email_verified=False,
-            organization_id=current_user.organization_id,
+            organization_id=org_id,
             created_at=now,
         )
         db.add(new_user)
@@ -729,11 +848,11 @@ async def get_organization_team_members(
         if u.id not in users_by_id:
             users_by_id[u.id] = u
 
-    # 3. Create user list reflecting active membership role
+    # 3. Create user list reflecting active membership role (normalized for API without mutating DB)
     result_users = []
     for uid, u in users_by_id.items():
-        if uid in membership_roles:
-            u.role = membership_roles[uid]
+        effective_role = normalize_org_role(membership_roles.get(uid) or u.role)
+        set_committed_value(u, "role", effective_role)
         result_users.append(u)
 
     # 4. Department filter
@@ -1037,37 +1156,46 @@ async def get_user_member_detail(
     if not user:
         raise HTTPException(status_code=404, detail="User not found in this organization")
 
-    # Fetch assigned tickets scoped to current user's organization
+    accessible_project_ids = await get_accessible_project_ids(
+        db,
+        current_user,
+        organization_id=current_user.organization_id,
+    )
+
+    # Fetch assigned tickets scoped to caller's accessible projects in the organization
     tk_res = await db.execute(
         select(Ticket)
         .join(Project, Ticket.project_id == Project.id)
         .where(
             Ticket.assignee_id == user_id,
-            Project.organization_id == current_user.organization_id
+            Project.organization_id == current_user.organization_id,
+            Ticket.project_id.in_(accessible_project_ids),
         )
         .order_by(Ticket.updated_at.desc())
     )
     all_tickets = tk_res.scalars().all()
 
-    # Fetch assigned tasks scoped to current user's organization
+    # Fetch assigned tasks scoped to caller's accessible projects in the organization
     ts_res = await db.execute(
         select(Task)
         .where(
             Task.assignee_id == user_id,
-            Task.organization_id == current_user.organization_id
+            Task.organization_id == current_user.organization_id,
+            or_(Task.project_id.is_(None), Task.project_id.in_(accessible_project_ids)),
         )
         .order_by(Task.created_at.desc())
     )
     all_tasks = ts_res.scalars().all()
 
-    # Fetch project memberships
+    # Fetch project memberships scoped to caller's accessible projects
     pm_res = await db.execute(
         select(ProjectMember)
         .join(Project, ProjectMember.project_id == Project.id)
         .options(selectinload(ProjectMember.project))
         .where(
             ProjectMember.user_id == user_id,
-            Project.organization_id == current_user.organization_id
+            Project.organization_id == current_user.organization_id,
+            ProjectMember.project_id.in_(accessible_project_ids),
         )
     )
     memberships = pm_res.scalars().all()
@@ -1137,6 +1265,7 @@ async def get_user_member_detail(
         "last_active": user.last_active_at.isoformat() if user.last_active_at else None,
         "last_active_at": user.last_active_at.isoformat() if user.last_active_at else None,
         "on_call_role": user.on_call_role,
+        "bio": extract_user_bio(user),
         "workload_percentage": workload_val,
         "workload": {
             "percentage": workload_val,
@@ -1191,30 +1320,32 @@ async def update_member_role(
 ):
     """
     Update a team member's role with strict RBAC rules:
-    - Caller must be 'owner' or 'admin'.
-    - Self-escalation is blocked (admin cannot promote themselves to owner, nor change their own role to owner).
-    - Only an 'owner' can assign the 'owner' role.
+    - Caller must have an active Owner or Admin membership in the organization.
+    - Target user must belong actively to the same organization.
+    - Self-escalation is blocked (admin cannot change their own role or promote themselves).
+    - Only an 'owner' can assign the 'owner' role or modify an existing owner's role.
     - Demoting the last active owner of the organization is strictly forbidden.
-    - An audit activity log entry is written.
+    - An AuditLog record is written and a workspace WebSocket event is broadcast.
     """
+    org_id, caller_role = await _verify_caller_org_admin_or_owner(current_user, db)
+
     new_role = (payload.role or "").strip().lower()
-    valid_roles = {"owner", "admin", "manager", "lead", "developer", "member", "viewer", "employee"}
+    valid_roles = {"owner", "admin", "manager", "lead", "developer", "member", "viewer", "employee", "project_manager"}
     if new_role not in valid_roles:
         raise HTTPException(
             status_code=400,
             detail=f"Invalid role '{payload.role}'. Must be one of: {', '.join(sorted(valid_roles))}"
         )
 
-    # Fetch target user in same organization (via active membership or users.organization_id)
+    # Fetch target user in same organization (via Membership or legacy User.organization_id)
     u_res = await db.execute(
         select(User).where(
             User.id == user_id,
             or_(
-                User.organization_id == current_user.organization_id,
+                User.organization_id == org_id,
                 User.id.in_(
                     select(Membership.user_id).where(
-                        Membership.organization_id == current_user.organization_id,
-                        Membership.status == "active"
+                        Membership.organization_id == org_id,
                     )
                 )
             )
@@ -1224,62 +1355,104 @@ async def update_member_role(
     if not target_user:
         raise HTTPException(status_code=404, detail="User not found in this organization")
 
-    caller_role = (current_user.role or "").lower()
+    # Verify target membership status in this organization
+    m_all_res = await db.execute(
+        select(Membership).where(
+            Membership.user_id == target_user.id,
+            Membership.organization_id == org_id,
+        )
+    )
+    target_memberships = m_all_res.scalars().all()
+    if target_memberships:
+        target_membership = next((m for m in target_memberships if m.status == "active"), None)
+        if not target_membership:
+            raise HTTPException(
+                status_code=400,
+                detail="Cannot update role for a suspended or inactive organization membership.",
+            )
+        old_role = (target_membership.role or "member").strip().lower()
+    else:
+        if target_user.organization_id != org_id:
+            raise HTTPException(status_code=404, detail="User not found in this organization")
+        target_membership = None
+        old_role = (target_user.role or "member").strip().lower()
 
-    # Disallow non-owners from promoting anyone to owner
+    if not target_user.is_active:
+        raise HTTPException(
+            status_code=400,
+            detail="Cannot update role for an inactive user account.",
+        )
+
+    # Disallow non-owners from promoting anyone to owner or modifying an existing owner's role
     if new_role == "owner" and caller_role != "owner":
         raise HTTPException(status_code=403, detail="Only workspace owners can promote members to owner")
+
+    if old_role == "owner" and caller_role != "owner":
+        raise HTTPException(status_code=403, detail="Only workspace owners can modify an owner's role")
 
     # Disallow self-escalation / self role changes by admin
     if current_user.id == target_user.id and caller_role != "owner":
         raise HTTPException(status_code=403, detail="Self-escalation of roles is forbidden")
 
-    # Check effective old role in organization
-    m_check = await db.execute(
-        select(Membership).where(
-            Membership.user_id == target_user.id,
-            Membership.organization_id == current_user.organization_id,
-            Membership.status == "active"
-        )
-    )
-    target_membership = m_check.scalars().first()
-    old_role = (target_membership.role if target_membership else target_user.role or "").lower()
-
-    # Prevent demoting the last owner
+    # Prevent demoting the last owner (lock active owner memberships to guard against concurrent races)
     if old_role == "owner" and new_role != "owner":
-        owner_count_res = await db.execute(
-            select(func.count(Membership.id)).where(
-                Membership.organization_id == current_user.organization_id,
+        other_owner_mem_res = await db.execute(
+            select(Membership.id)
+            .where(
+                Membership.organization_id == org_id,
                 Membership.role == "owner",
-                Membership.status == "active"
+                Membership.status == "active",
+                Membership.user_id != target_user.id,
             )
+            .with_for_update()
         )
-        owner_count = owner_count_res.scalar() or 0
-        if owner_count <= 1:
-            u_owner_res = await db.execute(
-                select(func.count(User.id)).where(
-                    User.organization_id == current_user.organization_id,
+        other_active_owners = other_owner_mem_res.scalars().all()
+        if len(other_active_owners) == 0:
+            # Also check legacy owners without Membership rows excluding target_user
+            other_legacy_res = await db.execute(
+                select(User.id).where(
+                    User.organization_id == org_id,
                     User.role == "owner",
-                    User.is_active.is_(True)
+                    User.is_active.is_(True),
+                    User.id != target_user.id,
+                    ~User.id.in_(
+                        select(Membership.user_id).where(Membership.organization_id == org_id)
+                    ),
                 )
             )
-            u_count = u_owner_res.scalar() or 0
-            if max(owner_count, u_count) <= 1:
+            if len(other_legacy_res.scalars().all()) == 0:
                 raise HTTPException(status_code=400, detail="Cannot demote the last organization owner")
 
-    target_user.role = new_role
     if target_membership:
         target_membership.role = new_role
+    if target_user.organization_id == org_id:
+        target_user.role = new_role
+
+    now = datetime.now(timezone.utc)
 
     # Audit logging
     logger.info(
-        "AUDIT: Member role changed. Target user: %s, Old role: %s, New role: %s, Actor: %s (%s)",
-        target_user.id, old_role, new_role, current_user.id, current_user.email
+        "AUDIT: Member role changed. Target user: %s, Org: %s, Old role: %s, New role: %s, Actor: %s (%s)",
+        target_user.id, org_id, old_role, new_role, current_user.id, current_user.email
+    )
+
+    db.add(
+        AuditLog(
+            id=f"aud_{uuid.uuid4().hex[:8]}",
+            organization_id=org_id,
+            actor_id=current_user.id,
+            action="member_role_updated",
+            details=(
+                f"Role changed for {target_user.full_name} ({target_user.email}) "
+                f"from '{old_role}' to '{new_role}'"
+            ),
+            created_at=now,
+        )
     )
 
     # If there is a project in the organization, record ProjectActivity
     p_res = await db.execute(
-        select(Project.id).where(Project.organization_id == current_user.organization_id).limit(1)
+        select(Project.id).where(Project.organization_id == org_id).limit(1)
     )
     proj_id = p_res.scalars().first()
     if proj_id:
@@ -1298,13 +1471,27 @@ async def update_member_role(
     await db.commit()
     await db.refresh(target_user)
 
+    await ws_manager.broadcast(
+        org_id,
+        "member_role_updated",
+        {
+            "user_id": target_user.id,
+            "old_role": old_role,
+            "new_role": new_role,
+            "actor_id": current_user.id,
+            "updated_at": now.isoformat(),
+        },
+    )
+
     return {
         "success": True,
         "message": f"Updated role to {new_role}",
+        "previous_role": old_role,
+        "updated_role": new_role,
         "user": {
             "id": target_user.id,
             "full_name": target_user.full_name,
             "email": target_user.email,
-            "role": target_user.role,
+            "role": new_role,
         }
     }

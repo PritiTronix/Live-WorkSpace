@@ -1,8 +1,19 @@
-import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
+import React, { useState, useEffect, useCallback, useMemo, useRef, useContext } from 'react';
 import { useParams, useNavigate, Link } from 'react-router-dom';
+import { AuthContext } from '../../../context/AuthContext';
 import { ticketsService, createTicketsWebSocket } from '../../../services/ticketsService';
 import { authService, resolveApiUrl } from '../../../services/api';
 import { STATUS_CONFIG, SEVERITY_CONFIG, TICKET_STATUSES, TICKET_SEVERITIES } from '../constants/ticketConstants';
+import {
+  isOrganizationOwner,
+  getUserRoleInTicketOrg,
+  getVerifyCloseActionState,
+  getTicketGovernanceActionState,
+  canUserEditTicket,
+  canUserChangeTicketSeverity,
+  getValidStatusTransitions,
+} from '../utils/ticketPermissions';
+import { isEffectiveProjectViewer } from '../../roles-permissions/constants/roleDefinitions';
 import { TicketCommentBox } from '../components/TicketCommentBox';
 import { TicketCommentFeed } from '../components/TicketCommentFeed';
 import { TicketAttachmentsCard } from '../components/TicketAttachmentsCard';
@@ -11,7 +22,25 @@ import { PassOrReassignModal } from '../components/PassOrReassignModal';
 import { HoldTicketModal } from '../components/HoldTicketModal';
 import { CloseTicketModal } from '../components/CloseTicketModal';
 import { ReopenTicketModal } from '../components/ReopenTicketModal';
+import { EditTicketModal } from '../components/EditTicketModal';
+import { StatusChangeModal } from '../components/StatusChangeModal';
+import { SeverityChangeModal } from '../components/SeverityChangeModal';
+import { ReassignTicketModal } from '../components/ReassignTicketModal';
 import { RelatedTaskCard } from '../components/RelatedTaskCard';
+import { Modal } from '../../../components/common/Modal';
+import { RcaFormModal } from '../../rca/components/RcaFormModal';
+import { canUserEditRca, getRcaStatusMeta } from '../../rca/utils/rcaPermissions';
+import { SlaDetailBar, SlaTimerPill, SlaAlertBanner, SlaAlertDetailModal, getEffectiveSlaSnapshot } from '../../sla';
+
+const formatAwaitingDuration = (totalSeconds) => {
+  const secs = Math.max(0, Math.floor(Number(totalSeconds) || 0));
+  const hrs = Math.floor(secs / 3600);
+  const mins = Math.floor((secs % 3600) / 60);
+  const remSecs = secs % 60;
+  if (hrs > 0) return `${hrs}h ${String(mins).padStart(2, '0')}m`;
+  if (mins > 0) return `${mins}m ${String(remSecs).padStart(2, '0')}s`;
+  return `${remSecs}s`;
+};
 
 export const TicketDetailsPage = () => {
   const { id } = useParams();
@@ -21,25 +50,37 @@ export const TicketDetailsPage = () => {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
 
-  // Status & Severity menu toggles
+  // Status & Modal toggles
   const [isActionMenuOpen, setIsActionMenuOpen] = useState(false);
-  const [isSeverityMenuOpen, setIsSeverityMenuOpen] = useState(false);
   const [isEditingTitle, setIsEditingTitle] = useState(false);
   const [titleInput, setTitleInput] = useState('');
 
   // Modals state
+  const [isEditModalOpen, setIsEditModalOpen] = useState(false);
+  const [isStatusModalOpen, setIsStatusModalOpen] = useState(false);
+  const [isSeverityModalOpen, setIsSeverityModalOpen] = useState(false);
   const [isPassModalOpen, setIsPassModalOpen] = useState(false);
   const [isReassignModalOpen, setIsReassignModalOpen] = useState(false);
   const [isHoldModalOpen, setIsHoldModalOpen] = useState(false);
   const [isCloseModalOpen, setIsCloseModalOpen] = useState(false);
   const [isVerifyCloseModalOpen, setIsVerifyCloseModalOpen] = useState(false);
   const [isReopenModalOpen, setIsReopenModalOpen] = useState(false);
+  const [isRcaModalOpen, setIsRcaModalOpen] = useState(false);
+  const [editingTicketRca, setEditingTicketRca] = useState(null);
+  const [isDeclineModalOpen, setIsDeclineModalOpen] = useState(false);
+  const [declineReason, setDeclineReason] = useState('');
+  const [declineSubmitting, setDeclineSubmitting] = useState(false);
+  const [declineError, setDeclineError] = useState(null);
+  const [showSlaInspectModal, setShowSlaInspectModal] = useState(false);
+  const [slaBannerDismissed, setSlaBannerDismissed] = useState(false);
+  const [nowTick, setNowTick] = useState(() => Date.now());
   const [actionError, setActionError] = useState(null);
   const [isAccepting, setIsAccepting] = useState(false);
 
   const actionMenuRef = useRef(null);
-  const severityMenuRef = useRef(null);
   const isAcceptingRef = useRef(false);
+  const ticketRef = useRef(null);
+  ticketRef.current = ticket;
 
   // Fetch Ticket Data
   const fetchTicket = useCallback(async (isInitial = false) => {
@@ -69,14 +110,10 @@ export const TicketDetailsPage = () => {
       if (actionMenuRef.current && !actionMenuRef.current.contains(e.target)) {
         setIsActionMenuOpen(false);
       }
-      if (severityMenuRef.current && !severityMenuRef.current.contains(e.target)) {
-        setIsSeverityMenuOpen(false);
-      }
     };
     const handleKeyDown = (e) => {
       if (e.key === 'Escape') {
         setIsActionMenuOpen(false);
-        setIsSeverityMenuOpen(false);
       }
     };
     document.addEventListener('mousedown', handleClickOutside);
@@ -87,7 +124,7 @@ export const TicketDetailsPage = () => {
     };
   }, []);
 
-  // WebSocket Live Updates
+  // WebSocket & Local Event Live Updates (Ticket, Linked Task, Project Rename, RCA)
   useEffect(() => {
     const wsFn = createTicketsWebSocket || ticketsService?.createTicketsWebSocket;
     let cleanup = null;
@@ -95,36 +132,104 @@ export const TicketDetailsPage = () => {
       const user = authService.getCurrentUserSync();
       const orgId = user?.organization_id || localStorage.getItem('organization_id') || localStorage.getItem('active_workspace_id') || '';
       cleanup = wsFn(orgId, (event) => {
-        const eventType = event?.type || event?.event;
+        const eventType = (event?.type || event?.event || '').toLowerCase();
         const eventTicketId =
           event?.ticket_id ||
           event?.ticket?.id ||
           event?.data?.ticket_id ||
           event?.data?.ticket?.id ||
           event?.data?.id;
-        const relevantEvents = [
+        const eventTaskId =
+          event?.task_id ||
+          event?.task?.id ||
+          event?.data?.task_id ||
+          event?.data?.task?.id;
+        const eventProjectId =
+          event?.project_id ||
+          event?.project?.id ||
+          event?.data?.project_id ||
+          event?.data?.project?.id;
+
+        const currentTicket = ticketRef.current;
+        const relevantTicketEvents = [
           'ticket_updated',
           'ticket_status_changed',
+          'ticket_severity_changed',
           'ticket_attachment_changed',
           'attachment_added',
           'attachment_deleted',
           'ticket_handoff',
+          'ticket_assigned',
+          'ticket_accepted',
+          'ticket_declined',
+          'ticket_ack_overdue',
           'ticket_comment_added',
           'comment_added',
+          'rca_updated',
         ];
-        if (relevantEvents.includes(eventType) && eventTicketId === id) {
+        if (relevantTicketEvents.includes(eventType) && eventTicketId === id) {
           if (event?.data?.ticket && event.data.ticket.id === id) {
-            setTicket(event.data.ticket);
+            setTicket((prev) => ({
+              ...event.data.ticket,
+              can_verify_close:
+                typeof event.data.ticket.can_verify_close === 'boolean'
+                  ? event.data.ticket.can_verify_close
+                  : prev?.can_verify_close,
+              can_manage_ticket:
+                typeof event.data.ticket.can_manage_ticket === 'boolean'
+                  ? event.data.ticket.can_manage_ticket
+                  : prev?.can_manage_ticket,
+            }));
           }
+          fetchTicket();
+          return;
+        }
+
+        if (
+          ['task_updated', 'task_status_changed', 'task_deleted'].includes(eventType) &&
+          currentTicket?.task_id &&
+          eventTaskId === currentTicket.task_id
+        ) {
+          fetchTicket();
+          return;
+        }
+
+        if (
+          eventType === 'project_updated' &&
+          eventProjectId &&
+          (eventProjectId === currentTicket?.project_id || eventProjectId === currentTicket?.task?.project_id)
+        ) {
           fetchTicket();
         }
       });
     }
+
+    const handleLocalTaskUpdate = (e) => {
+      const changedTaskId = e?.detail?.id || e?.detail?.task_id;
+      if (ticketRef.current?.task_id && (!changedTaskId || changedTaskId === ticketRef.current.task_id)) {
+        fetchTicket();
+      }
+    };
+    window.addEventListener('task-updated', handleLocalTaskUpdate);
+    window.addEventListener('task-deleted', handleLocalTaskUpdate);
+
     return () => {
+      window.removeEventListener('task-updated', handleLocalTaskUpdate);
+      window.removeEventListener('task-deleted', handleLocalTaskUpdate);
       if (typeof cleanup === 'function') cleanup();
       else if (cleanup && typeof cleanup.close === 'function') cleanup.close();
     };
   }, [id, fetchTicket]);
+
+  // Running clock for pending acknowledgment banner
+  useEffect(() => {
+    if ((ticket?.ack_status || '').toLowerCase() !== 'pending') return undefined;
+    setNowTick(Date.now());
+    const timer = setInterval(() => {
+      setNowTick(Date.now());
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [ticket?.ack_status, ticket?.assigned_at]);
 
   // Action: Accept Ticket
   const handleAcceptTicket = async () => {
@@ -163,6 +268,47 @@ export const TicketDetailsPage = () => {
     }
   };
 
+  // Action: Decline Pending Handover / Assignment
+  const handleOpenDeclineModal = () => {
+    setDeclineReason('');
+    setDeclineError(null);
+    setIsDeclineModalOpen(true);
+  };
+
+  const handleDeclineSubmit = async (e) => {
+    e.preventDefault();
+    const trimmed = declineReason.trim();
+    if (trimmed.length < 3 || trimmed.length > 300) {
+      setDeclineError('Decline reason must be between 3 and 300 characters.');
+      return;
+    }
+    setDeclineSubmitting(true);
+    setDeclineError(null);
+    setActionError(null);
+    try {
+      const updated = await ticketsService.declineTicket(id, {
+        reason: trimmed,
+        version: ticket?.version ?? 0,
+      });
+      setTicket(updated);
+      setIsDeclineModalOpen(false);
+      setDeclineReason('');
+      await fetchTicket();
+    } catch (err) {
+      console.error('Decline ticket error:', err);
+      const errMsg =
+        err.response?.data?.error?.message ||
+        err.response?.data?.detail?.message ||
+        err.response?.data?.detail ||
+        err.message ||
+        'Failed to decline ticket.';
+      setDeclineError(typeof errMsg === 'string' ? errMsg : 'Failed to decline ticket.');
+      await fetchTicket();
+    } finally {
+      setDeclineSubmitting(false);
+    }
+  };
+
   // Action: Resume Ticket
   const handleResumeTicket = async () => {
     setIsActionMenuOpen(false);
@@ -181,20 +327,6 @@ export const TicketDetailsPage = () => {
         err.message ||
         'Failed to resume ticket.';
       setActionError(errMsg);
-      fetchTicket();
-    }
-  };
-
-  // Update Severity
-  const handleSeverityChange = async (newSeverity) => {
-    setIsSeverityMenuOpen(false);
-    if (!ticket || ticket.severity === newSeverity) return;
-    try {
-      setTicket(prev => ({ ...prev, severity: newSeverity }));
-      await ticketsService.updateTicket(id, { severity: newSeverity });
-      fetchTicket();
-    } catch (err) {
-      console.error('Failed to update severity:', err);
       fetchTicket();
     }
   };
@@ -226,23 +358,51 @@ export const TicketDetailsPage = () => {
   }, [ticket]);
 
   // Current user context
-  const currentUser = authService.getCurrentUserSync();
+  const authContext = useContext(AuthContext);
+  const currentUser = authContext?.user || authService.getCurrentUserSync();
   const currentUserId = currentUser?.id;
-  const isOwner =
-    currentUser?.role?.toLowerCase() === 'owner' ||
-    currentUser?.is_owner === true ||
-    ticket?.project?.organization?.owner_id === currentUserId;
+  const isOwner = isOrganizationOwner(currentUser, ticket);
 
   const currentStatus = (ticket?.status || 'open').toLowerCase();
   const isAssignee = ticket?.assignee_id === currentUserId;
   const isUnassigned = !ticket?.assignee_id;
-  const canEditTicket = Boolean(
-    currentUser && (
-      isOwner ||
-      currentUser?.role?.toLowerCase() === 'admin' ||
-      isAssignee ||
-      ticket?.reporter_id === currentUserId
-    )
+  const ackStatus = (ticket?.ack_status || 'accepted').toLowerCase();
+  const ackIsPending =
+    ackStatus === 'pending' &&
+    Boolean(ticket?.assignee_id) &&
+    !['resolved', 'closed'].includes(currentStatus);
+
+  const awaitingSecondsLive = useMemo(() => {
+    if (!ackIsPending) return 0;
+    if (ticket?.assigned_at) {
+      const startedMs = new Date(ticket.assigned_at).getTime();
+      if (!Number.isNaN(startedMs)) {
+        return Math.max(0, Math.floor((nowTick - startedMs) / 1000));
+      }
+    }
+    return ticket?.awaiting_seconds ?? 0;
+  }, [ackIsPending, ticket?.assigned_at, ticket?.awaiting_seconds, nowTick]);
+
+  const ackIsOverdue = Boolean(
+    ackIsPending &&
+      (ticket?.is_overdue ||
+        (ticket?.ack_limit_minutes != null && awaitingSecondsLive >= ticket.ack_limit_minutes * 60))
+  );
+
+  const assignedSinceLabel = useMemo(() => {
+    if (!ticket?.assigned_at) return '';
+    return new Date(ticket.assigned_at).toLocaleString([], {
+      month: 'short',
+      day: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+  }, [ticket?.assigned_at]);
+  const canEditTicket = canUserEditTicket(currentUser, ticket);
+  const canChangeSeverity = canUserChangeTicketSeverity(currentUser, ticket);
+  const validStatusTransitions = useMemo(
+    () => getValidStatusTransitions(currentUser, ticket),
+    [currentUser, ticket]
   );
 
   // Latest handoff determination
@@ -278,9 +438,17 @@ export const TicketDetailsPage = () => {
       acceptDisabledReason = `Passed to ${ticket?.assignee?.full_name || 'another colleague'}. Only the recipient can accept this ticket.`;
     }
   } else if (currentStatus === 'in_progress' || currentStatus === 'wip') {
-    acceptDisabledReason = 'Ticket is already in progress.';
+    if (ackIsPending && isAssignee) {
+      acceptEnabled = true;
+    } else {
+      acceptDisabledReason = 'Ticket is already in progress.';
+    }
   } else if (currentStatus === 'on_hold') {
-    acceptDisabledReason = 'Ticket is currently on hold. Resume work to proceed.';
+    if (ackIsPending && isAssignee) {
+      acceptEnabled = true;
+    } else {
+      acceptDisabledReason = 'Ticket is currently on hold. Resume work to proceed.';
+    }
   } else if (currentStatus === 'closed') {
     acceptDisabledReason = 'Closed tickets cannot be accepted.';
   } else if (currentStatus === 'resolved') {
@@ -350,52 +518,22 @@ export const TicketDetailsPage = () => {
     resumeDisabledReason = 'Resolved tickets cannot be resumed.';
   }
 
-  // 5. Verify & close (Owner only, shown only when passed to owner or held by owner in progress)
-  const isVerifyCloseEligible =
-    isOwner &&
-    ((currentStatus === 'passed' && (isAssignee || isHandoffRecipient)) ||
-      (currentStatus === 'in_progress' || currentStatus === 'wip'));
+  // 5 & 6. Verify & close / Close ticket (Owner, Manager, and Team Lead within authorized scope)
+  const {
+    canVerifyOrClose,
+    isVerifyCloseEligible,
+    closeEnabled,
+    closeDisabledReason,
+  } = getVerifyCloseActionState(currentUser, ticket, { isHandoffRecipient });
 
-  // 6. Close ticket (Owner only, shown when not eligible for Verify & close)
-  let closeEnabled = false;
-  let closeDisabledReason = '';
-  if (!isOwner) {
-    closeDisabledReason = 'Only the organization owner can close tickets.';
-  } else if (currentStatus === 'closed') {
-    closeDisabledReason = 'Ticket is already closed.';
-  } else if (currentStatus === 'resolved') {
-    closeEnabled = true; // Legacy resolved tickets can be closed by owner
-  } else if (currentStatus === 'open') {
-    closeDisabledReason =
-      'Cannot close an open ticket. Ticket must be in progress or passed to the owner before closing.';
-  } else if (!isVerifyCloseEligible) {
-    closeDisabledReason =
-      'Owner can only close a ticket when it is passed to you or in progress.';
-  } else {
-    closeEnabled = true;
-  }
-
-  // 7. Reopen (Owner only)
-  let reopenEnabled = false;
-  let reopenDisabledReason = '';
-  if (!isOwner) {
-    reopenDisabledReason = 'Only the organization owner can reopen tickets.';
-  } else if (currentStatus === 'closed' || currentStatus === 'resolved') {
-    reopenEnabled = true;
-  } else {
-    reopenDisabledReason = 'Only closed or resolved tickets can be reopened.';
-  }
-
-  // 8. Reassign (Owner only, any ticket that is not closed)
-  let reassignEnabled = false;
-  let reassignDisabledReason = '';
-  if (!isOwner) {
-    reassignDisabledReason = 'Only organization owners can directly reassign tickets.';
-  } else if (currentStatus === 'closed') {
-    reassignDisabledReason = 'Cannot reassign a closed ticket. Reopen it first.';
-  } else {
-    reassignEnabled = true;
-  }
+  // 7 & 8. Ticket-level Governance (Owner, or Manager / Team Lead who created the ticket)
+  const {
+    canGovern: canGovernTicket,
+    reopenEnabled,
+    reopenDisabledReason,
+    reassignEnabled,
+    reassignDisabledReason,
+  } = getTicketGovernanceActionState(currentUser, ticket);
 
   // Helper to render action items with accessible tooltip
   const renderActionItem = ({
@@ -484,53 +622,167 @@ export const TicketDetailsPage = () => {
     ? `Passed to ${ticket.assignee?.full_name || ticket.assignee?.email || 'colleague'}`
     : (statusInfo.label || ticket.status);
 
+  const ticketProjectId = ticket.project?.id || ticket.project_id || null;
+  const ticketProjectName = ticket.project?.name || ticket.project?.title || null;
+  const rcaRecord = ticket.rca_record || null;
+  const rcaTrigger = rcaRecord?.root_cause || ticket.rca_trigger || null;
+  const rcaMitigation = rcaRecord?.immediate_mitigation || ticket.rca_mitigation || null;
+  const rcaActionItems =
+    (Array.isArray(rcaRecord?.preventative_actions) && rcaRecord.preventative_actions.length > 0
+      ? rcaRecord.preventative_actions.join('; ')
+      : null) ||
+    ticket.rca_action_items ||
+    null;
+  const hasRcaData = Boolean(rcaRecord || rcaTrigger || rcaMitigation || rcaActionItems);
+  const rcaStatusLabel = rcaRecord?.status
+    ? rcaRecord.status.replace(/_/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase())
+    : hasRcaData
+    ? 'Recorded'
+    : 'Not Recorded';
+
+  const slaSnapshot = useMemo(() => getEffectiveSlaSnapshot(ticket), [ticket]);
+  const showSlaAlertBanner = Boolean(
+    ticket &&
+      !slaBannerDismissed &&
+      (slaSnapshot.isBreached || slaSnapshot.isApproaching)
+  );
+  const ticketAlertObj = showSlaAlertBanner
+    ? {
+        id: `${slaSnapshot.isBreached ? 'sla_breach' : 'sla_warning'}:${ticket.id}`,
+        alert_type: slaSnapshot.isBreached ? 'sla_breach' : 'sla_warning',
+        ticket_id: ticket.id,
+        ticket_number: ticket.ticket_number,
+        title: ticket.title,
+        severity: ticket.severity,
+        status: ticket.status,
+        project_id: ticket.project_id,
+        project_name: ticketProjectName,
+        project_key: ticket.project?.key,
+        assignee_name: ticket.assignee?.full_name || ticket.assignee?.email || null,
+        deadline: slaSnapshot.resolutionDeadline,
+        remaining_seconds: slaSnapshot.remainingSeconds,
+        overrun_seconds: slaSnapshot.overrunSeconds,
+        overrun_duration: ticket.sla_summary?.overrun_duration || ticket.overrun_duration,
+        elapsed_pct: slaSnapshot.elapsedPct,
+        message: slaSnapshot.isBreached
+          ? `Resolution timeline for ${ticket.ticket_number} exceeded its target deadline.`
+          : `${ticket.ticket_number} is approaching its resolution SLA deadline.`,
+        target_route: `/workspace/tickets/${ticket.id}`,
+        sla_summary: ticket.sla_summary,
+      }
+    : null;
+
   return (
     <div className="flex flex-col w-full min-h-screen bg-canvas-main pb-space-2xl">
-      {/* SLA Breach Ambient Warning Banner */}
-      {isBreached && (
-        <div className="relative overflow-hidden bg-gradient-to-r from-error/15 via-error/10 to-surface-container-high px-space-lg py-space-sm flex flex-wrap items-center justify-between gap-space-md shadow-sm border-b border-severity-blocker/20">
-          <div className="flex items-center gap-space-sm min-w-0">
-            <div className="w-8 h-8 rounded-lg bg-severity-blocker text-on-error flex items-center justify-center shrink-0 animate-pulse">
-              <span className="material-symbols-outlined text-lg">crisis_alert</span>
-            </div>
-            <div className="flex flex-col sm:flex-row sm:items-center gap-1 sm:gap-3">
-              <div className="flex items-center gap-1.5">
-                <span className="font-label-md text-label-md text-severity-blocker uppercase tracking-wider font-bold">
-                  SLA Target Breached
-                </span>
-                <span className="font-mono font-label-md text-label-md px-2 py-0.5 rounded-full bg-severity-blocker text-on-error font-bold">
-                  OVERDUE
-                </span>
-              </div>
-              <p className="font-body-sm text-body-sm text-text-secondary truncate">
-                Resolution timeline for incident exceeded target deadline.
-              </p>
-            </div>
-          </div>
-          <div className="flex items-center gap-space-xs shrink-0">
-            <Link
-              to="/workspace/sla"
-              className="h-8 px-3 rounded-lg bg-surface-card hover:bg-canvas-lavender text-text-primary font-label-sm text-label-sm shadow-sm transition-colors flex items-center gap-1.5"
-            >
-              <span>SLA Overview</span>
-              <span className="material-symbols-outlined text-xs">open_in_new</span>
-            </Link>
-            {acceptEnabled && (
-              <button
-                onClick={handleAcceptTicket}
-                disabled={isAccepting}
-                className="h-8 px-3 rounded-lg bg-surface-card hover:bg-canvas-lavender text-text-primary font-label-sm text-label-sm shadow-sm transition-colors flex items-center gap-1.5 disabled:opacity-60 disabled:cursor-not-allowed"
-              >
-                <span className="material-symbols-outlined text-sm text-severity-blocker">notifications_active</span>
-                <span>{isAccepting ? 'Accepting...' : 'Acknowledge & Accept'}</span>
-              </button>
-            )}
-          </div>
+      {/* SLA Warning / Breach Ambient Banner (Prompt 51) */}
+      {ticketAlertObj && (
+        <div className="px-space-lg pt-space-md max-w-7xl w-full mx-auto">
+          <SlaAlertBanner
+            alert={ticketAlertObj}
+            onInspect={() => setShowSlaInspectModal(true)}
+            onDismiss={slaSnapshot.isBreached ? undefined : () => setSlaBannerDismissed(true)}
+          />
         </div>
       )}
 
       {/* Primary Workspace Content */}
       <div className="p-space-lg max-w-7xl w-full mx-auto space-y-space-lg">
+        {/* Pending Acknowledgment Banner */}
+        {ackIsPending && (
+          <div
+            role="status"
+            aria-live="polite"
+            className={`p-4 rounded-xl shadow-sm border flex flex-col sm:flex-row sm:items-center justify-between gap-4 ${
+              ackIsOverdue
+                ? 'bg-severity-blocker/10 border-severity-blocker/30'
+                : 'bg-amber-500/10 border-amber-500/30'
+            }`}
+          >
+            <div className="flex items-start gap-3 min-w-0">
+              <div
+                className={`w-9 h-9 rounded-lg flex items-center justify-center shrink-0 ${
+                  ackIsOverdue
+                    ? 'bg-severity-blocker text-on-error'
+                    : 'bg-amber-500/20 text-amber-700 dark:text-amber-300'
+                }`}
+              >
+                <span className="material-symbols-outlined text-lg">
+                  {ackIsOverdue ? 'schedule' : 'hourglass_top'}
+                </span>
+              </div>
+              <div className="min-w-0">
+                {isAssignee ? (
+                  <>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <p className="font-label-lg text-label-lg font-bold text-text-primary">
+                        Acknowledgment Required
+                      </p>
+                      {ackIsOverdue && (
+                        <span className="px-2 py-0.5 rounded-full bg-severity-blocker text-on-error font-label-sm text-label-sm font-bold uppercase">
+                          Overdue
+                        </span>
+                      )}
+                    </div>
+                    <p className="font-body-sm text-body-sm text-text-secondary mt-0.5">
+                      {ticket.assigner?.full_name || ticket.assigner?.email
+                        ? `Assigned by ${ticket.assigner.full_name || ticket.assigner.email} · `
+                        : ''}
+                      Awaiting for{' '}
+                      <span className="font-mono font-semibold text-text-primary">
+                        {formatAwaitingDuration(awaitingSecondsLive)}
+                      </span>
+                      {ticket.ack_limit_minutes != null ? ` (limit: ${ticket.ack_limit_minutes}m)` : ''}
+                    </p>
+                  </>
+                ) : (
+                  <>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <p className="font-label-lg text-label-lg font-bold text-text-primary">
+                        {assignedSinceLabel
+                          ? `Awaiting acknowledgment since ${assignedSinceLabel}`
+                          : 'Awaiting acknowledgment'}
+                      </p>
+                      {ackIsOverdue && (
+                        <span className="px-2 py-0.5 rounded-full bg-severity-blocker text-on-error font-label-sm text-label-sm font-bold uppercase">
+                          Overdue
+                        </span>
+                      )}
+                    </div>
+                    <p className="font-body-sm text-body-sm text-text-secondary mt-0.5">
+                      Assigned to {ticket.assignee?.full_name || ticket.assignee?.email || 'assignee'} · Elapsed:{' '}
+                      <span className="font-mono font-semibold text-text-primary">
+                        {formatAwaitingDuration(awaitingSecondsLive)}
+                      </span>
+                    </p>
+                  </>
+                )}
+              </div>
+            </div>
+
+            {isAssignee && (
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={handleOpenDeclineModal}
+                  disabled={isAccepting}
+                  className="h-9 px-3.5 rounded-lg border border-severity-blocker/40 bg-surface-card hover:bg-severity-blocker/10 text-severity-blocker font-label-md text-label-md font-semibold transition-colors disabled:opacity-50"
+                >
+                  Decline
+                </button>
+                <button
+                  type="button"
+                  onClick={handleAcceptTicket}
+                  disabled={isAccepting}
+                  className="h-9 px-4 rounded-lg bg-btn-primary hover:bg-btn-primary-hover text-on-primary font-label-md text-label-md font-semibold shadow-sm transition-colors flex items-center gap-1.5 disabled:opacity-60"
+                >
+                  <span className="material-symbols-outlined text-base">check_circle</span>
+                  <span>{isAccepting ? 'Accepting...' : 'Accept'}</span>
+                </button>
+              </div>
+            )}
+          </div>
+        )}
+
         {/* Error Notification Banner (Handles 403 & 409) */}
         {actionError && (
           <div
@@ -584,15 +836,46 @@ export const TicketDetailsPage = () => {
                 <span>{displayStatusLabel}</span>
               </div>
 
-              {ticket.project && (
-                <span className="px-2 py-0.5 rounded-md bg-canvas-lavender text-text-secondary font-label-sm text-label-sm font-medium">
-                  {ticket.project.title || ticket.project.name}
-                </span>
+              {ticketProjectName && (
+                ticketProjectId ? (
+                  <Link
+                    to={`/workspace/projects/${ticketProjectId}/overview`}
+                    className="px-2 py-0.5 rounded-md bg-canvas-lavender text-text-secondary hover:text-primary font-label-sm text-label-sm font-medium transition-colors"
+                  >
+                    {ticketProjectName}
+                  </Link>
+                ) : (
+                  <span className="px-2 py-0.5 rounded-md bg-canvas-lavender text-text-secondary font-label-sm text-label-sm font-medium">
+                    {ticketProjectName}
+                  </span>
+                )
               )}
             </div>
 
             {/* Quick Top Actions */}
-            <div className="flex items-center gap-space-xs relative">
+            <div className="flex flex-wrap items-center gap-space-xs relative">
+              {canEditTicket && (
+                <button
+                  type="button"
+                  onClick={() => setIsEditModalOpen(true)}
+                  className="h-9 px-3.5 rounded-lg bg-canvas-lavender hover:bg-surface-container text-text-primary font-label-md text-label-md flex items-center gap-1.5 transition-colors shadow-sm"
+                >
+                  <span className="material-symbols-outlined text-base">edit</span>
+                  <span>Edit</span>
+                </button>
+              )}
+
+              {validStatusTransitions.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setIsStatusModalOpen(true)}
+                  className="h-9 px-3.5 rounded-lg bg-canvas-lavender hover:bg-surface-container text-text-primary font-label-md text-label-md flex items-center gap-1.5 transition-colors shadow-sm"
+                >
+                  <span className="material-symbols-outlined text-base">published_with_changes</span>
+                  <span>Status</span>
+                </button>
+              )}
+
               {/* Lifecycle Actions Dropdown (Replaces free Change Status dropdown) */}
               <div className="relative inline-block" ref={actionMenuRef}>
                 <button
@@ -662,13 +945,15 @@ export const TicketDetailsPage = () => {
                       onClick: handleResumeTicket,
                     })}
 
-                    {/* Owner Governance Section */}
-                    <div className="px-2.5 pt-2 py-0.5 text-[11px] font-bold text-text-muted uppercase tracking-wider border-t border-border-subtle">
-                      Owner Governance
-                    </div>
+                    {/* Governance Actions Section */}
+                    {(canVerifyOrClose || canGovernTicket) && (
+                      <div className="px-2.5 pt-2 py-0.5 text-[11px] font-bold text-text-muted uppercase tracking-wider border-t border-border-subtle">
+                        Governance Actions
+                      </div>
+                    )}
 
-                    {/* Verify & close (Owner only, shown only when passed to owner or held by owner in progress) */}
-                    {isVerifyCloseEligible &&
+                    {/* Verify & close (Owner, Manager, and Team Lead when eligible) */}
+                    {canVerifyOrClose && isVerifyCloseEligible &&
                       renderActionItem({
                         label: 'Verify & close',
                         icon: 'verified',
@@ -681,8 +966,8 @@ export const TicketDetailsPage = () => {
                         },
                       })}
 
-                    {/* Close ticket (Owner only, shown when not in verify & close mode) */}
-                    {!isVerifyCloseEligible &&
+                    {/* Close ticket (Owner, Manager, and Team Lead when not in verify & close mode) */}
+                    {canVerifyOrClose && !isVerifyCloseEligible &&
                       renderActionItem({
                         label: 'Close ticket',
                         icon: 'close_fullscreen',
@@ -694,59 +979,46 @@ export const TicketDetailsPage = () => {
                         },
                       })}
 
-                    {/* Reopen ticket (Owner only) */}
-                    {renderActionItem({
-                      label: 'Reopen ticket',
-                      icon: 'restart_alt',
-                      enabled: reopenEnabled,
-                      disabledReason: reopenDisabledReason,
-                      onClick: () => {
-                        setIsActionMenuOpen(false);
-                        setIsReopenModalOpen(true);
-                      },
-                    })}
+                    {/* Reopen ticket (Owner, or Creator Manager / Team Lead) */}
+                    {canGovernTicket &&
+                      renderActionItem({
+                        label: 'Reopen ticket',
+                        icon: 'restart_alt',
+                        enabled: reopenEnabled,
+                        disabledReason: reopenDisabledReason,
+                        onClick: () => {
+                          setIsActionMenuOpen(false);
+                          setIsReopenModalOpen(true);
+                        },
+                      })}
 
-                    {/* Reassign (Owner only, any ticket that is not closed) */}
-                    {renderActionItem({
-                      label: 'Reassign (Owner)',
-                      icon: 'assignment_ind',
-                      enabled: reassignEnabled,
-                      disabledReason: reassignDisabledReason,
-                      onClick: () => {
-                        setIsActionMenuOpen(false);
-                        setIsReassignModalOpen(true);
-                      },
-                    })}
+                    {/* Reassign (Owner, or Creator Manager / Team Lead; any ticket that is not closed) */}
+                    {canGovernTicket &&
+                      renderActionItem({
+                        label: isOwner ? 'Reassign (Owner)' : 'Reassign ticket',
+                        icon: 'assignment_ind',
+                        enabled: reassignEnabled,
+                        disabledReason: reassignDisabledReason,
+                        onClick: () => {
+                          setIsActionMenuOpen(false);
+                          setIsReassignModalOpen(true);
+                        },
+                      })}
                   </div>
                 )}
               </div>
 
-              {/* Change Severity Dropdown */}
-              <div className="relative inline-block" ref={severityMenuRef}>
+              {/* Change Severity Modal Trigger (No direct dropdown bypass) */}
+              {canChangeSeverity && (
                 <button
                   type="button"
-                  onClick={() => setIsSeverityMenuOpen(prev => !prev)}
+                  onClick={() => setIsSeverityModalOpen(true)}
                   className="h-9 px-3.5 rounded-lg bg-canvas-lavender hover:bg-surface-container text-text-primary font-label-md text-label-md flex items-center gap-1.5 transition-colors shadow-sm"
                 >
                   <span className="material-symbols-outlined text-base">priority_high</span>
                   <span>Severity</span>
-                  <span className="material-symbols-outlined text-xs">expand_more</span>
                 </button>
-                {isSeverityMenuOpen && (
-                  <div className="absolute right-0 mt-1 w-40 bg-surface-card rounded-xl shadow-lg border border-border-subtle py-1 z-30 animate-in fade-in">
-                    {TICKET_SEVERITIES.map(sev => (
-                      <button
-                        key={sev}
-                        onClick={() => handleSeverityChange(sev)}
-                        className={`w-full text-left px-3 py-2 text-label-sm font-label-sm flex items-center justify-between hover:bg-canvas-lavender ${ticket.severity === sev ? 'text-primary font-bold' : 'text-text-primary'}`}
-                      >
-                        <span>{SEVERITY_CONFIG[sev]?.shortLabel}</span>
-                        {ticket.severity === sev && <span className="material-symbols-outlined text-sm">check</span>}
-                      </button>
-                    ))}
-                  </div>
-                )}
-              </div>
+              )}
 
               {/* Back to list */}
               <button
@@ -793,13 +1065,15 @@ export const TicketDetailsPage = () => {
                   <h1 className="font-headline-lg text-headline-lg text-text-primary tracking-tight">
                     {ticket.title}
                   </h1>
-                  <button
-                    onClick={() => setIsEditingTitle(true)}
-                    className="p-1 text-text-muted hover:text-primary transition-colors opacity-80 group-hover:opacity-100"
-                    title="Edit title"
-                  >
-                    <span className="material-symbols-outlined text-lg">edit</span>
-                  </button>
+                  {canEditTicket && (
+                    <button
+                      onClick={() => setIsEditingTitle(true)}
+                      className="p-1 text-text-muted hover:text-primary transition-colors opacity-80 group-hover:opacity-100"
+                      title="Edit title"
+                    >
+                      <span className="material-symbols-outlined text-lg">edit</span>
+                    </button>
+                  )}
                 </>
               )}
             </div>
@@ -809,15 +1083,7 @@ export const TicketDetailsPage = () => {
                 <span className="material-symbols-outlined text-base text-text-muted">schedule</span>
                 Created: {new Date(ticket.created_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
               </span>
-              {ticket.deadline && (
-                <>
-                  <span className="text-text-muted">•</span>
-                  <span className={`flex items-center gap-1 ${isBreached ? 'text-severity-blocker font-bold' : 'text-text-secondary'}`}>
-                    <span className="material-symbols-outlined text-base">warning</span>
-                    Target: {new Date(ticket.deadline).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
-                  </span>
-                </>
-              )}
+              <SlaTimerPill ticket={ticket} />
             </div>
           </div>
         </div>
@@ -826,100 +1092,12 @@ export const TicketDetailsPage = () => {
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-space-lg items-start">
           {/* LEFT COLUMN: 8 Columns */}
           <div className="lg:col-span-8 space-y-space-lg">
-            {/* SLA Milestone Flow & KPI Section */}
-            <div className="bg-surface-card rounded-xl p-space-lg shadow-sm space-y-space-lg">
-              <div className="flex items-center justify-between border-b border-border-subtle pb-space-sm">
-                <div className="flex items-center gap-2">
-                  <span className="material-symbols-outlined text-primary text-xl">acute</span>
-                  <h2 className="font-headline-sm text-headline-sm text-text-primary">Incident SLA Tracking &amp; Milestones</h2>
-                </div>
-                <div className="flex items-center gap-3">
-                  <span className="font-label-sm text-label-sm text-text-muted uppercase tracking-wider hidden sm:inline">
-                    {ticket.severity === 'blocker' ? 'Tier-1 P0 Agreement' : 'Standard Service Level'}
-                  </span>
-                  <Link
-                    to="/workspace/sla"
-                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-canvas-lavender hover:bg-primary-fixed text-primary font-label-sm text-xs font-semibold transition-colors"
-                  >
-                    <span>SLA Overview</span>
-                    <span className="material-symbols-outlined text-xs">arrow_forward</span>
-                  </Link>
-                </div>
-              </div>
-
-              {/* Horizontal Stepper Visualization */}
-              <div className="py-2">
-                <div className="grid grid-cols-1 sm:grid-cols-4 gap-3 relative">
-                  {/* Step 1: Created */}
-                  <div className="flex flex-col space-y-1.5 p-3 rounded-lg bg-canvas-lavender/80">
-                    <div className="flex items-center justify-between">
-                      <span className="w-6 h-6 rounded-full bg-status-resolved text-white flex items-center justify-center font-label-sm text-label-sm">
-                        <span className="material-symbols-outlined text-sm">check</span>
-                      </span>
-                      <span className="font-mono text-body-sm font-semibold text-text-primary">
-                        {new Date(ticket.created_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
-                      </span>
-                    </div>
-                    <p className="font-label-md text-label-md text-text-primary pt-1">Created</p>
-                    <p className="font-body-sm text-body-sm text-text-secondary">Incident ingested</p>
-                  </div>
-
-                  {/* Step 2: First Response Met */}
-                  <div className="flex flex-col space-y-1.5 p-3 rounded-lg bg-status-resolved/10">
-                    <div className="flex items-center justify-between">
-                      <span className="w-6 h-6 rounded-full bg-status-resolved text-white flex items-center justify-center font-label-sm text-label-sm">
-                        <span className="material-symbols-outlined text-sm">task_alt</span>
-                      </span>
-                      <span className="font-mono text-body-sm font-semibold text-status-resolved">
-                        {ticket.first_response_at ? new Date(ticket.first_response_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : 'Pending'}
-                      </span>
-                    </div>
-                    <p className="font-label-md text-label-md text-text-primary pt-1">First Response</p>
-                    <p className="font-body-sm text-body-sm text-status-resolved font-medium">
-                      {ticket.first_response_at ? 'Target Met' : 'Awaiting Triage'}
-                    </p>
-                  </div>
-
-                  {/* Step 3: Target Limit */}
-                  <div className="flex flex-col space-y-1.5 p-3 rounded-lg bg-canvas-lavender/80">
-                    <div className="flex items-center justify-between">
-                      <span className={`w-6 h-6 rounded-full ${isBreached ? 'bg-severity-blocker text-white' : 'bg-outline text-white'} flex items-center justify-center font-label-sm text-label-sm`}>
-                        <span className="material-symbols-outlined text-sm">{isBreached ? 'alarm_off' : 'schedule'}</span>
-                      </span>
-                      <span className="font-mono text-body-sm font-semibold text-text-primary">
-                        {ticket.deadline ? new Date(ticket.deadline).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : 'Flexible'}
-                      </span>
-                    </div>
-                    <p className="font-label-md text-label-md text-text-primary pt-1">Resolution Target</p>
-                    <p className="font-body-sm text-body-sm text-text-secondary">
-                      {ticket.deadline ? new Date(ticket.deadline).toLocaleDateString([], { month: 'short', day: 'numeric', year: 'numeric' }) : 'Expected cutoff'}
-                    </p>
-                  </div>
-
-                  {/* Step 4: Resolution Status */}
-                  <div className={`flex flex-col space-y-1.5 p-3 rounded-lg ${ticket.status === 'resolved' || ticket.status === 'closed' ? 'bg-status-resolved/15' : isBreached ? 'bg-severity-blocker/15' : 'bg-canvas-lavender'}`}>
-                    <div className="flex items-center justify-between">
-                      <span className={`w-6 h-6 rounded-full ${ticket.status === 'resolved' ? 'bg-status-resolved text-white' : isBreached ? 'bg-severity-blocker text-white animate-pulse' : 'bg-outline text-white'} flex items-center justify-center font-label-sm text-label-sm`}>
-                        <span className="material-symbols-outlined text-sm">
-                          {ticket.status === 'resolved' ? 'done_all' : isBreached ? 'priority_high' : 'sync'}
-                        </span>
-                      </span>
-                      <span className={`font-mono text-body-sm font-bold ${isBreached ? 'text-severity-blocker' : 'text-text-primary'}`}>
-                        {statusInfo.label}
-                      </span>
-                    </div>
-                    <p className={`font-label-md text-label-md ${isBreached ? 'text-severity-blocker font-bold' : 'text-text-primary'} pt-1`}>
-                      {isBreached ? `Breached (+${ticket.overrun_duration || 'Overdue'})` : statusInfo.label}
-                    </p>
-                    <p className="font-body-sm text-body-sm text-text-secondary">Current lifecycle</p>
-                  </div>
-                </div>
-              </div>
-            </div>
+            {/* SLA Milestone Flow & Dual-Timer Bar (Prompt 49) */}
+            <SlaDetailBar ticket={ticket} />
 
             {/* Root Cause Analysis (RCA) Container */}
             <div className="bg-surface-card rounded-xl p-space-lg shadow-sm space-y-space-md">
-              <div className="flex items-center justify-between">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
                   <span className="w-7 h-7 rounded-lg bg-primary-container text-on-primary-container flex items-center justify-center">
                     <span className="material-symbols-outlined text-base">clinical_notes</span>
@@ -929,30 +1107,137 @@ export const TicketDetailsPage = () => {
                     <span className="font-body-sm text-body-sm text-text-muted">Distinct from informal triage chatter</span>
                   </div>
                 </div>
-                <span className="px-2 py-0.5 rounded-full bg-status-on-hold/15 text-status-on-hold font-label-sm text-label-sm font-semibold">
-                  Triage Active
-                </span>
+                <div className="flex items-center gap-2">
+                  {Number(rcaRecord?.current_version || 0) > 0 && (
+                    <span className="px-2 py-0.5 rounded-md bg-surface-container text-primary font-mono text-xs font-bold">
+                      v{rcaRecord.current_version}
+                    </span>
+                  )}
+                  <span
+                    className={`px-2.5 py-0.5 rounded-full font-label-sm text-label-sm font-semibold ${
+                      rcaRecord
+                        ? getRcaStatusMeta(rcaRecord.status).badgeClass
+                        : hasRcaData
+                        ? 'bg-status-on-hold/15 text-status-on-hold'
+                        : 'bg-canvas-lavender text-text-secondary'
+                    }`}
+                  >
+                    {rcaStatusLabel}
+                  </span>
+                  {rcaRecord?.id && (
+                    <Link
+                      to={`/workspace/rca/${rcaRecord.id}`}
+                      className="px-3 py-1 rounded-lg bg-surface-container hover:bg-surface-container-high text-primary font-label-sm text-label-sm font-semibold transition-colors"
+                    >
+                      View Full RCA →
+                    </Link>
+                  )}
+                </div>
               </div>
-              <div className="p-space-md rounded-xl bg-canvas-lavender/60 space-y-3 font-body-sm text-body-sm text-text-primary">
-                <div>
-                  <span className="font-label-md text-label-md text-text-primary font-bold">Trigger Event:</span>
-                  <p className="text-text-secondary mt-0.5">
-                    {ticket.rca_trigger || 'Awaiting initial technical investigation and root-cause verification.'}
-                  </p>
+              {hasRcaData ? (
+                <div className="p-space-md rounded-xl bg-canvas-lavender/60 space-y-3 font-body-sm text-body-sm text-text-primary">
+                  {rcaRecord?.title && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-border-subtle/70">
+                      <span className="font-label-md text-label-md text-text-primary font-bold">
+                        {rcaRecord.title}
+                      </span>
+                      <div className="flex items-center gap-3 text-xs text-text-muted">
+                        {rcaRecord.author_name && <span>Author: {rcaRecord.author_name}</span>}
+                        {rcaRecord.approved_by_name && (
+                          <span className="text-status-resolved font-medium">
+                            Approved by {rcaRecord.approved_by_name}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  )}
+                  <div>
+                    <span className="font-label-md text-label-md text-text-primary font-bold">Root Cause / Trigger:</span>
+                    <p className="text-text-secondary mt-0.5 whitespace-pre-wrap">
+                      {rcaTrigger || 'Not recorded'}
+                    </p>
+                  </div>
+                  <div>
+                    <span className="font-label-md text-label-md text-text-primary font-bold">Immediate Mitigation:</span>
+                    <p className="text-text-secondary mt-0.5 whitespace-pre-wrap">
+                      {rcaMitigation || 'Not recorded'}
+                    </p>
+                  </div>
+                  <div>
+                    <span className="font-label-md text-label-md text-text-primary font-bold">Preventive Actions:</span>
+                    <p className="text-text-secondary mt-0.5 whitespace-pre-wrap">
+                      {rcaActionItems || 'Not recorded'}
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-border-subtle/70">
+                    <span className="text-xs text-text-muted">
+                      {Array.isArray(rcaRecord?.five_whys) && rcaRecord.five_whys.length > 0
+                        ? `${rcaRecord.five_whys.length} Five Whys steps recorded`
+                        : 'No Five Whys steps recorded yet'}
+                    </span>
+                    <div className="flex items-center gap-2">
+                      {rcaRecord &&
+                        canUserEditRca(currentUser, rcaRecord, ticket.project) && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setEditingTicketRca({
+                                ...rcaRecord,
+                                ticket_id: ticket.id,
+                                ticket_number: ticket.ticket_number,
+                                ticket_title: ticket.title,
+                                project_name: ticketProjectName,
+                                project_key: ticket.project?.key,
+                              });
+                              setIsRcaModalOpen(true);
+                            }}
+                            className="px-3 py-1.5 rounded-lg border border-border-subtle bg-surface-card hover:bg-canvas-lavender text-text-primary font-label-sm text-label-sm font-semibold"
+                          >
+                            Edit Draft RCA
+                          </button>
+                        )}
+                      {!rcaRecord && !isTicketViewer && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditingTicketRca(null);
+                            setIsRcaModalOpen(true);
+                          }}
+                          className="px-3 py-1.5 rounded-lg bg-btn-primary text-on-primary font-label-sm text-label-sm font-semibold hover:bg-primary-hover"
+                        >
+                          Create Formal RCA
+                        </button>
+                      )}
+                    </div>
+                  </div>
                 </div>
-                <div>
-                  <span className="font-label-md text-label-md text-text-primary font-bold">Mitigation in Flight:</span>
-                  <p className="text-text-secondary mt-0.5">
-                    {ticket.rca_mitigation || 'Standard remediation protocol in progress under current sprint.'}
+              ) : (
+                <div className="p-space-md rounded-xl bg-canvas-lavender/60 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 font-body-sm text-body-sm">
+                  <p className="text-text-secondary">
+                    No formal Root Cause Analysis (RCA) has been recorded for this ticket yet.
                   </p>
+                  <div className="flex items-center gap-3 shrink-0">
+                    {!isTicketViewer && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEditingTicketRca(null);
+                          setIsRcaModalOpen(true);
+                        }}
+                        className="px-3.5 py-1.5 rounded-lg bg-btn-primary hover:bg-primary-hover text-on-primary font-label-sm text-label-sm font-semibold transition-colors"
+                      >
+                        Create Formal RCA
+                      </button>
+                    )}
+                    <Link
+                      to="/workspace/rca"
+                      className="font-label-md text-label-md text-primary font-semibold hover:underline shrink-0"
+                    >
+                      Open RCA Workspace →
+                    </Link>
+                  </div>
                 </div>
-                <div>
-                  <span className="font-label-md text-label-md text-text-primary font-bold">Action Item Tracking:</span>
-                  <p className="text-text-secondary mt-0.5">
-                    {ticket.rca_action_items || 'No linked corrective tasks registered yet.'}
-                  </p>
-                </div>
-              </div>
+              )}
             </div>
 
             {/* Handoff History Timeline */}
@@ -981,10 +1266,12 @@ export const TicketDetailsPage = () => {
               />
 
               {/* Comment Composer */}
-              <TicketCommentBox
-                ticketId={id}
-                onCommentAdded={fetchTicket}
-              />
+              {!isTicketViewer && (
+                <TicketCommentBox
+                  ticketId={id}
+                  onCommentAdded={fetchTicket}
+                />
+              )}
             </div>
           </div>
 
@@ -1023,10 +1310,10 @@ export const TicketDetailsPage = () => {
                   <span className="text-text-secondary">Reported By</span>
                   <div className="flex items-center gap-2">
                     <div className="w-6 h-6 rounded-full bg-secondary-container text-on-secondary-container flex items-center justify-center font-label-sm text-label-sm font-semibold">
-                      {ticket.reporter?.full_name ? ticket.reporter.full_name.slice(0, 2).toUpperCase() : 'RP'}
+                      {ticket.reporter?.full_name ? ticket.reporter.full_name.slice(0, 2).toUpperCase() : '?'}
                     </div>
                     <span className="font-label-md text-label-md text-text-primary">
-                      {ticket.reporter?.full_name || 'System Reporter'}
+                      {ticket.reporter?.full_name || 'Unknown'}
                     </span>
                   </div>
                 </div>
@@ -1045,11 +1332,20 @@ export const TicketDetailsPage = () => {
                 </div>
 
                 {/* Project */}
-                <div className="flex items-center justify-between">
-                  <span className="text-text-secondary">Project</span>
-                  <span className="font-label-md text-label-md text-primary font-semibold">
-                    {ticket.project?.title || ticket.project?.name || 'General Workspace'}
-                  </span>
+                <div className="flex items-center justify-between gap-3">
+                  <span className="text-text-secondary shrink-0">Project</span>
+                  {ticketProjectId && ticketProjectName ? (
+                    <Link
+                      to={`/workspace/projects/${ticketProjectId}/overview`}
+                      className="font-label-md text-label-md text-primary font-semibold hover:underline text-right truncate"
+                    >
+                      {ticketProjectName}
+                    </Link>
+                  ) : (
+                    <span className="font-label-md text-label-md text-text-muted italic text-right">
+                      {ticketProjectName || 'No project associated'}
+                    </span>
+                  )}
                 </div>
 
                 {/* Created Time */}
@@ -1064,7 +1360,11 @@ export const TicketDetailsPage = () => {
                 <div className="flex items-center justify-between">
                   <span className="text-text-secondary">Last Updated</span>
                   <span className="font-mono text-status-wip font-semibold">
-                    {ticket.updated_at ? new Date(ticket.updated_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : 'Just now'}
+                    {ticket.updated_at
+                      ? new Date(ticket.updated_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+                      : ticket.created_at
+                      ? new Date(ticket.created_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+                      : '—'}
                   </span>
                 </div>
 
@@ -1089,6 +1389,8 @@ export const TicketDetailsPage = () => {
             {/* Attachments & Artifacts */}
             <TicketAttachmentsCard
               ticketId={id}
+              project={ticket.project}
+              canUpload={!isTicketViewer}
               initialAttachments={ticket.attachments || []}
               onAttachmentChange={fetchTicket}
             />
@@ -1138,7 +1440,48 @@ export const TicketDetailsPage = () => {
       {/* Action Modals */}
       {/* ===================================================================== */}
 
-      {/* Pass to Colleague Modal */}
+      {/* Edit Ticket Modal (Prompt 42) */}
+      <EditTicketModal
+        isOpen={isEditModalOpen}
+        onClose={() => setIsEditModalOpen(false)}
+        ticket={ticket}
+        onUpdated={(updated) => {
+          setTicket(updated);
+          fetchTicket();
+        }}
+      />
+
+      {/* Status Change Modal (Prompt 43) */}
+      <StatusChangeModal
+        isOpen={isStatusModalOpen}
+        onClose={() => setIsStatusModalOpen(false)}
+        ticket={ticket}
+        onUpdated={(updated) => {
+          setTicket(updated);
+          fetchTicket();
+        }}
+        onError={(msg) => {
+          setActionError(msg);
+          fetchTicket();
+        }}
+      />
+
+      {/* Severity Change Modal (Prompt 44) */}
+      <SeverityChangeModal
+        isOpen={isSeverityModalOpen}
+        onClose={() => setIsSeverityModalOpen(false)}
+        ticket={ticket}
+        onUpdated={(updated) => {
+          setTicket(updated);
+          fetchTicket();
+        }}
+        onError={(msg) => {
+          setActionError(msg);
+          fetchTicket();
+        }}
+      />
+
+      {/* Pass to Colleague Modal (Manual Handover) */}
       <PassOrReassignModal
         isOpen={isPassModalOpen}
         onClose={() => setIsPassModalOpen(false)}
@@ -1153,12 +1496,11 @@ export const TicketDetailsPage = () => {
         }}
       />
 
-      {/* Owner Reassign Modal */}
-      <PassOrReassignModal
+      {/* Governance Reassign Modal (Prompt 45) */}
+      <ReassignTicketModal
         isOpen={isReassignModalOpen}
         onClose={() => setIsReassignModalOpen(false)}
         ticket={ticket}
-        mode="reassign"
         onSuccess={(updated) => {
           setTicket(updated);
           fetchTicket();
@@ -1228,6 +1570,121 @@ export const TicketDetailsPage = () => {
           setActionError(msg);
           fetchTicket();
         }}
+      />
+
+      {/* Formal RCA Create / Edit Modal */}
+      <RcaFormModal
+        isOpen={isRcaModalOpen}
+        onClose={() => {
+          setIsRcaModalOpen(false);
+          setEditingTicketRca(null);
+        }}
+        existingRca={editingTicketRca}
+        preselectedTicket={
+          editingTicketRca
+            ? null
+            : {
+                id: ticket.id,
+                ticket_number: ticket.ticket_number,
+                title: ticket.title,
+                severity: ticket.severity,
+                created_at: ticket.created_at,
+                project_id: ticketProjectId,
+                project_name: ticketProjectName,
+                project_key: ticket.project?.key,
+                rca_trigger: ticket.rca_trigger,
+                rca_mitigation: ticket.rca_mitigation,
+                rca_action_items: ticket.rca_action_items,
+              }
+        }
+        onSuccess={() => {
+          fetchTicket();
+        }}
+      />
+
+      {/* Decline Ticket Handover Modal */}
+      <Modal
+        isOpen={isDeclineModalOpen}
+        onClose={() => {
+          if (!declineSubmitting) {
+            setIsDeclineModalOpen(false);
+            setDeclineError(null);
+          }
+        }}
+        title="Decline Ticket Handover"
+        size="md"
+      >
+        <form onSubmit={handleDeclineSubmit} className="space-y-4">
+          <p className="font-body-sm text-body-sm text-text-secondary">
+            Declining returns this ticket to{' '}
+            <span className="font-semibold text-text-primary">
+              {ticket.assigner?.full_name || ticket.assigner?.email || 'unassigned'}
+            </span>{' '}
+            and logs your reason in the ticket history.
+          </p>
+
+          {declineError && (
+            <div
+              role="alert"
+              className="p-3 rounded-lg bg-error-container text-on-error-container text-xs border border-severity-blocker/30"
+            >
+              {declineError}
+            </div>
+          )}
+
+          <div>
+            <div className="flex items-center justify-between mb-1.5">
+              <label
+                htmlFor="decline-reason-input"
+                className="font-label-md text-label-md text-text-primary font-semibold"
+              >
+                Reason for declining <span className="text-severity-blocker">*</span>
+              </label>
+              <span className="font-mono text-xs text-text-muted">
+                {declineReason.trim().length}/300
+              </span>
+            </div>
+            <textarea
+              id="decline-reason-input"
+              rows={4}
+              maxLength={300}
+              required
+              value={declineReason}
+              onChange={(e) => {
+                setDeclineReason(e.target.value);
+                if (declineError) setDeclineError(null);
+              }}
+              placeholder="Explain why you cannot take ownership of this ticket (3 to 300 characters)..."
+              className="w-full rounded-lg border border-border-subtle bg-canvas-main p-3 font-body-sm text-body-sm text-text-primary placeholder:text-text-muted outline-none focus:border-primary"
+            />
+          </div>
+
+          <div className="flex items-center justify-end gap-2 pt-2">
+            <button
+              type="button"
+              disabled={declineSubmitting}
+              onClick={() => {
+                setIsDeclineModalOpen(false);
+                setDeclineError(null);
+              }}
+              className="h-9 px-4 rounded-lg border border-border-subtle bg-surface-card hover:bg-canvas-lavender text-text-primary font-label-md text-label-md transition-colors disabled:opacity-50"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={declineSubmitting || declineReason.trim().length < 3}
+              className="h-9 px-4 rounded-lg bg-severity-blocker hover:opacity-90 text-on-error font-label-md text-label-md font-semibold transition-opacity disabled:opacity-50"
+            >
+              {declineSubmitting ? 'Declining...' : 'Confirm Decline'}
+            </button>
+          </div>
+        </form>
+      </Modal>
+      <SlaAlertDetailModal
+        alert={ticketAlertObj}
+        isOpen={showSlaInspectModal}
+        onClose={() => setShowSlaInspectModal(false)}
       />
     </div>
   );

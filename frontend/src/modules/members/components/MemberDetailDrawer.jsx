@@ -20,6 +20,8 @@ import { projectsService } from '../../../services/projectsService';
 import { authService } from '../../../services/api';
 import Avatar from '../../../components/common/Avatar';
 import { PRESENCE_CONFIG, formatLastActive } from '../../../constants/presence';
+import RoleEditorModal from './RoleEditorModal';
+import { canEditMemberRole, getOrgRoleMeta } from '../../roles-permissions/constants/roleDefinitions';
 
 export const MemberDetailDrawer = ({ isOpen, onClose, userId, memberData, onMemberUpdated }) => {
   const navigate = useNavigate();
@@ -31,9 +33,6 @@ export const MemberDetailDrawer = ({ isOpen, onClose, userId, memberData, onMemb
 
   // Role Management Modal
   const [isRoleModalOpen, setIsRoleModalOpen] = useState(false);
-  const [selectedRole, setSelectedRole] = useState('member');
-  const [roleUpdating, setRoleUpdating] = useState(false);
-  const [roleError, setRoleError] = useState(null);
 
   // Assign Project Modal
   const [isAssignModalOpen, setIsAssignModalOpen] = useState(false);
@@ -74,7 +73,6 @@ export const MemberDetailDrawer = ({ isOpen, onClose, userId, memberData, onMemb
         const data = await membersService.getMemberDetail(targetId);
         if (!isCancelled) {
           setMember(data);
-          setSelectedRole(data.role || 'member');
         }
       } catch (err) {
         if (!isCancelled) {
@@ -131,28 +129,7 @@ export const MemberDetailDrawer = ({ isOpen, onClose, userId, memberData, onMemb
   };
 
   const handleOpenRoleModal = () => {
-    setSelectedRole(member?.role || 'member');
-    setRoleError(null);
     setIsRoleModalOpen(true);
-  };
-
-  const handleUpdateRole = async (e) => {
-    e.preventDefault();
-    if (!member?.id) return;
-    try {
-      setRoleUpdating(true);
-      setRoleError(null);
-      const res = await membersService.updateMemberRole(member.id, selectedRole);
-      setMember((prev) => ({ ...prev, role: selectedRole }));
-      if (onMemberUpdated) {
-        onMemberUpdated({ ...member, role: selectedRole });
-      }
-      setIsRoleModalOpen(false);
-    } catch (err) {
-      setRoleError(err.response?.data?.detail || err.message || 'Failed to update member role.');
-    } finally {
-      setRoleUpdating(false);
-    }
   };
 
   const handleOpenAssignModal = async () => {
@@ -203,7 +180,7 @@ export const MemberDetailDrawer = ({ isOpen, onClose, userId, memberData, onMemb
   };
 
   const currentRole = (currentUser?.role || '').toLowerCase();
-  const canManageRoles = currentRole === 'owner' || currentRole === 'admin';
+  const canManageRoles = canEditMemberRole(currentUser, member);
   const canAssignProjects = ['owner', 'admin', 'manager', 'lead'].includes(currentRole);
 
   const workloadPct = member?.workload?.percentage ?? member?.workload_percentage;
@@ -263,8 +240,8 @@ export const MemberDetailDrawer = ({ isOpen, onClose, userId, memberData, onMemb
                     {(PRESENCE_CONFIG[member?.presence] || PRESENCE_CONFIG.offline).label}
                   </span>
                   {member?.role && (
-                    <span className="px-2 py-0.5 rounded-full bg-[#eeecff] dark:bg-[#2e2f41] text-[#6040F0] text-[10px] font-bold capitalize">
-                      {member.role}
+                    <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${getOrgRoleMeta(member.role).badgeClass}`}>
+                      {getOrgRoleMeta(member.role).label}
                     </span>
                   )}
                 </div>
@@ -281,6 +258,11 @@ export const MemberDetailDrawer = ({ isOpen, onClose, userId, memberData, onMemb
                   {formatLastActive(member?.last_active_at || member?.last_active)}
                 </span>
               </div>
+              {member?.bio && (
+                <p className="text-xs text-[#5C5C70] dark:text-[#bab8d6] mt-1.5 line-clamp-3">
+                  {member.bio}
+                </p>
+              )}
             </div>
           </div>
 
@@ -580,75 +562,19 @@ export const MemberDetailDrawer = ({ isOpen, onClose, userId, memberData, onMemb
         </div>
       </div>
 
-      {/* Role Management Modal */}
-      {isRoleModalOpen && (
-        <div className="fixed inset-0 z-60 flex items-center justify-center bg-[#141529]/60 backdrop-blur-xs p-4">
-          <div className="bg-white dark:bg-[#1a1b32] rounded-2xl max-w-md w-full p-6 shadow-2xl border border-[#E5E5EF] dark:border-[#2e2f41] flex flex-col gap-4">
-            <div className="flex items-center justify-between">
-              <h3 className="text-base font-bold text-[#141529] dark:text-white flex items-center gap-2">
-                <ShieldCheck className="w-5 h-5 text-[#6040F0]" />
-                Manage Role &amp; Access
-              </h3>
-              <button
-                onClick={() => setIsRoleModalOpen(false)}
-                className="p-1 text-[#9C9CA9] hover:text-[#141529] dark:hover:text-white rounded-lg cursor-pointer"
-              >
-                <X className="w-5 h-5" />
-              </button>
-            </div>
-
-            <p className="text-xs text-[#5C5C70] dark:text-[#cabeff]">
-              Select access permissions for <strong className="text-[#141529] dark:text-white">{member?.full_name}</strong> ({member?.email}).
-            </p>
-
-            {roleError && (
-              <div className="p-3 bg-[#F55354]/10 border border-[#F55354]/20 rounded-xl text-xs text-[#F55354] flex items-center gap-2">
-                <AlertCircle className="w-4 h-4 shrink-0" />
-                <span>{roleError}</span>
-              </div>
-            )}
-
-            <form onSubmit={handleUpdateRole} className="space-y-4">
-              <div>
-                <label className="block text-xs font-bold text-[#141529] dark:text-white mb-1.5">
-                  Assigned Workspace Role
-                </label>
-                <select
-                  value={selectedRole}
-                  onChange={(e) => setSelectedRole(e.target.value)}
-                  className="w-full px-3 py-2 bg-[#F9F9FB] dark:bg-[#242542] text-[#141529] dark:text-white text-xs font-semibold rounded-lg border border-[#E5E5EF] dark:border-[#2e2f41] focus:outline-none focus:border-[#6040F0]"
-                >
-                  {currentRole === 'owner' && <option value="owner">Owner (Full Workspace Control)</option>}
-                  <option value="admin">Admin (Team &amp; Settings Admin)</option>
-                  <option value="manager">Manager (Project &amp; Squad Lead)</option>
-                  <option value="lead">Lead (Technical Lead)</option>
-                  <option value="developer">Developer (Write &amp; Deploy)</option>
-                  <option value="member">Member (Standard Contributor)</option>
-                  <option value="viewer">Viewer (Read-Only)</option>
-                  <option value="employee">Employee</option>
-                </select>
-              </div>
-
-              <div className="flex items-center justify-end gap-2 pt-2">
-                <button
-                  type="button"
-                  onClick={() => setIsRoleModalOpen(false)}
-                  className="px-3 py-2 text-xs font-bold text-[#5C5C70] dark:text-[#cabeff] hover:bg-[#F9F9FB] dark:hover:bg-[#242542] rounded-lg transition-colors cursor-pointer"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="submit"
-                  disabled={roleUpdating}
-                  className="px-4 py-2 bg-[#6040F0] text-white text-xs font-bold rounded-lg shadow-xs hover:bg-[#5235d9] transition-colors disabled:opacity-50 cursor-pointer flex items-center gap-1.5"
-                >
-                  {roleUpdating ? 'Saving...' : 'Save Role Changes'}
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
-      )}
+      {/* Secure Role Editor Modal */}
+      <RoleEditorModal
+        isOpen={isRoleModalOpen}
+        onClose={() => setIsRoleModalOpen(false)}
+        member={member}
+        currentUser={currentUser}
+        onRoleUpdated={(updatedMember) => {
+          setMember((prev) => ({ ...prev, role: updatedMember.role }));
+          if (onMemberUpdated) {
+            onMemberUpdated(updatedMember);
+          }
+        }}
+      />
 
       {/* Assign to Project Modal */}
       {isAssignModalOpen && (

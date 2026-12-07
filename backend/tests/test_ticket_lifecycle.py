@@ -14,6 +14,7 @@ from backend.app.models import (
     User,
     Organization,
     Project,
+    ProjectMember,
     Ticket,
     TicketComment,
     TicketHandoff,
@@ -138,6 +139,15 @@ async def test_env():
         proj1 = Project(id=proj1_id, name="Project Alpha", organization_id=org1_id, created_at=_utc_now())
         proj2 = Project(id=proj2_id, name="Project Beta", organization_id=org2_id, created_at=_utc_now())
         session.add_all([proj1, proj2])
+        await session.flush()
+
+        # Project memberships required by _verify_project_member on accept/pass/reassign
+        session.add_all([
+            ProjectMember(id=str(uuid.uuid4()), project_id=proj1_id, user_id=u_owner_id, role="owner"),
+            ProjectMember(id=str(uuid.uuid4()), project_id=proj1_id, user_id=u_member1_id, role="member"),
+            ProjectMember(id=str(uuid.uuid4()), project_id=proj1_id, user_id=u_member2_id, role="member"),
+            ProjectMember(id=str(uuid.uuid4()), project_id=proj2_id, user_id=u_org2_id, role="member"),
+        ])
 
         await session.commit()
 

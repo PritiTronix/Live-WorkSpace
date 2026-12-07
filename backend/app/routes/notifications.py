@@ -6,34 +6,351 @@ strictly scoped to current user and tenant organization.
 from __future__ import annotations
 
 import json
+import re
 from datetime import datetime, timezone
-from typing import List, Optional
+from typing import Dict, List, Optional, Sequence, Set, Tuple
+from urllib.parse import parse_qs, urlparse
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Query, WebSocket, WebSocketDisconnect, status
 from pydantic import BaseModel
-from sqlalchemy import select, func, desc, update
+from sqlalchemy import select, func, desc, update, or_
 from sqlalchemy.orm import selectinload
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.app.database import get_db
 from backend.app.dependencies import get_current_active_user
-from backend.app.models import Notification, User, Membership, Ticket, Project
-from backend.app.core.websockets import ws_manager, authenticate_ws
+from backend.app.models import Notification, User, Membership, Ticket, Project, Task, Discussion, RCARecord
+from backend.app.core.websockets import ws_manager, authenticate_ws, revalidate_ws_membership
+from backend.app.services.project_auth import get_accessible_project_ids
 
 router = APIRouter()
+
+INBOX_NOTIFICATION_TYPES = (
+    "ticket_assigned",
+    "task_assigned",
+    "ticket_accepted",
+    "ticket_declined",
+    "ticket_ack_overdue",
+    "mention",
+    "comment",
+    "discussion_reply",
+    "discussion_mention",
+    "rca_submitted",
+    "rca_approved",
+    "rca_returned",
+    "rca_closed",
+)
+
+
+def create_in_app_notifications(
+    db: AsyncSession,
+    *,
+    organization_id: str,
+    recipient_ids: Sequence[Optional[str]],
+    notif_type: str,
+    title: str,
+    body: str,
+    actor_id: Optional[str] = None,
+    target_id: Optional[str] = None,
+    target_type: Optional[str] = "ticket",
+    target_route: Optional[str] = None,
+    exclude_actor: bool = True,
+) -> List[Tuple[str, dict]]:
+    """
+    Create persistent in-app Notification rows and return (user_id, ws_payload) tuples
+    for live WebSocket delivery after the caller commits.
+    """
+    now = datetime.now(timezone.utc)
+    clean_type = (notif_type or "system").strip().lower()
+    seen = set()
+    ws_events: List[Tuple[str, dict]] = []
+
+    for uid in recipient_ids:
+        if not uid or uid in seen:
+            continue
+        if exclude_actor and actor_id and uid == actor_id:
+            continue
+        seen.add(uid)
+        notif_id = str(uuid4())
+        notif = Notification(
+            id=notif_id,
+            user_id=uid,
+            organization_id=organization_id,
+            type=clean_type,
+            title=title,
+            body=body,
+            actor_id=actor_id,
+            target_id=target_id,
+            target_type=target_type,
+            target_route=target_route,
+            created_at=now,
+        )
+        db.add(notif)
+        ws_events.append((
+            uid,
+            {
+                "event": "new_notification",
+                "notification": {
+                    "id": notif_id,
+                    "type": clean_type,
+                    "title": title,
+                    "body": body,
+                    "is_read": False,
+                    "created_at": now.isoformat(),
+                    "target_id": target_id,
+                    "target_type": target_type,
+                    "target_route": target_route,
+                },
+            },
+        ))
+
+    return ws_events
+
+
+async def broadcast_notification_events(ws_events: Sequence[Tuple[str, dict]]) -> None:
+    """Broadcast prepared notification payloads over active per-user WebSocket connections."""
+    for uid, payload in ws_events:
+        try:
+            await ws_manager.broadcast_to_user(uid, payload)
+        except Exception:
+            pass
 
 
 def _get_user_org_id(user: User) -> Optional[str]:
     """Safely resolve user's tenant organization ID with active membership fallback."""
-    if user.organization_id:
-        return user.organization_id
     if user.memberships:
-        active = [m for m in user.memberships if getattr(m, "status", "active") == "active"]
+        active = [m for m in user.memberships if (getattr(m, "status", "active") or "").lower() == "active"]
+        if user.organization_id and any(m.organization_id == user.organization_id for m in active):
+            return user.organization_id
         if active:
             return active[0].organization_id
-        return user.memberships[0].organization_id
-    return None
+        return None
+    return user.organization_id
+
+
+_ROUTE_TICKET_RE = re.compile(r"/tickets/([^/?#]+)")
+_ROUTE_TASK_RE = re.compile(r"/tasks/([^/?#]+)")
+_ROUTE_DISC_RE = re.compile(r"/discussions/([^/?#]+)")
+_ROUTE_PROJECT_RE = re.compile(r"/projects/([^/?#]+)")
+_ROUTE_RCA_RE = re.compile(r"/rca/([^/?#]+)")
+_TICKET_NUM_RE = re.compile(r"\b(TKT-\d+)\b", re.IGNORECASE)
+_TASK_NUM_RE = re.compile(r"\b(TSK-\d+)\b", re.IGNORECASE)
+
+
+def _extract_notification_entity_refs(n: Notification) -> Tuple[Set[str], Set[str], Set[str], Set[str], Set[str]]:
+    """Extract referenced ticket, task, discussion, project, and RCA identifiers from a notification."""
+    ticket_refs: Set[str] = set()
+    task_refs: Set[str] = set()
+    disc_refs: Set[str] = set()
+    project_refs: Set[str] = set()
+    rca_refs: Set[str] = set()
+
+    ttype = (n.target_type or "").strip().lower()
+    tid = (n.target_id or "").strip()
+    if tid:
+        if ttype == "ticket" or tid.upper().startswith("TKT-"):
+            ticket_refs.add(tid)
+        elif ttype == "task" or tid.upper().startswith("TSK-"):
+            task_refs.add(tid)
+        elif ttype == "discussion":
+            disc_refs.add(tid)
+        elif ttype == "project":
+            project_refs.add(tid)
+        elif ttype == "rca":
+            rca_refs.add(tid)
+
+    route = (n.target_route or "").strip()
+    if route:
+        parsed = urlparse(route)
+        path = parsed.path or route
+        qs = parse_qs(parsed.query)
+        for qk, bucket in (
+            ("ticket_id", ticket_refs),
+            ("ticket", ticket_refs),
+            ("task_id", task_refs),
+            ("task", task_refs),
+            ("discussion_id", disc_refs),
+            ("discussion", disc_refs),
+            ("project_id", project_refs),
+            ("project", project_refs),
+            ("rca_id", rca_refs),
+            ("rca", rca_refs),
+        ):
+            for val in qs.get(qk, []):
+                if val and val.strip():
+                    bucket.add(val.strip())
+
+        for m in _ROUTE_TICKET_RE.finditer(path):
+            ticket_refs.add(m.group(1))
+        for m in _ROUTE_TASK_RE.finditer(path):
+            task_refs.add(m.group(1))
+        for m in _ROUTE_DISC_RE.finditer(path):
+            disc_refs.add(m.group(1))
+        for m in _ROUTE_PROJECT_RE.finditer(path):
+            project_refs.add(m.group(1))
+        for m in _ROUTE_RCA_RE.finditer(path):
+            rca_refs.add(m.group(1))
+
+    text_blob = f"{n.title or ''} {n.body or ''}"
+    for m in _TICKET_NUM_RE.finditer(text_blob):
+        ticket_refs.add(m.group(1).upper())
+    for m in _TASK_NUM_RE.finditer(text_blob):
+        task_refs.add(m.group(1).upper())
+
+    return ticket_refs, task_refs, disc_refs, project_refs, rca_refs
+
+
+async def _filter_accessible_notifications(
+    db: AsyncSession,
+    current_user: User,
+    notifications: Sequence[Notification],
+    user_org_id: Optional[str],
+    accessible_project_ids: Optional[Set[str]] = None,
+) -> Tuple[List[Notification], Set[str]]:
+    """
+    Exclude any notification whose referenced project, ticket, task, discussion, or RCA
+    belongs to a restricted (or foreign-org) project the user cannot access.
+    """
+    if not notifications or not user_org_id:
+        return [], accessible_project_ids if accessible_project_ids is not None else set()
+
+    if accessible_project_ids is None:
+        accessible_project_ids = set(
+            await get_accessible_project_ids(db, current_user, organization_id=user_org_id)
+        )
+
+    all_ticket_refs: Set[str] = set()
+    all_task_refs: Set[str] = set()
+    all_disc_refs: Set[str] = set()
+    all_project_refs: Set[str] = set()
+    all_rca_refs: Set[str] = set()
+    per_notif_refs: Dict[str, Tuple[Set[str], Set[str], Set[str], Set[str], Set[str]]] = {}
+
+    for n in notifications:
+        refs = _extract_notification_entity_refs(n)
+        per_notif_refs[n.id] = refs
+        all_ticket_refs.update(refs[0])
+        all_task_refs.update(refs[1])
+        all_disc_refs.update(refs[2])
+        all_project_refs.update(refs[3])
+        all_rca_refs.update(refs[4])
+
+    ticket_project_map: Dict[str, Tuple[str, str]] = {}
+    if all_ticket_refs:
+        t_res = await db.execute(
+            select(Ticket.id, Ticket.ticket_number, Ticket.project_id, Project.organization_id)
+            .join(Project, Ticket.project_id == Project.id)
+            .where(or_(Ticket.id.in_(all_ticket_refs), Ticket.ticket_number.in_(all_ticket_refs)))
+        )
+        for tid, tnum, pid, porg in t_res.all():
+            if tid:
+                ticket_project_map[tid] = (pid, porg)
+            if tnum:
+                ticket_project_map[tnum] = (pid, porg)
+                ticket_project_map[tnum.upper()] = (pid, porg)
+
+    task_project_map: Dict[str, Tuple[Optional[str], str]] = {}
+    if all_task_refs:
+        tk_res = await db.execute(
+            select(Task.id, Task.task_number, Task.project_id, Task.organization_id)
+            .where(or_(Task.id.in_(all_task_refs), Task.task_number.in_(all_task_refs)))
+        )
+        for tkid, tknum, pid, torg in tk_res.all():
+            if tkid:
+                task_project_map[tkid] = (pid, torg)
+            if tknum:
+                task_project_map[tknum] = (pid, torg)
+                task_project_map[tknum.upper()] = (pid, torg)
+
+    disc_project_map: Dict[str, Tuple[str, str]] = {}
+    if all_disc_refs:
+        d_res = await db.execute(
+            select(Discussion.id, Discussion.project_id, Project.organization_id)
+            .join(Project, Discussion.project_id == Project.id)
+            .where(Discussion.id.in_(all_disc_refs))
+        )
+        for did, pid, porg in d_res.all():
+            if did:
+                disc_project_map[did] = (pid, porg)
+
+    project_org_map: Dict[str, str] = {}
+    if all_project_refs:
+        p_res = await db.execute(
+            select(Project.id, Project.organization_id).where(Project.id.in_(all_project_refs))
+        )
+        for pid, porg in p_res.all():
+            project_org_map[pid] = porg
+
+    rca_project_map: Dict[str, Tuple[str, str]] = {}
+    if all_rca_refs:
+        r_res = await db.execute(
+            select(RCARecord.id, Ticket.project_id, Project.organization_id)
+            .join(Ticket, RCARecord.ticket_id == Ticket.id)
+            .join(Project, Ticket.project_id == Project.id)
+            .where(RCARecord.id.in_(all_rca_refs))
+        )
+        for rid, pid, porg in r_res.all():
+            if rid:
+                rca_project_map[rid] = (pid, porg)
+
+    visible: List[Notification] = []
+    for n in notifications:
+        t_refs, tk_refs, d_refs, p_refs, r_refs = per_notif_refs[n.id]
+        blocked = False
+
+        for ref in t_refs:
+            info = ticket_project_map.get(ref)
+            if info:
+                pid, porg = info
+                if porg != user_org_id or pid not in accessible_project_ids:
+                    blocked = True
+                    break
+        if blocked:
+            continue
+
+        for ref in tk_refs:
+            info = task_project_map.get(ref)
+            if info:
+                pid, torg = info
+                if torg != user_org_id or (pid is not None and pid not in accessible_project_ids):
+                    blocked = True
+                    break
+        if blocked:
+            continue
+
+        for ref in d_refs:
+            info = disc_project_map.get(ref)
+            if info:
+                pid, porg = info
+                if porg != user_org_id or pid not in accessible_project_ids:
+                    blocked = True
+                    break
+        if blocked:
+            continue
+
+        for ref in p_refs:
+            porg = project_org_map.get(ref)
+            if porg is not None:
+                if porg != user_org_id or ref not in accessible_project_ids:
+                    blocked = True
+                    break
+        if blocked:
+            continue
+
+        for ref in r_refs:
+            info = rca_project_map.get(ref)
+            if info:
+                pid, porg = info
+                if porg != user_org_id or pid not in accessible_project_ids:
+                    blocked = True
+                    break
+        if blocked:
+            continue
+
+        visible.append(n)
+
+    return visible, accessible_project_ids
 
 
 # ---------------------------------------------------------------------------
@@ -89,6 +406,8 @@ def _format_notification_item(
     n: Notification,
     user_name_map: Optional[dict] = None,
     ticket_map: Optional[dict] = None,
+    task_map: Optional[dict] = None,
+    discussion_map: Optional[dict] = None,
 ) -> NotificationItem:
     actor = None
     if n.actor:
@@ -99,6 +418,8 @@ def _format_notification_item(
         )
     user_name_map = user_name_map or {}
     ticket_map = ticket_map or {}
+    task_map = task_map or {}
+    discussion_map = discussion_map or {}
 
     target_label = None
     if n.target_type == "user" or (n.target_id and n.target_id.startswith("usr_")):
@@ -111,6 +432,10 @@ def _format_notification_item(
             target_label = n.target_id
         else:
             target_label = ticket_map.get(n.target_id, "Ticket")
+    elif n.target_type == "task" and n.target_id:
+        target_label = task_map.get(n.target_id, "Task")
+    elif n.target_type == "discussion" and n.target_id:
+        target_label = discussion_map.get(n.target_id, "Discussion")
     elif n.target_type == "join_request":
         target_label = "Join Request"
     elif n.target_id and not n.target_id.startswith("usr_"):
@@ -152,44 +477,31 @@ async def list_notifications(
         Notification.user_id == current_user.id,
         Notification.organization_id == user_org_id,
     ]
-    if unread_only:
-        base_filter.append(Notification.is_read.is_(False))
     if inbox_only:
-        base_filter.append(Notification.type.in_(["ticket_assigned", "mention", "comment"]))
+        base_filter.append(Notification.type.in_(INBOX_NOTIFICATION_TYPES))
     if type and type.lower() != "all":
         base_filter.append(Notification.type == type.lower())
 
-    # Total count matching filters
-    count_q = select(func.count(Notification.id)).where(*base_filter)
-    count_res = await db.execute(count_q)
-    total = count_res.scalar() or 0
-
-    # Total unread count for badge matching current stream scope
-    unread_filter = [
-        Notification.user_id == current_user.id,
-        Notification.organization_id == user_org_id,
-        Notification.is_read.is_(False),
-    ]
-    if inbox_only:
-        unread_filter.append(Notification.type.in_(["ticket_assigned", "mention", "comment"]))
-    if type and type.lower() != "all":
-        unread_filter.append(Notification.type == type.lower())
-
-    unread_q = select(func.count(Notification.id)).where(*unread_filter)
-    unread_res = await db.execute(unread_q)
-    unread_count = unread_res.scalar() or 0
-
-    # Paginated query
-    query = (
+    all_res = await db.execute(
         select(Notification)
         .options(selectinload(Notification.actor))
         .where(*base_filter)
         .order_by(desc(Notification.created_at))
-        .offset((page - 1) * page_size)
-        .limit(page_size)
     )
-    res = await db.execute(query)
-    notifications = res.scalars().all()
+    all_stream_notifs = all_res.scalars().all()
+    accessible_stream_notifs, accessible_project_ids = await _filter_accessible_notifications(
+        db, current_user, all_stream_notifs, user_org_id
+    )
+
+    unread_count = sum(1 for n in accessible_stream_notifs if not n.is_read)
+    filtered_notifs = (
+        [n for n in accessible_stream_notifs if not n.is_read]
+        if unread_only
+        else accessible_stream_notifs
+    )
+    total = len(filtered_notifs)
+    start_idx = (page - 1) * page_size
+    notifications = filtered_notifs[start_idx : start_idx + page_size]
 
     user_ids = {
         n.target_id
@@ -200,6 +512,16 @@ async def list_notifications(
         n.target_id
         for n in notifications
         if n.target_id and n.target_type == "ticket" and not n.target_id.startswith("TKT-")
+    }
+    task_ids = {
+        n.target_id
+        for n in notifications
+        if n.target_id and n.target_type == "task"
+    }
+    discussion_ids = {
+        n.target_id
+        for n in notifications
+        if n.target_id and n.target_type == "discussion"
     }
 
     user_name_map = {}
@@ -224,13 +546,43 @@ async def list_notifications(
             .where(
                 Ticket.id.in_(ticket_ids),
                 Project.organization_id == user_org_id,
+                Ticket.project_id.in_(accessible_project_ids),
             )
         )
         for tid, tnum in t_res.all():
             if tnum:
                 ticket_map[tid] = tnum
 
-    items = [_format_notification_item(n, user_name_map, ticket_map) for n in notifications]
+    task_map = {}
+    if task_ids:
+        tk_res = await db.execute(
+            select(Task.id, Task.task_number)
+            .where(
+                Task.id.in_(task_ids),
+                Task.organization_id == user_org_id,
+                or_(Task.project_id.is_(None), Task.project_id.in_(accessible_project_ids)),
+            )
+        )
+        for tkid, tknum in tk_res.all():
+            if tknum:
+                task_map[tkid] = tknum
+
+    discussion_map = {}
+    if discussion_ids:
+        d_res = await db.execute(
+            select(Discussion.id, Discussion.title)
+            .join(Project, Discussion.project_id == Project.id)
+            .where(
+                Discussion.id.in_(discussion_ids),
+                Project.organization_id == user_org_id,
+                Discussion.project_id.in_(accessible_project_ids),
+            )
+        )
+        for did, dtitle in d_res.all():
+            if dtitle:
+                discussion_map[did] = dtitle
+
+    items = [_format_notification_item(n, user_name_map, ticket_map, task_map, discussion_map) for n in notifications]
 
     return NotificationListResponse(
         items=items,
@@ -248,22 +600,18 @@ async def get_unread_count(
 ):
     """Returns the total number of unread notifications for badge display."""
     user_org_id = _get_user_org_id(current_user)
-    unread_q = select(func.count(Notification.id)).where(
-        Notification.user_id == current_user.id,
-        Notification.organization_id == user_org_id,
-        Notification.is_read.is_(False),
+    unread_res = await db.execute(
+        select(Notification).where(
+            Notification.user_id == current_user.id,
+            Notification.organization_id == user_org_id,
+            Notification.is_read.is_(False),
+        )
     )
-    res = await db.execute(unread_q)
-    count = res.scalar() or 0
-
-    breach_q = select(func.count(Notification.id)).where(
-        Notification.user_id == current_user.id,
-        Notification.organization_id == user_org_id,
-        Notification.is_read.is_(False),
-        Notification.type == "sla_breach",
+    visible_unread, _ = await _filter_accessible_notifications(
+        db, current_user, unread_res.scalars().all(), user_org_id
     )
-    b_res = await db.execute(breach_q)
-    breach_count = b_res.scalar() or 0
+    count = len(visible_unread)
+    breach_count = sum(1 for n in visible_unread if (n.type or "").lower() == "sla_breach")
 
     return UnreadCountResponse(unread_count=count, sla_breach_count=breach_count)
 
@@ -275,15 +623,18 @@ async def get_inbox_count(
 ):
     """Returns unread actionable notification count (assigned tickets, mentions, comments) for the user."""
     user_org_id = _get_user_org_id(current_user)
-    inbox_q = select(func.count(Notification.id)).where(
-        Notification.user_id == current_user.id,
-        Notification.organization_id == user_org_id,
-        Notification.is_read.is_(False),
-        Notification.type.in_(["ticket_assigned", "mention", "comment"])
+    inbox_res = await db.execute(
+        select(Notification).where(
+            Notification.user_id == current_user.id,
+            Notification.organization_id == user_org_id,
+            Notification.is_read.is_(False),
+            Notification.type.in_(INBOX_NOTIFICATION_TYPES),
+        )
     )
-    res = await db.execute(inbox_q)
-    count = res.scalar() or 0
-    return InboxCountResponse(inbox_count=count)
+    visible_inbox, _ = await _filter_accessible_notifications(
+        db, current_user, inbox_res.scalars().all(), user_org_id
+    )
+    return InboxCountResponse(inbox_count=len(visible_inbox))
 
 
 @router.patch("/{notification_id}/read", summary="Mark a notification as read")
@@ -305,16 +656,30 @@ async def mark_notification_read(
     if not notif:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Notification not found")
 
+    visible_single, accessible_project_ids = await _filter_accessible_notifications(
+        db, current_user, [notif], user_org_id
+    )
+    if not visible_single:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Notification not found")
+
     notif.is_read = True
     await db.commit()
 
-    unread_q = select(func.count(Notification.id)).where(
-        Notification.user_id == current_user.id,
-        Notification.organization_id == user_org_id,
-        Notification.is_read.is_(False),
+    unread_res = await db.execute(
+        select(Notification).where(
+            Notification.user_id == current_user.id,
+            Notification.organization_id == user_org_id,
+            Notification.is_read.is_(False),
+        )
     )
-    unread_res = await db.execute(unread_q)
-    new_unread = unread_res.scalar() or 0
+    visible_unread, _ = await _filter_accessible_notifications(
+        db,
+        current_user,
+        unread_res.scalars().all(),
+        user_org_id,
+        accessible_project_ids=accessible_project_ids,
+    )
+    new_unread = len(visible_unread)
 
     await ws_manager.broadcast_to_user(
         current_user.id,
@@ -335,18 +700,27 @@ async def mark_all_notifications_read(
 ):
     """Mark every unread notification as read for the authenticated user."""
     user_org_id = _get_user_org_id(current_user)
-    stmt = (
-        update(Notification)
-        .where(
+    unread_res = await db.execute(
+        select(Notification).where(
             Notification.user_id == current_user.id,
             Notification.organization_id == user_org_id,
             Notification.is_read.is_(False),
         )
-        .values(is_read=True)
     )
-    res = await db.execute(stmt)
-    await db.commit()
-    count = res.rowcount if hasattr(res, "rowcount") else 0
+    visible_unread, _ = await _filter_accessible_notifications(
+        db, current_user, unread_res.scalars().all(), user_org_id
+    )
+    visible_ids = [n.id for n in visible_unread]
+    count = 0
+    if visible_ids:
+        stmt = (
+            update(Notification)
+            .where(Notification.id.in_(visible_ids))
+            .values(is_read=True)
+        )
+        res = await db.execute(stmt)
+        await db.commit()
+        count = res.rowcount if hasattr(res, "rowcount") and res.rowcount is not None else len(visible_ids)
 
     await ws_manager.broadcast_to_user(
         current_user.id,
@@ -384,14 +758,18 @@ async def notifications_ws(
     target_ws = workspace_id or user_org_id
     await ws_manager.connect(websocket, target_ws, user_id=user.id)
 
-    # Send current unread count on connect
-    unread_q = select(func.count(Notification.id)).where(
-        Notification.user_id == user.id,
-        Notification.organization_id == user_org_id,
-        Notification.is_read.is_(False),
+    # Send current unread count on connect (filtered for restricted project visibility)
+    unread_res = await db.execute(
+        select(Notification).where(
+            Notification.user_id == user.id,
+            Notification.organization_id == user_org_id,
+            Notification.is_read.is_(False),
+        )
     )
-    res = await db.execute(unread_q)
-    unread = res.scalar() or 0
+    visible_unread, _ = await _filter_accessible_notifications(
+        db, user, unread_res.scalars().all(), user_org_id
+    )
+    unread = len(visible_unread)
     await websocket.send_text(json.dumps({"event": "init", "unread_count": unread}))
 
     try:
@@ -420,6 +798,8 @@ async def notifications_ws(
                 msg = json.loads(raw_data)
                 ev = (msg.get("event") or msg.get("type") or "").lower()
                 if ev in ("heartbeat", "ping"):
+                    if not await revalidate_ws_membership(websocket, user.id, user_org_id, db):
+                        break
                     await websocket.send_text(json.dumps({"event": "pong", "timestamp": now.isoformat()}))
                 elif ev in ("presence", "set_presence"):
                     new_pres = (msg.get("presence") or msg.get("status") or "").lower()

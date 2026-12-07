@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { useParams, useOutletContext } from 'react-router-dom';
 import projectsService from '../../services/projectsService';
 import Avatar from '../../components/common/Avatar';
@@ -13,6 +13,8 @@ export const ProjectActivityTab = () => {
   const { id } = useParams();
   const context = useOutletContext();
   const project = context?.project;
+  const taskSyncVersion = context?.taskSyncVersion || 0;
+  const hasMountedSyncRef = useRef(false);
 
   const [activities, setActivities] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -29,9 +31,9 @@ export const ProjectActivityTab = () => {
     { key: 'discussions', label: 'Discussions', count: activities.filter(a => a.category === 'discussions').length },
   ];
 
-  const fetchActivities = async () => {
+  const fetchActivities = useCallback(async ({ silent = false } = {}) => {
     try {
-      setLoading(true);
+      if (!silent) setLoading(true);
       const data = await projectsService.getProjectActivity(id, {
         category: activeCategory !== 'all' ? activeCategory : undefined,
         actor_id: selectedActor !== 'all' ? selectedActor : undefined,
@@ -42,13 +44,22 @@ export const ProjectActivityTab = () => {
     } catch (err) {
       console.error('Failed to load project activity:', err);
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
-  };
+  }, [id, activeCategory, selectedActor, search]);
 
   useEffect(() => {
+    hasMountedSyncRef.current = false;
     fetchActivities();
   }, [id, activeCategory, selectedActor]);
+
+  useEffect(() => {
+    if (!hasMountedSyncRef.current) {
+      hasMountedSyncRef.current = true;
+      return;
+    }
+    fetchActivities({ silent: true });
+  }, [taskSyncVersion, fetchActivities]);
 
   const handleExportAuditLog = () => {
     try {
@@ -69,6 +80,12 @@ export const ProjectActivityTab = () => {
 
   const getActionBadge = (action) => {
     switch (action) {
+      case 'task_created':
+        return { label: 'Task Created', bg: 'bg-primary-fixed text-primary border-primary/20', icon: 'add_task' };
+      case 'task_status_changed':
+        return { label: 'Task Status', bg: 'bg-status-open/10 text-status-open border-status-open/30', icon: 'sync_alt' };
+      case 'task_deleted':
+        return { label: 'Task Deleted', bg: 'bg-severity-blocker/10 text-severity-blocker border-severity-blocker/30', icon: 'delete' };
       case 'status_change':
         return { label: 'Blocker Escalate', bg: 'bg-severity-blocker/10 text-severity-blocker border-severity-blocker/30', icon: 'report' };
       case 'pr_merged':

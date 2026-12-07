@@ -1,14 +1,20 @@
 import React, { useState, useEffect } from 'react';
+import { useNavigate } from 'react-router-dom';
 import { ticketsService, createTicketsWebSocket } from '../../../services/ticketsService';
 import { projectsService } from '../../../services/projectsService';
 import { authService } from '../../../services/api';
-import EditTicketModal from '../components/EditTicketModal';
-import SeverityChangeModal from '../components/SeverityChangeModal';
-import ChangeDeadlineModal from '../components/ChangeDeadlineModal';
-import ReopenTicketModal from '../components/ReopenTicketModal';
-import CloseTicketModal from '../components/CloseTicketModal';
+import {
+  SlaTimerPill,
+  SlaAlertBanner,
+  SlaAlertDetailModal,
+  useSlaAlerts,
+  useSlaClock,
+} from '../../sla';
+import TicketActionModals from '../components/TicketActionModals';
+import TicketQuickActions from '../components/TicketQuickActions';
 
 export const PriorityIssuesPage = () => {
+  const navigate = useNavigate();
   const [data, setData] = useState({
     kpi: {
       blockers_active: 0,
@@ -36,6 +42,14 @@ export const PriorityIssuesPage = () => {
   // Active contextual modal states
   const [activeModal, setActiveModal] = useState(null);
   const [modalTicket, setModalTicket] = useState(null);
+  const [currentUser, setCurrentUser] = useState(() => authService.getCurrentUserSync());
+  const [inspectAlert, setInspectAlert] = useState(null);
+  const [dismissedAlertIds, setDismissedAlertIds] = useState(() => new Set());
+  const { alerts: slaAlerts, fetchedAtMs: alertsFetchedAtMs, refetch: refetchAlerts } = useSlaAlerts({
+    projectId: selectedProjectId !== 'all' ? selectedProjectId : null,
+  });
+  const slaNowMs = useSlaClock(true, 1000);
+  const activeSlaBannerAlert = slaAlerts.find((a) => !dismissedAlertIds.has(a.id)) || null;
 
   const fetchIssues = async () => {
     try {
@@ -91,6 +105,7 @@ export const PriorityIssuesPage = () => {
       .getCurrentUser()
       .then((user) => {
         if (!isMounted) return;
+        setCurrentUser(user || authService.getCurrentUserSync());
         const workspaceId =
           user?.organization_id ||
           localStorage.getItem('organization_id') ||
@@ -225,7 +240,7 @@ export const PriorityIssuesPage = () => {
             <span className="font-body-sm text-body-sm text-text-secondary font-medium">Across active services</span>
           </div>
           <div className="mt-space-sm flex items-center justify-between text-body-sm text-text-muted">
-            <span>SLA target: 4h</span>
+            <span>Active SLA policy</span>
             <span className="font-label-sm text-label-sm text-text-secondary font-medium">Triage queue</span>
           </div>
         </div>
@@ -266,15 +281,24 @@ export const PriorityIssuesPage = () => {
             <span className="font-headline-xl text-headline-xl text-severity-blocker font-bold">
               {data.kpi.sla_breached}
             </span>
-            <span className="font-body-sm text-body-sm text-text-secondary font-medium">Target: 0 breached</span>
+            <span className="font-body-sm text-body-sm text-text-secondary font-medium">Active SLA breaches</span>
           </div>
           <div className="mt-space-sm flex items-center justify-between text-body-sm text-text-muted">
             <span className="flex items-center gap-1 text-severity-blocker font-medium">
-              <span className="material-symbols-outlined text-[14px]">warning</span> Escalate to VP Ops
+              <span className="material-symbols-outlined text-[14px]">warning</span> Immediate triage required
             </span>
           </div>
         </div>
       </div>
+
+      {/* Active SLA Warning / Breach Banner (Prompt 51) */}
+      {activeSlaBannerAlert && (
+        <SlaAlertBanner
+          alert={activeSlaBannerAlert}
+          onInspect={(a) => setInspectAlert(a)}
+          onDismiss={(id) => setDismissedAlertIds((prev) => new Set([...prev, id]))}
+        />
+      )}
 
       {/* Filter & Search Bar */}
       <div className="bg-surface-card rounded-xl p-space-md shadow-sm border border-border-subtle space-y-space-md">
@@ -409,6 +433,13 @@ export const PriorityIssuesPage = () => {
                       <span className="px-2 py-0.5 rounded-full bg-status-wip/15 text-status-wip font-label-sm text-label-sm font-semibold capitalize">
                         {ticket.status}
                       </span>
+                      {ticket.ack_status === 'pending' && ticket.is_overdue && (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-severity-blocker text-on-error font-label-sm text-label-sm font-semibold">
+                          <span className="material-symbols-outlined text-[12px]">hourglass_disabled</span>
+                          <span>Ack Overdue</span>
+                        </span>
+                      )}
+                      <SlaTimerPill ticket={ticket} nowMs={slaNowMs} fetchedAtMs={alertsFetchedAtMs} />
                     </div>
                     <h3 className="font-headline-sm text-headline-sm text-text-primary truncate">
                       {ticket.title}
@@ -429,54 +460,14 @@ export const PriorityIssuesPage = () => {
                     </div>
                   </div>
 
-                  <div className="flex items-center gap-space-xs">
-                    <button
-                      type="button"
-                      onClick={() => openModal('edit', ticket)}
-                      className="h-8 px-2.5 bg-canvas-main hover:bg-surface-container rounded font-label-sm text-label-sm text-text-secondary"
-                    >
-                      Edit
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => navigate(`/workspace/tickets/${ticket.id}`)}
-                      className="h-8 px-2.5 bg-canvas-main hover:bg-surface-container rounded font-label-sm text-label-sm text-text-secondary"
-                      title="Manage ticket lifecycle on detail page"
-                    >
-                      Lifecycle
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => openModal('severity', ticket)}
-                      className="h-8 px-2.5 bg-canvas-main hover:bg-surface-container rounded font-label-sm text-label-sm text-text-secondary"
-                    >
-                      Severity
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => openModal('deadline', ticket)}
-                      className="h-8 px-2.5 bg-canvas-main hover:bg-surface-container rounded font-label-sm text-label-sm text-text-secondary"
-                    >
-                      Deadline
-                    </button>
-                    {ticket.status === 'closed' || ticket.status === 'resolved' ? (
-                      <button
-                        type="button"
-                        onClick={() => openModal('reopen', ticket)}
-                        className="h-8 px-2.5 bg-canvas-main hover:bg-surface-container rounded font-label-sm text-label-sm text-primary"
-                      >
-                        Reopen
-                      </button>
-                    ) : (
-                      <button
-                        type="button"
-                        onClick={() => openModal('close', ticket)}
-                        className="h-8 px-2.5 bg-canvas-main hover:bg-surface-container rounded font-label-sm text-label-sm text-text-muted hover:text-severity-blocker"
-                      >
-                        Close
-                      </button>
-                    )}
-                  </div>
+                  <TicketQuickActions
+                    currentUser={currentUser}
+                    ticket={ticket}
+                    variant="pill"
+                    showCloseReopen={true}
+                    onOpenModal={openModal}
+                    onNavigateDetails={(t) => navigate(`/workspace/tickets/${t.id}`)}
+                  />
                 </div>
               </div>
             ))
@@ -536,6 +527,13 @@ export const PriorityIssuesPage = () => {
                       <span className="px-2 py-0.5 rounded-full bg-status-wip/15 text-status-wip font-label-sm text-label-sm font-semibold capitalize">
                         {ticket.status}
                       </span>
+                      {ticket.ack_status === 'pending' && ticket.is_overdue && (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-severity-blocker text-on-error font-label-sm text-label-sm font-semibold">
+                          <span className="material-symbols-outlined text-[12px]">hourglass_disabled</span>
+                          <span>Ack Overdue</span>
+                        </span>
+                      )}
+                      <SlaTimerPill ticket={ticket} nowMs={slaNowMs} fetchedAtMs={alertsFetchedAtMs} />
                     </div>
                     <h3 className="font-headline-sm text-headline-sm text-text-primary truncate">
                       {ticket.title}
@@ -555,54 +553,14 @@ export const PriorityIssuesPage = () => {
                     </div>
                   </div>
 
-                  <div className="flex items-center gap-space-xs">
-                    <button
-                      type="button"
-                      onClick={() => openModal('edit', ticket)}
-                      className="h-8 px-2.5 bg-canvas-main hover:bg-surface-container rounded font-label-sm text-label-sm text-text-secondary"
-                    >
-                      Edit
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => navigate(`/workspace/tickets/${ticket.id}`)}
-                      className="h-8 px-2.5 bg-canvas-main hover:bg-surface-container rounded font-label-sm text-label-sm text-text-secondary"
-                      title="Manage ticket lifecycle on detail page"
-                    >
-                      Lifecycle
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => openModal('severity', ticket)}
-                      className="h-8 px-2.5 bg-canvas-main hover:bg-surface-container rounded font-label-sm text-label-sm text-text-secondary"
-                    >
-                      Severity
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => openModal('deadline', ticket)}
-                      className="h-8 px-2.5 bg-canvas-main hover:bg-surface-container rounded font-label-sm text-label-sm text-text-secondary"
-                    >
-                      Deadline
-                    </button>
-                    {ticket.status === 'closed' || ticket.status === 'resolved' ? (
-                      <button
-                        type="button"
-                        onClick={() => openModal('reopen', ticket)}
-                        className="h-8 px-2.5 bg-canvas-main hover:bg-surface-container rounded font-label-sm text-label-sm text-primary"
-                      >
-                        Reopen
-                      </button>
-                    ) : (
-                      <button
-                        type="button"
-                        onClick={() => openModal('close', ticket)}
-                        className="h-8 px-2.5 bg-canvas-main hover:bg-surface-container rounded font-label-sm text-label-sm text-text-muted hover:text-severity-blocker"
-                      >
-                        Close
-                      </button>
-                    )}
-                  </div>
+                  <TicketQuickActions
+                    currentUser={currentUser}
+                    ticket={ticket}
+                    variant="pill"
+                    showCloseReopen={true}
+                    onOpenModal={openModal}
+                    onNavigateDetails={(t) => navigate(`/workspace/tickets/${t.id}`)}
+                  />
                 </div>
               </div>
             ))
@@ -610,36 +568,22 @@ export const PriorityIssuesPage = () => {
         </div>
       </div>
 
-      {/* Render Contextual Modals */}
-      <EditTicketModal
-        isOpen={activeModal === 'edit'}
+      {/* Centralized Contextual Modals (Prompts 42-48) */}
+      <TicketActionModals
+        activeModal={activeModal}
+        modalTicket={modalTicket}
         onClose={closeModal}
-        ticket={modalTicket}
-        onUpdated={onTicketUpdated}
+        onUpdated={() => {
+          onTicketUpdated();
+          refetchAlerts({ silent: true });
+        }}
       />
-      <SeverityChangeModal
-        isOpen={activeModal === 'severity'}
-        onClose={closeModal}
-        ticket={modalTicket}
-        onUpdated={onTicketUpdated}
-      />
-      <ChangeDeadlineModal
-        isOpen={activeModal === 'deadline'}
-        onClose={closeModal}
-        ticket={modalTicket}
-        onUpdated={onTicketUpdated}
-      />
-      <ReopenTicketModal
-        isOpen={activeModal === 'reopen'}
-        onClose={closeModal}
-        ticket={modalTicket}
-        onUpdated={onTicketUpdated}
-      />
-      <CloseTicketModal
-        isOpen={activeModal === 'close'}
-        onClose={closeModal}
-        ticket={modalTicket}
-        onUpdated={onTicketUpdated}
+
+      {/* SLA Alert Inspection Modal */}
+      <SlaAlertDetailModal
+        alert={inspectAlert}
+        isOpen={Boolean(inspectAlert)}
+        onClose={() => setInspectAlert(null)}
       />
     </div>
   );

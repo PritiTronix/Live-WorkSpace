@@ -3,6 +3,7 @@ import { useNavigate, Link } from 'react-router-dom';
 import { Building2, ArrowLeft, AlertCircle, CheckCircle2, Loader2, RefreshCw, Send, ArrowRight } from 'lucide-react';
 import { organizationService, authService, getApiErrorMessage } from '../../../services/api';
 import { useAuth } from '../../../context/AuthContext';
+import { useToast } from '../../../context/ToastContext';
 
 export const INDUSTRY_OPTIONS = [
   { value: 'technology', label: 'Technology & Software' },
@@ -33,6 +34,7 @@ export const SIZE_RANGE_OPTIONS = [
 export const CreateOrgPage = () => {
   const navigate = useNavigate();
   const { refreshUser } = useAuth();
+  const toast = useToast();
 
   // All fields empty by default on placeholder options
   const [name, setName] = useState('');
@@ -157,9 +159,12 @@ export const CreateOrgPage = () => {
       // Force authoritative fresh session check: clears in-flight promise and cached user
       const refreshedUser = await refreshUser({ force: true });
 
-      // Only navigate to dashboard when the refreshed user has organization_required false
+      // Only navigate when the refreshed user has organization_required false
       if (refreshedUser && !refreshedUser.organization_required) {
-        navigate('/workspace/dashboard', { replace: true });
+        toast.success(`Workspace "${trimmedName}" created.`);
+        const destination =
+          refreshedUser.onboarding_completed === false ? '/onboarding/profile' : '/workspace/dashboard';
+        navigate(destination, { replace: true });
       } else {
         setErrorState({
           type: 'server_error',

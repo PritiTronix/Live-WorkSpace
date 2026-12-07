@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { useParams, useOutletContext, useNavigate } from 'react-router-dom';
 import projectsService from '../../services/projectsService';
 import { getApiErrorMessage, resolveApiUrl } from '../../services/api';
@@ -48,6 +48,8 @@ export const ProjectOverviewTab = () => {
   const { id } = useParams();
   const navigate = useNavigate();
   const context = useOutletContext();
+  const taskSyncVersion = context?.taskSyncVersion || 0;
+  const hasMountedSyncRef = useRef(false);
 
   // Section States: independent loading, data, and error
   const [burndownState, setBurndownState] = useState({ data: null, loading: true, error: null });
@@ -101,24 +103,42 @@ export const ProjectOverviewTab = () => {
   }, [id]);
 
   // 5. Fetch Activity
-  const fetchActivity = useCallback(async () => {
+  const fetchActivity = useCallback(async ({ silent = false } = {}) => {
     try {
-      setActivityState((prev) => ({ ...prev, loading: true, error: null }));
-      const data = await projectsService.getProjectActivity(id);
+      if (!silent) {
+        setActivityState((prev) => ({ ...prev, loading: true, error: null }));
+      }
+      const data = await projectsService.getProjectOverviewActivity(id);
       setActivityState({ data: Array.isArray(data) ? data : [], loading: false, error: null });
     } catch (err) {
-      setActivityState({ data: [], loading: false, error: formatErrorMessage(err) });
+      if (!silent) {
+        setActivityState({ data: [], loading: false, error: formatErrorMessage(err) });
+      }
     }
   }, [id]);
 
   // Concurrently initiate all section requests on mount / id change
   useEffect(() => {
+    hasMountedSyncRef.current = false;
     fetchBurndown();
     fetchMilestones();
     fetchWorkload();
     fetchUrgentTickets();
     fetchActivity();
   }, [fetchBurndown, fetchMilestones, fetchWorkload, fetchUrgentTickets, fetchActivity]);
+
+  // Silently refresh workload, burndown, and activity when project tasks change
+  useEffect(() => {
+    if (!hasMountedSyncRef.current) {
+      hasMountedSyncRef.current = true;
+      return;
+    }
+    Promise.all([
+      projectsService.getProjectBurndown(id).then((d) => setBurndownState({ data: d, loading: false, error: null })).catch(() => {}),
+      projectsService.getProjectWorkload(id).then((d) => setWorkloadState({ data: Array.isArray(d) ? d : [], loading: false, error: null })).catch(() => {}),
+      fetchActivity({ silent: true }),
+    ]);
+  }, [taskSyncVersion, id, fetchActivity]);
 
   const burndown = burndownState.data;
   const milestones = milestonesState.data;

@@ -58,6 +58,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from backend.app.enums import PresenceStatus, AccountState, OPEN_TICKET_STATUSES
 from backend.app.models import User, Membership, Project, Task, Ticket, UserInvitation
 from backend.app.core.websockets import ws_manager
+from backend.app.services.membership_auth import normalize_org_role
+from backend.app.utils.user_prefs import extract_user_bio
 
 # Baseline capacity assumption: 5 concurrent open items (tasks + tickets) per available member = 100% load
 PER_MEMBER_CAPACITY: int = 5
@@ -211,6 +213,7 @@ async def get_organization_workforce_data(
     team: Optional[str] = None,
     project_id: Optional[str] = None,
     period_start: Optional[datetime] = None,
+    accessible_project_ids: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
     """
     Unified backend query strictly scoped to caller's verified organization.
@@ -258,12 +261,14 @@ async def get_organization_workforce_data(
     pending_invitations = inv_res.scalars().all()
     pending_count = len(pending_invitations)
 
-    # 4. Fetch assigned active tasks scoped to organization
+    # 4. Fetch assigned active tasks scoped to organization (and accessible projects when specified)
     task_stmt = select(Task.assignee_id).where(
         Task.organization_id == organization_id,
         Task.status.notin_(["done", "cancelled"]),
         Task.assignee_id.isnot(None),
     )
+    if accessible_project_ids is not None:
+        task_stmt = task_stmt.where(or_(Task.project_id.is_(None), Task.project_id.in_(accessible_project_ids)))
     if project_id:
         task_stmt = task_stmt.where(Task.project_id == project_id)
     if period_start:
@@ -271,7 +276,7 @@ async def get_organization_workforce_data(
     task_res = await db.execute(task_stmt)
     active_tasks = task_res.scalars().all()
 
-    # 5. Fetch assigned active tickets scoped to organization
+    # 5. Fetch assigned active tickets scoped to organization (and accessible projects when specified)
     ticket_stmt = (
         select(Ticket.assignee_id)
         .join(Project, Ticket.project_id == Project.id)
@@ -281,6 +286,8 @@ async def get_organization_workforce_data(
             Ticket.assignee_id.isnot(None),
         )
     )
+    if accessible_project_ids is not None:
+        ticket_stmt = ticket_stmt.where(Ticket.project_id.in_(accessible_project_ids))
     if project_id:
         ticket_stmt = ticket_stmt.where(Ticket.project_id == project_id)
     if period_start:
@@ -307,7 +314,8 @@ async def get_organization_workforce_data(
     role_counts: Dict[str, int] = {}
 
     for uid, u in users_by_id.items():
-        role = membership_roles.get(uid, u.role or "member")
+        raw_role = membership_roles.get(uid, u.role or "member")
+        role = normalize_org_role(raw_role)
         m_status = membership_statuses.get(uid, "active")
 
         # Account state: active if user.is_active is True and membership status is 'active'
@@ -362,6 +370,7 @@ async def get_organization_workforce_data(
             "phone": u.phone,
             "slack_handle": u.slack_handle,
             "on_call_role": u.on_call_role,
+            "bio": extract_user_bio(u),
             "active_tasks_count": u_tasks,
             "active_tickets_count": u_tickets,
             "active_items_count": u_tasks + u_tickets,

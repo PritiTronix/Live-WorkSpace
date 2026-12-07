@@ -1,5 +1,8 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useContext } from 'react';
+import { AuthContext } from '../../../context/AuthContext';
+import { authService } from '../../../services/api';
 import { ticketsService } from '../../../services/ticketsService';
+import { getReviewerRoleLabel } from '../utils/ticketPermissions';
 
 export const CloseTicketModal = ({
   isOpen,
@@ -9,6 +12,10 @@ export const CloseTicketModal = ({
   onUpdated,
   onError,
 }) => {
+  const authContext = useContext(AuthContext);
+  const currentUser = authContext?.user || authService.getCurrentUserSync();
+  const reviewerRoleLabel = getReviewerRoleLabel(currentUser, ticket);
+
   const [resolutionSummary, setResolutionSummary] = useState('');
   const [commitSha, setCommitSha] = useState('');
   const [prReference, setPrReference] = useState('');
@@ -16,16 +23,18 @@ export const CloseTicketModal = ({
   const [error, setError] = useState(null);
   const submittingRef = useRef(false);
 
+  const defaultVerifyNote = `Verified and closed by ${reviewerRoleLabel.toLowerCase()}.`;
+
   useEffect(() => {
     if (isOpen && ticket) {
-      setResolutionSummary(isVerifyClose ? 'Verified and closed by organization owner.' : '');
+      setResolutionSummary(isVerifyClose ? defaultVerifyNote : '');
       setCommitSha('');
       setPrReference('');
       setError(null);
       setSubmitting(false);
       submittingRef.current = false;
     }
-  }, [isOpen, ticket, isVerifyClose]);
+  }, [isOpen, ticket, isVerifyClose, defaultVerifyNote]);
 
   if (!isOpen || !ticket) return null;
 
@@ -34,7 +43,7 @@ export const CloseTicketModal = ({
     if (submittingRef.current) return;
     submittingRef.current = true;
 
-    const summary = resolutionSummary.trim() || (isVerifyClose ? 'Verified and closed by organization owner.' : '');
+    const summary = resolutionSummary.trim() || (isVerifyClose ? defaultVerifyNote : '');
 
     setSubmitting(true);
     setError(null);
@@ -47,7 +56,7 @@ export const CloseTicketModal = ({
       const payload = {
         message: summary,
         resolution_summary: summary,
-        verified_by: isVerifyClose ? 'Owner Verified' : 'Reporter',
+        verified_by: isVerifyClose ? `${reviewerRoleLabel} Verified` : 'Reporter',
         pr_or_commit: prOrCommit || undefined,
         operational_signoff: true,
         version: ticket.version ?? 0,
@@ -85,7 +94,7 @@ export const CloseTicketModal = ({
             <div className="flex items-center gap-space-xs">
               <span className="w-2 h-2 rounded-full bg-status-closed" />
               <span className="font-label-sm text-label-sm text-text-muted uppercase tracking-wider">
-                Owner Action
+                {reviewerRoleLabel} Action
               </span>
             </div>
             <h2 className="font-headline-md text-headline-md text-text-primary tracking-tight">
@@ -147,13 +156,13 @@ export const CloseTicketModal = ({
               <div>
                 <p className="font-semibold text-text-primary">Confirmation</p>
                 <p>
-                  You are verifying and closing this ticket as the organization owner. This action finalizes the incident SLA and moves the ticket to closed state.
+                  You are verifying and closing this ticket as {reviewerRoleLabel}. This action finalizes the incident SLA and moves the ticket to closed state.
                 </p>
               </div>
             </div>
           ) : (
             <div className="p-3 bg-surface-container-low rounded-lg text-body-sm text-text-secondary">
-              As the organization owner, confirm that work is complete and this ticket can be closed.
+              As {reviewerRoleLabel}, confirm that work is complete and this ticket can be closed.
             </div>
           )}
 

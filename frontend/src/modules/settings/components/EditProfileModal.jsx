@@ -25,6 +25,7 @@ export const EditProfileModal = ({ isOpen, onClose, user, onProfileUpdated }) =>
     department: '',
     slack_handle: '',
     phone: '',
+    bio: '',
     avatar_url: '',
   });
 
@@ -46,6 +47,7 @@ export const EditProfileModal = ({ isOpen, onClose, user, onProfileUpdated }) =>
         department: user.department || '',
         slack_handle: user.slack_handle || '',
         phone: user.phone || '',
+        bio: user.bio || '',
         avatar_url: user.avatar_url || '',
       });
       setSelectedFile(null);
@@ -202,6 +204,7 @@ export const EditProfileModal = ({ isOpen, onClose, user, onProfileUpdated }) =>
         department: formData.department.trim() || null,
         phone: formData.phone.trim() || null,
         slack_handle: formData.slack_handle.trim() || null,
+        bio: formData.bio.trim() || null,
       };
 
       const updated = await settingsService.updateProfile(payload);
@@ -210,7 +213,7 @@ export const EditProfileModal = ({ isOpen, onClose, user, onProfileUpdated }) =>
         updated.avatar_url = finalAvatarUrl;
       }
 
-      // Sync updated user to localStorage and dispatch event for immediate reactivity
+      // Sync updated user to localStorage and dispatch events for immediate reactivity
       try {
         localStorage.setItem('user', JSON.stringify(updated));
       } catch (e) {
@@ -218,6 +221,7 @@ export const EditProfileModal = ({ isOpen, onClose, user, onProfileUpdated }) =>
       }
 
       window.dispatchEvent(new CustomEvent('user-profile-updated', { detail: updated }));
+      window.dispatchEvent(new CustomEvent('auth-user-updated', { detail: updated }));
 
       if (onProfileUpdated) {
         onProfileUpdated(updated);
@@ -569,6 +573,44 @@ export const EditProfileModal = ({ isOpen, onClose, user, onProfileUpdated }) =>
                 {fieldErrors.phone && (
                   <p className="text-xs font-semibold text-[#ba1a1a] dark:text-[#ffb4ab]">
                     {fieldErrors.phone}
+                  </p>
+                )}
+              </div>
+
+              {/* Bio */}
+              <div className="flex flex-col gap-1.5 sm:col-span-2">
+                <div className="flex items-center justify-between">
+                  <label className="text-xs font-bold text-[#141529] dark:text-white">
+                    Bio / Summary
+                  </label>
+                  <span className="text-[11px] text-[#9C9CA9] tabular-nums">
+                    {(formData.bio || '').length}/500
+                  </span>
+                </div>
+                <textarea
+                  rows={3}
+                  maxLength={500}
+                  value={formData.bio}
+                  placeholder="Share your role focus, specialties, or working hours..."
+                  onChange={(e) => {
+                    setFormData((p) => ({ ...p, bio: e.target.value }));
+                    if (fieldErrors.bio) {
+                      setFieldErrors((prev) => {
+                        const r = { ...prev };
+                        delete r.bio;
+                        return r;
+                      });
+                    }
+                  }}
+                  className={`px-3.5 py-2.5 rounded-lg bg-white dark:bg-[#141529] border ${
+                    fieldErrors.bio
+                      ? 'border-[#ba1a1a] focus:ring-[#ba1a1a]/30'
+                      : 'border-[#E5E5EF] dark:border-[#2e2f41] focus:ring-[#6040F0]/30'
+                  } text-[#141529] dark:text-white text-sm focus:outline-none focus:ring-2 shadow-xs resize-none`}
+                />
+                {fieldErrors.bio && (
+                  <p className="text-xs font-semibold text-[#ba1a1a] dark:text-[#ffb4ab]">
+                    {fieldErrors.bio}
                   </p>
                 )}
               </div>

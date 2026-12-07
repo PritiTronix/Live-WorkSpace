@@ -1,11 +1,19 @@
 import React, { useState, useEffect } from 'react';
 import { Link } from 'react-router-dom';
 import { auditLogsService } from '../../../services/auditLogsService';
+import { authService } from '../../../services/api';
 import LogDetailDrawer from '../components/LogDetailDrawer';
 import AuditExportDialog from '../components/AuditExportDialog';
 import { resolveApiUrl } from '../../../utils/apiUrl';
+import { canAccessOrgAuditLogs } from '../../roles-permissions/constants/roleDefinitions';
+import { EmptyState, ErrorState } from '../../design-system';
+import { useToast } from '../../../context/ToastContext';
+import { resolveCollectionViewState, COLLECTION_STATES } from '../../../utils/emptyStateResolver';
 
 export const SystemActivityLogsPage = () => {
+  const currentUser = authService.getCurrentUserSync();
+  const isAuthorizedForAuditLogs = canAccessOrgAuditLogs(currentUser);
+
   // Filters & Pagination State
   const [search, setSearch] = useState('');
   const [timeHorizon, setTimeHorizon] = useState('7d');
@@ -20,21 +28,32 @@ export const SystemActivityLogsPage = () => {
   // Data State
   const [logsData, setLogsData] = useState(null);
   const [isLoading, setIsLoading] = useState(true);
+  const [loadError, setLoadError] = useState(null);
   const [lastFetchedAt, setLastFetchedAt] = useState(null);
   const [selectedLogId, setSelectedLogId] = useState(null);
   const [isExportOpen, setIsExportOpen] = useState(false);
+  const toast = useToast();
 
   // Load real organization actors for filter dropdown (F-12)
   useEffect(() => {
+    if (!isAuthorizedForAuditLogs) {
+      setIsLoading(false);
+      return;
+    }
     auditLogsService.getActors().then((data) => {
       setActorsList(Array.isArray(data) ? data : []);
     }).catch(() => {
       setActorsList([]);
     });
-  }, []);
+  }, [isAuthorizedForAuditLogs]);
 
   const fetchLogs = () => {
+    if (!isAuthorizedForAuditLogs) {
+      setIsLoading(false);
+      return;
+    }
     setIsLoading(true);
+    setLoadError(null);
     auditLogsService
       .listLogs({
         search: search.trim() || undefined,
@@ -53,13 +72,45 @@ export const SystemActivityLogsPage = () => {
       })
       .catch((err) => {
         console.error('Failed to load audit logs:', err);
+        setLoadError('Unable to load activity logs. Please retry.');
+        toast.apiError(err, 'Unable to load activity logs.');
         setIsLoading(false);
       });
   };
 
   useEffect(() => {
     fetchLogs();
-  }, [timeHorizon, eventType, severity, statusFilter, actorId, page, pageSize]);
+  }, [isAuthorizedForAuditLogs, timeHorizon, eventType, severity, statusFilter, actorId, page, pageSize]);
+
+  if (!isAuthorizedForAuditLogs) {
+    return (
+      <div className="p-space-lg max-w-3xl mx-auto">
+        <div
+          className="bg-surface-card border border-border-subtle rounded-2xl p-8 text-center space-y-4 shadow-sm"
+          role="alert"
+        >
+          <div className="w-12 h-12 rounded-2xl bg-error-container/30 text-severity-blocker flex items-center justify-center mx-auto">
+            <span className="material-symbols-outlined text-[24px]">lock</span>
+          </div>
+          <div className="space-y-1">
+            <h1 className="font-headline-md text-headline-md text-text-primary">
+              Organization Audit Logs Restricted
+            </h1>
+            <p className="font-body-md text-body-md text-text-secondary max-w-md mx-auto">
+              Organization-wide audit logs and exports are available only to Workspace Owners and Administrators. Project and ticket activity remains accessible within authorized workspaces.
+            </p>
+          </div>
+          <Link
+            to="/workspace/dashboard"
+            className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-btn-primary text-on-primary font-label-md text-label-md font-semibold hover:bg-primary-hover transition-colors"
+          >
+            <span className="material-symbols-outlined text-[18px]">arrow_back</span>
+            <span>Back to Workspace</span>
+          </Link>
+        </div>
+      </div>
+    );
+  }
 
   // Handle search with enter or button
   const handleSearchSubmit = (e) => {
@@ -439,15 +490,61 @@ export const SystemActivityLogsPage = () => {
                     </div>
                   </td>
                 </tr>
-              ) : items.length === 0 ? (
+              ) : loadError ? (
                 <tr>
-                  <td colSpan={8} className="py-12 text-center text-text-muted">
-                    <span className="material-symbols-outlined text-[36px] text-text-muted/60 block mb-2">
-                      inbox
-                    </span>
-                    No activity records found matching the current criteria.
+                  <td colSpan={8} className="p-6">
+                    <ErrorState
+                      variant="500"
+                      title="Unable to Load Activity Logs"
+                      description={loadError}
+                      onRetry={fetchLogs}
+                    />
                   </td>
                 </tr>
+              ) : items.length === 0 ? (
+                (() => {
+                  const hasAuditFilters =
+                    eventType !== 'all' ||
+                    severity !== 'all' ||
+                    statusFilter !== 'all' ||
+                    actorId !== 'all';
+                  const auditViewState = resolveCollectionViewState({
+                    loading: isLoading,
+                    error: loadError,
+                    items,
+                    searchQuery: search,
+                    hasActiveFilters: hasAuditFilters,
+                  });
+                  const isSearch = auditViewState === COLLECTION_STATES.EMPTY_SEARCH;
+                  const isFiltered = auditViewState === COLLECTION_STATES.EMPTY_FILTERED;
+                  return (
+                    <tr>
+                      <td colSpan={8} className="p-6">
+                        <EmptyState
+                          variant={isSearch ? 'search' : isFiltered ? 'filtered' : 'default'}
+                          icon="history"
+                          title={
+                            isSearch || isFiltered
+                              ? 'No Activity Logs Match Filters'
+                              : 'No Activity Logs Recorded Yet'
+                          }
+                          description={
+                            isSearch || isFiltered
+                              ? 'No activity records matched your current search or filter criteria.'
+                              : 'Workspace activity and governance events will appear here as actions occur.'
+                          }
+                          secondaryAction={
+                            isSearch || isFiltered
+                              ? { label: 'Reset Filters', onClick: handleResetFilters }
+                              : null
+                          }
+                          compact
+                          className="border-0 shadow-none"
+                        />
+                      </td>
+                    </tr>
+                  );
+                })()
               ) : (
                 items.map((log) => (
                   <tr

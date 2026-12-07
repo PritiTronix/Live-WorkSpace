@@ -15,6 +15,8 @@ export const TicketViewSwitcher = ({
   onStatusChange,
   taskFilter = 'all',
   onTaskChange,
+  ackFilter = 'all',
+  onAckChange,
   tasks = [],
   onOpenCreateModal,
   isWsConnected = false,
@@ -142,6 +144,23 @@ export const TicketViewSwitcher = ({
                       {t.task_number || t.key}: {t.title}
                     </option>
                   ))}
+                </select>
+              </div>
+            )}
+
+            {/* Acknowledgment Filter Dropdown */}
+            {onAckChange && (
+              <div className="flex-1 sm:flex-initial">
+                <select
+                  value={ackFilter}
+                  onChange={(e) => onAckChange(e.target.value)}
+                  aria-label="Filter by acknowledgment status"
+                  className="w-full sm:w-auto h-9 px-3 rounded-lg bg-canvas-main border border-border-subtle font-body-sm text-xs sm:text-body-sm text-text-primary focus:outline-none focus:ring-2 focus:ring-primary/20"
+                >
+                  <option value="all">Ack: All</option>
+                  <option value="pending">Awaiting acknowledgment</option>
+                  <option value="accepted">Accepted</option>
+                  <option value="declined">Declined</option>
                 </select>
               </div>
             )}

@@ -10,13 +10,14 @@ from datetime import datetime, timezone
 from fastapi import APIRouter, Depends, Query, status
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
-from sqlalchemy import select, or_, func, desc
+from sqlalchemy import select, or_, and_, exists, func, desc
 from sqlalchemy.orm import selectinload
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.app.database import get_db
 from backend.app.dependencies import get_current_active_user
 from backend.app.models import (
+    Membership,
     Project,
     Task,
     Ticket,
@@ -26,6 +27,7 @@ from backend.app.models import (
     Discussion,
     DiscussionComment,
 )
+from backend.app.services.project_auth import get_accessible_project_ids
 
 router = APIRouter()
 
@@ -88,10 +90,17 @@ async def search_entities(
     offset = (page - 1) * capped_limit
     org_id = current_user.organization_id
     safe_term = f"%{escape_ilike(query_str)}%"
+    accessible_project_ids = await get_accessible_project_ids(
+        db,
+        current_user,
+        organization_id=org_id,
+        allow_org_admin=False,
+    )
 
     # 1. Tickets Filter & Count
     ticket_where = (
         Project.organization_id == org_id,
+        Ticket.project_id.in_(accessible_project_ids),
         or_(
             Ticket.title.ilike(safe_term, escape="\\"),
             Ticket.ticket_number.ilike(safe_term, escape="\\"),
@@ -106,6 +115,7 @@ async def search_entities(
     # 2. Projects Filter & Count
     project_where = (
         Project.organization_id == org_id,
+        Project.id.in_(accessible_project_ids),
         Project.is_archived.is_(False),
         or_(
             Project.name.ilike(safe_term, escape="\\"),
@@ -121,6 +131,7 @@ async def search_entities(
     # 3. Tasks Filter & Count
     task_where = (
         Task.organization_id == org_id,
+        or_(Task.project_id.is_(None), Task.project_id.in_(accessible_project_ids)),
         or_(
             Task.title.ilike(safe_term, escape="\\"),
             Task.task_number.ilike(safe_term, escape="\\"),
@@ -132,9 +143,27 @@ async def search_entities(
     )
     tasks_count = res_task_count.scalar() or 0
 
-    # 4. Employees Filter & Count
+    # 4. Employees Filter & Count (active members only)
     employee_where = (
-        User.organization_id == org_id,
+        User.is_active.is_(True),
+        or_(
+            exists(
+                select(Membership.id).where(
+                    Membership.user_id == User.id,
+                    Membership.organization_id == org_id,
+                    Membership.status == "active",
+                )
+            ),
+            and_(
+                User.organization_id == org_id,
+                ~exists(
+                    select(Membership.id).where(
+                        Membership.user_id == User.id,
+                        Membership.organization_id == org_id,
+                    )
+                ),
+            ),
+        ),
         or_(
             User.full_name.ilike(safe_term, escape="\\"),
             User.email.ilike(safe_term, escape="\\"),
@@ -150,6 +179,7 @@ async def search_entities(
     # 5. Comments Filter & Count across Ticket, Task, and Discussion comments
     t_comment_where = (
         Project.organization_id == org_id,
+        Ticket.project_id.in_(accessible_project_ids),
         TicketComment.content.ilike(safe_term, escape="\\"),
     )
     res_tc_count = await db.execute(
@@ -162,6 +192,7 @@ async def search_entities(
 
     task_comment_where = (
         Task.organization_id == org_id,
+        or_(Task.project_id.is_(None), Task.project_id.in_(accessible_project_ids)),
         TaskComment.body.ilike(safe_term, escape="\\"),
     )
     res_tkc_count = await db.execute(
@@ -173,6 +204,7 @@ async def search_entities(
 
     disc_comment_where = (
         Project.organization_id == org_id,
+        Discussion.project_id.in_(accessible_project_ids),
         DiscussionComment.content.ilike(safe_term, escape="\\"),
     )
     res_dc_count = await db.execute(

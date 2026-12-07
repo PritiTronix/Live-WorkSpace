@@ -3,6 +3,7 @@ import { projectsService } from '../../services/projectsService';
 import { authService, resolveApiUrl } from '../../services/api';
 import Avatar from '../../components/common/Avatar';
 import Modal from '../design-system/components/Modal';
+import { getEffectiveOrgRole } from '../roles-permissions/constants/roleDefinitions';
 
 const PRESET_ICONS = ['rocket_launch', 'hub', 'speed', 'terminal', 'database', 'shield'];
 
@@ -38,9 +39,19 @@ export const EditProjectModal = ({ project, isOpen, onClose, onProjectUpdated })
   const [isSaving, setIsSaving] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
 
-  // Check RBAC permissions: Only project lead, organization admin, or owner can edit
+  // Project SLA Policy states (Owner & authorized Admin only for mutations)
+  const [slaPolicyLoading, setSlaPolicyLoading] = useState(false);
+  const [slaPolicyMode, setSlaPolicyMode] = useState('inherit_workspace');
+  const [initialSlaPolicyMode, setInitialSlaPolicyMode] = useState('inherit_workspace');
+  const [effectivePolicySource, setEffectivePolicySource] = useState('workspace');
+  const [canManageProjectSla, setCanManageProjectSla] = useState(false);
+  const [projectSlaDraft, setProjectSlaDraft] = useState(null);
+  const [initialProjectSlaDraft, setInitialProjectSlaDraft] = useState(null);
+  const [workspaceSlaBaseline, setWorkspaceSlaBaseline] = useState(null);
+
+  // Check RBAC permissions: Only project lead, authorized organization admin, or owner can edit
   const currentUser = authService.getCurrentUserSync();
-  const userRole = (currentUser?.role || '').toLowerCase();
+  const userRole = getEffectiveOrgRole(currentUser, project?.organization_id);
   const canEdit = useMemo(() => {
     if (!currentUser || !project) return false;
     const isOrgAdmin = ['owner', 'admin'].includes(userRole);
@@ -69,6 +80,48 @@ export const EditProjectModal = ({ project, isOpen, onClose, onProjectUpdated })
         .getUsers()
         .then((uList) => setUsers(Array.isArray(uList) ? uList : []))
         .catch((err) => console.error('Failed to fetch users:', err));
+
+      // Fetch project SLA policy configuration & effective policy source
+      setSlaPolicyLoading(true);
+      projectsService
+        .getProjectSlaPolicy(project.id)
+        .then((slaData) => {
+          const mode = slaData?.sla_policy_mode || 'inherit_workspace';
+          const wsPol = slaData?.workspace_policy || {};
+          const projPol = slaData?.project_policy || wsPol;
+          const draft = {
+            timezone: projPol.timezone || wsPol.timezone || 'UTC',
+            working_schedule: projPol.working_schedule || wsPol.working_schedule || '24x7 Continuous Tier-1 Operations',
+            pause_on_hold: projPol.pause_on_hold ?? wsPol.pause_on_hold ?? true,
+            targets: JSON.parse(
+              JSON.stringify(
+                projPol.targets && Object.keys(projPol.targets).length > 0
+                  ? projPol.targets
+                  : wsPol.targets && Object.keys(wsPol.targets).length > 0
+                  ? wsPol.targets
+                  : {
+                      blocker: { response_value: 15, response_unit: 'minutes', resolution_value: 2, resolution_unit: 'hours' },
+                      critical: { response_value: 30, response_unit: 'minutes', resolution_value: 4, resolution_unit: 'hours' },
+                      major: { response_value: 1, response_unit: 'hours', resolution_value: 8, resolution_unit: 'hours' },
+                      minor: { response_value: 4, response_unit: 'hours', resolution_value: 24, resolution_unit: 'hours' },
+                    }
+              )
+            ),
+            thresholds: {
+              warning_consumed_pct: projPol.thresholds?.warning_consumed_pct ?? wsPol.thresholds?.warning_consumed_pct ?? 75,
+              urgent_consumed_pct: projPol.thresholds?.urgent_consumed_pct ?? wsPol.thresholds?.urgent_consumed_pct ?? 90,
+            },
+          };
+          setSlaPolicyMode(mode);
+          setInitialSlaPolicyMode(mode);
+          setEffectivePolicySource(slaData?.effective_policy_source || 'workspace');
+          setCanManageProjectSla(Boolean(slaData?.can_manage));
+          setWorkspaceSlaBaseline(wsPol);
+          setProjectSlaDraft(draft);
+          setInitialProjectSlaDraft(JSON.parse(JSON.stringify(draft)));
+        })
+        .catch((err) => console.warn('Failed to fetch project SLA policy:', err))
+        .finally(() => setSlaPolicyLoading(false));
     }
   }, [project, isOpen]);
 
@@ -79,6 +132,12 @@ export const EditProjectModal = ({ project, isOpen, onClose, onProjectUpdated })
     const initialTarget = project.target_date ? project.target_date.slice(0, 10) : '';
     const initialRestricted = project.visibility === 'private' || project.visibility === 'restricted';
 
+    const slaDirty =
+      canManageProjectSla &&
+      (slaPolicyMode !== initialSlaPolicyMode ||
+        (slaPolicyMode === 'project_specific' &&
+          JSON.stringify(projectSlaDraft) !== JSON.stringify(initialProjectSlaDraft)));
+
     return (
       name !== (project.name || '') ||
       description !== (project.description || '') ||
@@ -88,9 +147,10 @@ export const EditProjectModal = ({ project, isOpen, onClose, onProjectUpdated })
       leadId !== (project.lead_id || '') ||
       startDate !== initialStart ||
       targetDate !== initialTarget ||
-      isRestricted !== initialRestricted
+      isRestricted !== initialRestricted ||
+      slaDirty
     );
-  }, [project, name, description, icon, color, status, leadId, startDate, targetDate, isRestricted]);
+  }, [project, name, description, icon, color, status, leadId, startDate, targetDate, isRestricted, canManageProjectSla, slaPolicyMode, initialSlaPolicyMode, projectSlaDraft, initialProjectSlaDraft]);
 
   // Real duration and remaining time calculations
   const { durationLabel, remainingLabel, remainingBadgeStyle, isInvalidRange } = useMemo(() => {
@@ -158,11 +218,15 @@ export const EditProjectModal = ({ project, isOpen, onClose, onProjectUpdated })
     setIsRestricted(project.visibility === 'private' || project.visibility === 'restricted');
     setIcon(project.icon || 'rocket_launch');
     setColor(project.color || 'bg-primary-container');
+    setSlaPolicyMode(initialSlaPolicyMode);
+    if (initialProjectSlaDraft) {
+      setProjectSlaDraft(JSON.parse(JSON.stringify(initialProjectSlaDraft)));
+    }
     setErrorMsg('');
   };
 
   const handleSave = async () => {
-    if (!canEdit) {
+    if (!canEdit && !canManageProjectSla) {
       setErrorMsg('You do not have permission to edit this project.');
       return;
     }
@@ -181,19 +245,46 @@ export const EditProjectModal = ({ project, isOpen, onClose, onProjectUpdated })
       setIsSaving(true);
       setErrorMsg('');
 
-      const updatePayload = {
-        name: name.trim(),
-        description: description.trim(),
-        icon,
-        color,
-        status,
-        lead_id: leadId || null,
-        start_date: startDate || null,
-        target_date: targetDate || null,
-        visibility: isRestricted ? 'restricted' : 'organization',
-      };
+      let updated = project;
+      if (canEdit) {
+        const updatePayload = {
+          name: name.trim(),
+          description: description.trim(),
+          icon,
+          color,
+          status,
+          lead_id: leadId || null,
+          start_date: startDate || null,
+          target_date: targetDate || null,
+          visibility: isRestricted ? 'restricted' : 'organization',
+        };
+        updated = await projectsService.updateProject(project.id, updatePayload);
+      }
 
-      const updated = await projectsService.updateProject(project.id, updatePayload);
+      const slaChanged =
+        canManageProjectSla &&
+        (slaPolicyMode !== initialSlaPolicyMode ||
+          (slaPolicyMode === 'project_specific' &&
+            JSON.stringify(projectSlaDraft) !== JSON.stringify(initialProjectSlaDraft)));
+      if (slaChanged && projectSlaDraft) {
+        const savedSla = await projectsService.updateProjectSlaPolicy(project.id, {
+          sla_policy_mode: slaPolicyMode,
+          ...(slaPolicyMode === 'project_specific'
+            ? {
+                timezone: projectSlaDraft.timezone,
+                working_schedule: projectSlaDraft.working_schedule,
+                pause_on_hold: projectSlaDraft.pause_on_hold,
+                targets: projectSlaDraft.targets,
+                thresholds: projectSlaDraft.thresholds,
+              }
+            : {}),
+        });
+        setInitialSlaPolicyMode(savedSla.sla_policy_mode);
+        setEffectivePolicySource(savedSla.effective_policy_source);
+        if (updated && typeof updated === 'object') {
+          updated = { ...updated, sla_policy_mode: savedSla.sla_policy_mode };
+        }
+      }
 
       setShowSuccessToast(true);
       if (onProjectUpdated) {
@@ -712,6 +803,219 @@ export const EditProjectModal = ({ project, isOpen, onClose, onProjectUpdated })
                 <p className="font-body-sm text-body-sm text-text-secondary mt-0.5">
                   Restricting project visibility will limit access to assigned members only. Other organization members will not be able to discover or view tasks.
                 </p>
+              </div>
+            </div>
+          )}
+        </div>
+
+        {/* Section 7: Project SLA Policy Configuration */}
+        <div className="space-y-space-sm pt-space-md border-t border-border-subtle">
+          <div className="flex items-center justify-between flex-wrap gap-2">
+            <div>
+              <div className="flex items-center gap-2">
+                <span className="font-label-md text-label-md text-text-primary font-semibold">
+                  Project SLA Policy
+                </span>
+                <span
+                  className={`px-2 py-0.5 rounded-full text-[11px] font-bold uppercase ${
+                    effectivePolicySource === 'project'
+                      ? 'bg-primary-fixed text-primary'
+                      : 'bg-canvas-lavender text-text-secondary'
+                  }`}
+                >
+                  {effectivePolicySource === 'project' ? 'Project Override Active' : 'Inheriting Workspace Policy'}
+                </span>
+              </div>
+              <span className="font-body-sm text-body-sm text-text-secondary block mt-0.5">
+                Existing ticket deadlines and policy snapshots remain unchanged when policy settings are edited.
+              </span>
+            </div>
+
+            <div className="flex items-center p-1 bg-canvas-main rounded-xl border border-border-subtle">
+              <button
+                type="button"
+                disabled={!canManageProjectSla || slaPolicyLoading}
+                onClick={() => setSlaPolicyMode('inherit_workspace')}
+                className={`px-3 py-1.5 rounded-lg font-label-sm text-label-sm transition-all cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
+                  slaPolicyMode === 'inherit_workspace'
+                    ? 'bg-surface-card text-primary font-semibold shadow-sm'
+                    : 'text-text-secondary'
+                }`}
+              >
+                Inherit Workspace
+              </button>
+              <button
+                type="button"
+                disabled={!canManageProjectSla || slaPolicyLoading}
+                onClick={() => setSlaPolicyMode('project_specific')}
+                className={`px-3 py-1.5 rounded-lg font-label-sm text-label-sm transition-all cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
+                  slaPolicyMode === 'project_specific'
+                    ? 'bg-surface-card text-primary font-semibold shadow-sm'
+                    : 'text-text-secondary'
+                }`}
+              >
+                Project-Specific
+              </button>
+            </div>
+          </div>
+
+          {!canManageProjectSla && (
+            <div className="px-3 py-2 rounded-lg bg-canvas-lavender text-text-secondary font-body-sm text-body-sm flex items-center gap-2">
+              <span className="material-symbols-outlined text-[16px]">lock</span>
+              <span>Only Organization Owners and authorized Administrators can change project SLA policies.</span>
+            </div>
+          )}
+
+          {slaPolicyMode === 'inherit_workspace' && workspaceSlaBaseline && (
+            <div className="p-3 rounded-xl bg-canvas-main border border-border-subtle/70 text-xs text-text-secondary flex flex-wrap items-center gap-4">
+              <span><strong>Schedule:</strong> {workspaceSlaBaseline.working_schedule || '24x7'}</span>
+              <span><strong>Timezone:</strong> {workspaceSlaBaseline.timezone || 'UTC'}</span>
+              <span>
+                <strong>Thresholds:</strong>{' '}
+                {workspaceSlaBaseline.thresholds?.warning_consumed_pct ?? 75}% warn /{' '}
+                {workspaceSlaBaseline.thresholds?.urgent_consumed_pct ?? 90}% urgent
+              </span>
+            </div>
+          )}
+
+          {slaPolicyMode === 'project_specific' && projectSlaDraft && (
+            <div className="p-4 rounded-xl bg-canvas-main border border-border-subtle space-y-3">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div>
+                  <label className="font-label-sm text-label-sm text-text-muted uppercase block mb-1">
+                    Timezone (IANA)
+                  </label>
+                  <input
+                    type="text"
+                    disabled={!canManageProjectSla}
+                    value={projectSlaDraft.timezone}
+                    onChange={(e) => setProjectSlaDraft((p) => ({ ...p, timezone: e.target.value }))}
+                    className="w-full h-9 px-2.5 rounded-lg bg-surface-card border border-border-subtle text-xs font-mono text-text-primary"
+                  />
+                </div>
+                <div>
+                  <label className="font-label-sm text-label-sm text-text-muted uppercase block mb-1">
+                    Warning (% Consumed)
+                  </label>
+                  <input
+                    type="number"
+                    min="1"
+                    max="98"
+                    disabled={!canManageProjectSla}
+                    value={projectSlaDraft.thresholds?.warning_consumed_pct ?? 75}
+                    onChange={(e) => {
+                      const v = parseInt(e.target.value, 10);
+                      setProjectSlaDraft((p) => ({
+                        ...p,
+                        thresholds: { ...(p.thresholds || {}), warning_consumed_pct: Number.isNaN(v) ? '' : v },
+                      }));
+                    }}
+                    className="w-full h-9 px-2.5 rounded-lg bg-surface-card border border-border-subtle text-xs font-mono text-text-primary"
+                  />
+                </div>
+                <div>
+                  <label className="font-label-sm text-label-sm text-text-muted uppercase block mb-1">
+                    Urgent (% Consumed)
+                  </label>
+                  <input
+                    type="number"
+                    min="2"
+                    max="99"
+                    disabled={!canManageProjectSla}
+                    value={projectSlaDraft.thresholds?.urgent_consumed_pct ?? 90}
+                    onChange={(e) => {
+                      const v = parseInt(e.target.value, 10);
+                      setProjectSlaDraft((p) => ({
+                        ...p,
+                        thresholds: { ...(p.thresholds || {}), urgent_consumed_pct: Number.isNaN(v) ? '' : v },
+                      }));
+                    }}
+                    className="w-full h-9 px-2.5 rounded-lg bg-surface-card border border-border-subtle text-xs font-mono text-text-primary"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                {['blocker', 'critical', 'major', 'minor'].map((sev) => {
+                  const t = projectSlaDraft.targets?.[sev] || {
+                    response_value: 30,
+                    response_unit: 'minutes',
+                    resolution_value: 4,
+                    resolution_unit: 'hours',
+                  };
+                  return (
+                    <div
+                      key={sev}
+                      className="p-2.5 rounded-lg bg-surface-card border border-border-subtle/70 flex flex-col gap-1.5"
+                    >
+                      <span className="font-label-sm text-label-sm font-bold uppercase text-text-primary">{sev}</span>
+                      <div className="flex items-center gap-2 text-xs">
+                        <span className="text-text-muted w-14">Resp:</span>
+                        <input
+                          type="number"
+                          min="1"
+                          disabled={!canManageProjectSla}
+                          value={t.response_value}
+                          onChange={(e) => {
+                            const val = Math.max(1, parseInt(e.target.value, 10) || 1);
+                            setProjectSlaDraft((p) => ({
+                              ...p,
+                              targets: { ...p.targets, [sev]: { ...t, response_value: val } },
+                            }));
+                          }}
+                          className="w-16 h-7 px-2 rounded bg-canvas-main border border-border-subtle font-mono"
+                        />
+                        <select
+                          disabled={!canManageProjectSla}
+                          value={(t.response_unit || 'minutes').toLowerCase()}
+                          onChange={(e) =>
+                            setProjectSlaDraft((p) => ({
+                              ...p,
+                              targets: { ...p.targets, [sev]: { ...t, response_unit: e.target.value } },
+                            }))
+                          }
+                          className="h-7 px-1.5 rounded bg-canvas-main border border-border-subtle text-xs"
+                        >
+                          <option value="minutes">min</option>
+                          <option value="hours">hr</option>
+                          <option value="days">day</option>
+                        </select>
+                      </div>
+                      <div className="flex items-center gap-2 text-xs">
+                        <span className="text-text-muted w-14">Res:</span>
+                        <input
+                          type="number"
+                          min="1"
+                          disabled={!canManageProjectSla}
+                          value={t.resolution_value}
+                          onChange={(e) => {
+                            const val = Math.max(1, parseInt(e.target.value, 10) || 1);
+                            setProjectSlaDraft((p) => ({
+                              ...p,
+                              targets: { ...p.targets, [sev]: { ...t, resolution_value: val } },
+                            }));
+                          }}
+                          className="w-16 h-7 px-2 rounded bg-canvas-main border border-border-subtle font-mono"
+                        />
+                        <select
+                          disabled={!canManageProjectSla}
+                          value={(t.resolution_unit || 'hours').toLowerCase()}
+                          onChange={(e) =>
+                            setProjectSlaDraft((p) => ({
+                              ...p,
+                              targets: { ...p.targets, [sev]: { ...t, resolution_unit: e.target.value } },
+                            }))
+                          }
+                          className="h-7 px-1.5 rounded bg-canvas-main border border-border-subtle text-xs"
+                        >
+                          <option value="minutes">min</option>
+                          <option value="hours">hr</option>
+                          <option value="days">day</option>
+                        </select>
+                      </div>
+                    </div>
+                  );
+                })}
               </div>
             </div>
           )}

@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useCallback, useContext } from 'react';
 import { useNavigate, useLocation } from 'react-router-dom';
 import {
   ShieldCheck,
@@ -30,10 +30,21 @@ import {
   Trash2,
   Plus,
   X,
-  AlertCircle
+  AlertCircle,
+  Sun,
+  Moon,
+  Laptop,
+  RotateCcw
 } from 'lucide-react';
 import { settingsService } from '../../../services/settingsService';
-import { authService } from '../../../services/api';
+import { authService, connectNotificationsWebSocket, getApiErrorMessage } from '../../../services/api';
+import AuthContext from '../../../context/AuthContext';
+import { useTheme } from '../../../context/ThemeContext';
+import { useToast } from '../../../context/ToastContext';
+import { normalizeAppearancePreferences } from '../../../utils/themeResolution';
+import WorkspaceSettingsSection from '../components/WorkspaceSettingsSection';
+import { RolesPermissionsSection } from '../../roles-permissions';
+import { MemberManagementSection } from '../../members';
 
 const TIMEZONE_OPTIONS = [
   'UTC',
@@ -127,6 +138,11 @@ const createDefaultSlaPolicy = () => ({
     { id: 'h-4', name: 'Christmas Day', date: '2026-12-25' }
   ],
   pause_on_hold: true,
+  thresholds: {
+    warning_consumed_pct: 75,
+    urgent_consumed_pct: 90,
+    breach_consumed_pct: 100
+  },
   targets: {
     blocker: {
       response_value: 15,
@@ -178,17 +194,49 @@ const createDefaultSlaPolicy = () => ({
   ]
 });
 
+const toWorkspaceFormState = (data) => ({
+  name: data?.name || '',
+  slug: data?.slug || '',
+  industry: data?.industry || '',
+  industry_other: data?.industry_other || '',
+  size_range: data?.size_range || '',
+  timezone: data?.timezone || 'UTC',
+  working_schedule: data?.working_schedule || '24x7 Continuous Tier-1 Operations',
+});
+
 export const SlaConfigPage = ({ initialTab = 'sla' }) => {
   const navigate = useNavigate();
   const location = useLocation();
+  const authContext = useContext(AuthContext);
 
   // Active tab state
   const [activeTab, setActiveTab] = useState(initialTab);
 
-  // Role permissions: Only owner and admin can edit SLA policies
-  const [currentUser] = useState(() => authService.getCurrentUserSync());
+  // Role permissions: Only owner and admin can edit organizational settings & SLA policies
+  const [currentUser, setCurrentUser] = useState(() => authContext?.user || authService.getCurrentUserSync());
+  useEffect(() => {
+    if (authContext?.user) {
+      setCurrentUser(authContext.user);
+    }
+  }, [authContext?.user]);
+
   const userRole = (currentUser?.role || '').toLowerCase();
   const canEdit = userRole === 'owner' || userRole === 'admin';
+
+  // Workspace Settings state
+  const [workspaceSettings, setWorkspaceSettings] = useState(null);
+  const [workspaceForm, setWorkspaceForm] = useState(null);
+  const [initialWorkspaceForm, setInitialWorkspaceForm] = useState(null);
+  const [workspaceLoading, setWorkspaceLoading] = useState(true);
+  const [workspaceLoadError, setWorkspaceLoadError] = useState(null);
+  const [workspaceSaving, setWorkspaceSaving] = useState(false);
+  const [workspaceSaveError, setWorkspaceSaveError] = useState(null);
+  const [logoUploading, setLogoUploading] = useState(false);
+
+  // Roles & Permissions (RBAC) state
+  const [rbacData, setRbacData] = useState(null);
+  const [rbacLoading, setRbacLoading] = useState(true);
+  const [rbacLoadError, setRbacLoadError] = useState(null);
 
   // SLA state
   const [isConfigured, setIsConfigured] = useState(false);
@@ -220,19 +268,34 @@ export const SlaConfigPage = ({ initialTab = 'sla' }) => {
   });
   const [notifSaving, setNotifSaving] = useState(false);
 
-  // Appearance state
-  const [appearanceForm, setAppearanceForm] = useState({
-    theme: 'dark',
-    accent_color: '#6040F0',
-    density: 'comfortable',
-    sidebar_mode: 'expanded',
-    high_contrast: false,
-    compact_tables: false
-  });
-  const [appearanceSaving, setAppearanceSaving] = useState(false);
+  // Appearance state (persisted per-user via ThemeContext; workspace defaults preserved for Owner/Admin)
+  const {
+    savedAppearance,
+    appearanceSource,
+    resolvedTheme,
+    systemPrefersDark,
+    saving: themeSaving,
+    previewAppearance,
+    resetPreview,
+    savePersonalAppearance,
+  } = useTheme();
+  const [appearanceForm, setAppearanceForm] = useState(() =>
+    normalizeAppearancePreferences(savedAppearance)
+  );
+  const [workspaceAppearanceSaving, setWorkspaceAppearanceSaving] = useState(false);
+
+  useEffect(() => {
+    setAppearanceForm(normalizeAppearancePreferences(savedAppearance));
+  }, [savedAppearance]);
+
+  useEffect(() => {
+    return () => {
+      resetPreview();
+    };
+  }, [resetPreview]);
 
   const [loading, setLoading] = useState(true);
-  const [toastMessage, setToastMessage] = useState(null);
+  const toast = useToast();
 
   // Dirty state tracking (in-memory component state only, no local storage persistence)
   const isDirty = useMemo(() => {
@@ -240,23 +303,34 @@ export const SlaConfigPage = ({ initialTab = 'sla' }) => {
     return JSON.stringify(slaForm) !== JSON.stringify(initialSlaForm);
   }, [isConfigured, slaForm, initialSlaForm]);
 
+  const isWorkspaceDirty = useMemo(() => {
+    if (!workspaceForm || !initialWorkspaceForm) return false;
+    return JSON.stringify(workspaceForm) !== JSON.stringify(initialWorkspaceForm);
+  }, [workspaceForm, initialWorkspaceForm]);
+
   // Unsaved changes window listener
   useEffect(() => {
     const handleBeforeUnload = (e) => {
-      if (isDirty) {
+      if (isDirty || isWorkspaceDirty) {
         e.preventDefault();
-        e.returnValue = 'You have unsaved changes in your SLA configuration.';
-        return 'You have unsaved changes in your SLA configuration.';
+        e.returnValue = 'You have unsaved changes in your workspace settings.';
+        return 'You have unsaved changes in your workspace settings.';
       }
     };
     window.addEventListener('beforeunload', handleBeforeUnload);
     return () => {
       window.removeEventListener('beforeunload', handleBeforeUnload);
     };
-  }, [isDirty]);
+  }, [isDirty, isWorkspaceDirty]);
 
   useEffect(() => {
-    if (location.pathname.includes('/notifications')) {
+    if (location.pathname.includes('/settings/workspace')) {
+      setActiveTab('workspace');
+    } else if (location.pathname.includes('/settings/roles')) {
+      setActiveTab('roles');
+    } else if (location.pathname.includes('/settings/members')) {
+      setActiveTab('members');
+    } else if (location.pathname.includes('/notifications')) {
       setActiveTab('notifications');
     } else if (location.pathname.includes('/appearance')) {
       setActiveTab('appearance');
@@ -265,14 +339,93 @@ export const SlaConfigPage = ({ initialTab = 'sla' }) => {
     }
   }, [location.pathname]);
 
+  const fetchWorkspaceSettings = useCallback(async () => {
+    try {
+      setWorkspaceLoading(true);
+      setWorkspaceLoadError(null);
+      const wsData = await settingsService.getWorkspaceSettings();
+      setWorkspaceSettings(wsData);
+      const formState = toWorkspaceFormState(wsData);
+      setWorkspaceForm(formState);
+      setInitialWorkspaceForm(formState);
+    } catch (err) {
+      console.error('Failed to load workspace settings:', err);
+      setWorkspaceSettings(null);
+      setWorkspaceForm(null);
+      setInitialWorkspaceForm(null);
+      setWorkspaceLoadError(getApiErrorMessage(err, 'Failed to load workspace settings.'));
+    } finally {
+      setWorkspaceLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    fetchWorkspaceSettings();
+  }, [fetchWorkspaceSettings, currentUser?.organization_id]);
+
+  const fetchRbacMetadata = useCallback(async () => {
+    try {
+      setRbacLoading(true);
+      setRbacLoadError(null);
+      const data = await settingsService.getRbacMetadata();
+      setRbacData(data);
+    } catch (err) {
+      console.error('Failed to load RBAC metadata:', err);
+      setRbacData(null);
+      setRbacLoadError(getApiErrorMessage(err, 'Failed to load roles and permissions metadata.'));
+    } finally {
+      setRbacLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    fetchRbacMetadata();
+  }, [fetchRbacMetadata, currentUser?.organization_id]);
+
+  // Synchronize RBAC role counts and user privileges across role-change events and WebSocket updates
+  useEffect(() => {
+    const handleMemberRoleUpdated = (e) => {
+      fetchRbacMetadata();
+      if (e?.detail?.userId && e.detail.userId === currentUser?.id) {
+        authContext?.refreshUser?.();
+      }
+    };
+    window.addEventListener('member-role-updated', handleMemberRoleUpdated);
+
+    let ws = null;
+    try {
+      ws = connectNotificationsWebSocket((event) => {
+        if (event?.event === 'member_role_updated' || event?.type === 'member_role_updated') {
+          fetchRbacMetadata();
+          if (event.data?.user_id && event.data.user_id === currentUser?.id) {
+            authContext?.refreshUser?.();
+          }
+        }
+      });
+    } catch {
+      // Ignore WS initialization errors in settings view
+    }
+
+    return () => {
+      window.removeEventListener('member-role-updated', handleMemberRoleUpdated);
+      if (ws) {
+        try {
+          ws.close();
+        } catch {
+          // Ignore close errors
+        }
+      }
+    };
+  }, [fetchRbacMetadata, currentUser?.id, authContext]);
+
   useEffect(() => {
     const fetchData = async () => {
       try {
         setLoading(true);
-        const [slaData, notifData, appData] = await Promise.allSettled([
+        const [slaData, notifData, personalAppData] = await Promise.allSettled([
           settingsService.getSlaConfig(),
           settingsService.getNotificationPreferences(),
-          settingsService.getAppearance()
+          settingsService.getPersonalAppearance()
         ]);
 
         if (slaData.status === 'fulfilled' && slaData.value) {
@@ -284,8 +437,17 @@ export const SlaConfigPage = ({ initialTab = 'sla' }) => {
             setInitialSlaForm(null);
           } else {
             setIsConfigured(true);
-            setSlaForm(val);
-            setInitialSlaForm(val);
+            const normalizedCfg = {
+              ...val,
+              thresholds: {
+                warning_consumed_pct: val.thresholds?.warning_consumed_pct ?? 75,
+                urgent_consumed_pct: val.thresholds?.urgent_consumed_pct ?? 90,
+                breach_consumed_pct: 100,
+                ...(val.thresholds || {}),
+              },
+            };
+            setSlaForm(normalizedCfg);
+            setInitialSlaForm(normalizedCfg);
           }
         } else {
           setIsConfigured(false);
@@ -294,8 +456,8 @@ export const SlaConfigPage = ({ initialTab = 'sla' }) => {
         if (notifData.status === 'fulfilled' && notifData.value) {
           setNotifForm((prev) => ({ ...prev, ...notifData.value }));
         }
-        if (appData.status === 'fulfilled' && appData.value) {
-          setAppearanceForm((prev) => ({ ...prev, ...appData.value }));
+        if (personalAppData.status === 'fulfilled' && personalAppData.value) {
+          setAppearanceForm(normalizeAppearancePreferences(personalAppData.value));
         }
       } catch (err) {
         console.error('Failed to load settings:', err);
@@ -306,23 +468,149 @@ export const SlaConfigPage = ({ initialTab = 'sla' }) => {
     fetchData();
   }, []);
 
-  const triggerToast = (msg) => {
-    setToastMessage(msg);
-    setTimeout(() => {
-      setToastMessage(null);
-    }, 3500);
+  const triggerToast = (msg, variant) => {
+    const clean = String(msg || '').trim();
+    if (!clean) return;
+    const lower = clean.toLowerCase();
+    const resolvedVariant =
+      variant ||
+      (lower.includes('failed') || lower.includes('error') || lower.includes('fix validation')
+        ? 'error'
+        : lower.includes('discarded') || lower.includes('deleted')
+        ? 'warning'
+        : 'success');
+    toast.showToast({ variant: resolvedVariant, message: clean });
   };
 
   // Safe navigation with unsaved changes check
   const handleTabSwitch = (newTab, path) => {
-    if (isDirty) {
+    const hasUnsaved = activeTab === 'workspace' ? isWorkspaceDirty : isDirty;
+    if (hasUnsaved && newTab !== activeTab) {
       const confirmLeave = window.confirm(
-        'You have unsaved SLA policy changes. Are you sure you want to discard them?'
+        'You have unsaved settings changes. Are you sure you want to discard them?'
       );
       if (!confirmLeave) return;
     }
     setActiveTab(newTab);
     if (path) navigate(path);
+  };
+
+  const syncLayoutOrganizationState = async (updated) => {
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('workspace-settings-updated', { detail: updated }));
+    }
+    try {
+      if (authContext?.refreshUser) {
+        await authContext.refreshUser({ force: true, silent: true });
+      } else {
+        await authService.getMe({ force: true });
+      }
+    } catch (err) {
+      console.warn('Failed to refresh session after workspace update:', err);
+    }
+  };
+
+  const handleWorkspaceFormChange = (field, value) => {
+    setWorkspaceSaveError(null);
+    setWorkspaceForm((prev) => ({ ...(prev || {}), [field]: value }));
+  };
+
+  const handleDiscardWorkspaceChanges = () => {
+    if (initialWorkspaceForm) {
+      setWorkspaceForm({ ...initialWorkspaceForm });
+    }
+    setWorkspaceSaveError(null);
+    triggerToast('Unsaved workspace changes discarded.');
+  };
+
+  const handleSaveWorkspace = async () => {
+    if (!canEdit || !workspaceForm) return;
+    try {
+      setWorkspaceSaving(true);
+      setWorkspaceSaveError(null);
+      const payload = {
+        name: workspaceForm.name.trim(),
+        slug: workspaceForm.slug.trim().toLowerCase(),
+        industry: workspaceForm.industry || '',
+        industry_other:
+          (workspaceForm.industry || '').toLowerCase() === 'other'
+            ? workspaceForm.industry_other
+            : '',
+        size_range: workspaceForm.size_range || '',
+        timezone: workspaceForm.timezone,
+        working_schedule: workspaceForm.working_schedule,
+      };
+      const updated = await settingsService.updateWorkspaceSettings(payload);
+      setWorkspaceSettings(updated);
+      const syncedForm = toWorkspaceFormState(updated);
+      setWorkspaceForm(syncedForm);
+      setInitialWorkspaceForm(syncedForm);
+
+      // Keep SLA tab scheduler fields aligned with persisted WorkspaceSetting
+      if (slaForm) {
+        setSlaForm((prev) =>
+          prev
+            ? {
+                ...prev,
+                timezone: updated.timezone || prev.timezone,
+                working_schedule: updated.working_schedule || prev.working_schedule,
+              }
+            : prev
+        );
+        setInitialSlaForm((prev) =>
+          prev
+            ? {
+                ...prev,
+                timezone: updated.timezone || prev.timezone,
+                working_schedule: updated.working_schedule || prev.working_schedule,
+              }
+            : prev
+        );
+      }
+
+      await syncLayoutOrganizationState(updated);
+      triggerToast('Workspace settings successfully saved.');
+    } catch (err) {
+      console.error('Error saving workspace settings:', err);
+      const message = getApiErrorMessage(err, 'Failed to save workspace settings.');
+      setWorkspaceSaveError(message);
+    } finally {
+      setWorkspaceSaving(false);
+    }
+  };
+
+  const handleUploadWorkspaceLogo = async (file, onError) => {
+    if (!canEdit) return;
+    try {
+      setLogoUploading(true);
+      const updated = await settingsService.uploadWorkspaceLogo(file);
+      setWorkspaceSettings(updated);
+      await syncLayoutOrganizationState(updated);
+      triggerToast('Workspace logo updated.');
+    } catch (err) {
+      console.error('Error uploading workspace logo:', err);
+      const message = getApiErrorMessage(err, 'Failed to upload workspace logo.');
+      if (onError) onError(message);
+    } finally {
+      setLogoUploading(false);
+    }
+  };
+
+  const handleDeleteWorkspaceLogo = async (onError) => {
+    if (!canEdit) return;
+    try {
+      setLogoUploading(true);
+      const updated = await settingsService.deleteWorkspaceLogo();
+      setWorkspaceSettings(updated);
+      await syncLayoutOrganizationState(updated);
+      triggerToast('Workspace logo removed.');
+    } catch (err) {
+      console.error('Error removing workspace logo:', err);
+      const message = getApiErrorMessage(err, 'Failed to remove workspace logo.');
+      if (onError) onError(message);
+    } finally {
+      setLogoUploading(false);
+    }
   };
 
   // Initialize empty policy to draft
@@ -357,6 +645,19 @@ export const SlaConfigPage = ({ initialTab = 'sla' }) => {
         errors.push(`${sev.name}: Response target cannot exceed resolution target.`);
       }
     });
+    if (slaForm.thresholds) {
+      const warnPct = Number(slaForm.thresholds.warning_consumed_pct ?? 75);
+      const urgPct = Number(slaForm.thresholds.urgent_consumed_pct ?? 90);
+      if (!Number.isInteger(warnPct) || warnPct < 1 || warnPct > 98) {
+        errors.push('Warning threshold must be a whole percentage between 1% and 98%.');
+      }
+      if (!Number.isInteger(urgPct) || urgPct < 2 || urgPct > 99) {
+        errors.push('Urgent threshold must be a whole percentage between 2% and 99%.');
+      }
+      if (Number.isFinite(warnPct) && Number.isFinite(urgPct) && warnPct >= urgPct) {
+        errors.push('Warning threshold (%) must be strictly less than Urgent threshold (%).');
+      }
+    }
     return errors;
   }, [slaForm]);
 
@@ -387,10 +688,39 @@ export const SlaConfigPage = ({ initialTab = 'sla' }) => {
       };
 
       const updated = await settingsService.updateSlaConfig(payload);
-      const merged = { ...payload, ...(updated || {}) };
+      const merged = { ...payload, ...(updated?.config || updated || {}) };
       setSlaForm(merged);
       setInitialSlaForm(merged);
       setIsConfigured(true);
+      if (workspaceSettings) {
+        setWorkspaceSettings((prev) =>
+          prev
+            ? {
+                ...prev,
+                timezone: merged.timezone || prev.timezone,
+                working_schedule: merged.working_schedule || prev.working_schedule,
+              }
+            : prev
+        );
+        setWorkspaceForm((prev) =>
+          prev
+            ? {
+                ...prev,
+                timezone: merged.timezone || prev.timezone,
+                working_schedule: merged.working_schedule || prev.working_schedule,
+              }
+            : prev
+        );
+        setInitialWorkspaceForm((prev) =>
+          prev
+            ? {
+                ...prev,
+                timezone: merged.timezone || prev.timezone,
+                working_schedule: merged.working_schedule || prev.working_schedule,
+              }
+            : prev
+        );
+      }
       triggerToast('SLA policy configuration successfully saved.');
     } catch (err) {
       console.error('Error saving SLA configuration:', err);
@@ -514,18 +844,46 @@ export const SlaConfigPage = ({ initialTab = 'sla' }) => {
     }
   };
 
-  // Save Appearance
+  const updateAppearanceDraft = (updater) => {
+    setAppearanceForm((prev) => {
+      const next = normalizeAppearancePreferences(
+        typeof updater === 'function' ? updater(prev) : { ...prev, ...updater }
+      );
+      previewAppearance(next);
+      return next;
+    });
+  };
+
+  // Save Personal Appearance (available to all authenticated users including Viewer)
   const handleSaveAppearance = async () => {
     try {
-      setAppearanceSaving(true);
-      await settingsService.updateAppearance(appearanceForm);
-      triggerToast('Appearance settings successfully saved.');
+      const persisted = await savePersonalAppearance(appearanceForm);
+      setAppearanceForm(normalizeAppearancePreferences(persisted));
+      triggerToast('Personal appearance preferences saved.');
     } catch (err) {
-      console.error('Error saving appearance:', err);
-      triggerToast('Failed to save appearance.');
-    } finally {
-      setAppearanceSaving(false);
+      console.error('Error saving personal appearance:', err);
+      triggerToast(getApiErrorMessage(err, 'Failed to save appearance preferences.'));
     }
+  };
+
+  // Save Workspace Default Appearance (Owner / Admin only)
+  const handleSaveWorkspaceAppearanceDefault = async () => {
+    if (!canEdit) return;
+    try {
+      setWorkspaceAppearanceSaving(true);
+      await settingsService.updateAppearance(appearanceForm);
+      triggerToast('Workspace default appearance saved for new members.');
+    } catch (err) {
+      console.error('Error saving workspace appearance:', err);
+      triggerToast(getApiErrorMessage(err, 'Failed to save workspace default appearance.'));
+    } finally {
+      setWorkspaceAppearanceSaving(false);
+    }
+  };
+
+  const handleResetAppearancePreview = () => {
+    resetPreview();
+    setAppearanceForm(normalizeAppearancePreferences(savedAppearance));
   };
 
   const toggleNotifCheckbox = (rowKey, channel) => {
@@ -571,10 +929,10 @@ export const SlaConfigPage = ({ initialTab = 'sla' }) => {
         <div className="bg-white dark:bg-[#1a1b32] rounded-xl p-1.5 border border-[#E5E5EF] dark:border-[#2e2f41] shadow-xs overflow-x-auto">
           <nav className="flex items-center gap-1 min-w-max">
             <button
-              onClick={() => handleTabSwitch('workspace')}
+              onClick={() => handleTabSwitch('workspace', '/workspace/settings/workspace')}
               className={`px-4 py-2.5 min-h-[44px] rounded-lg text-sm font-medium transition-all flex items-center gap-2 cursor-pointer ${
                 activeTab === 'workspace'
-                  ? 'bg-[#eeecff] dark:bg-[#2e2f41] text-[#6040F0] font-bold'
+                  ? 'bg-[#eeecff] dark:bg-[#2e2f41] text-[#6040F0] font-bold shadow-xs'
                   : 'text-[#5C5C70] dark:text-[#a0a0b8] hover:bg-[#F5F4FC] dark:hover:bg-[#23243d]'
               }`}
             >
@@ -582,10 +940,10 @@ export const SlaConfigPage = ({ initialTab = 'sla' }) => {
               <span>Workspace Settings</span>
             </button>
             <button
-              onClick={() => handleTabSwitch('roles')}
+              onClick={() => handleTabSwitch('roles', '/workspace/settings/roles')}
               className={`px-4 py-2.5 min-h-[44px] rounded-lg text-sm font-medium transition-all flex items-center gap-2 cursor-pointer ${
                 activeTab === 'roles'
-                  ? 'bg-[#eeecff] dark:bg-[#2e2f41] text-[#6040F0] font-bold'
+                  ? 'bg-[#eeecff] dark:bg-[#2e2f41] text-[#6040F0] font-bold shadow-xs'
                   : 'text-[#5C5C70] dark:text-[#a0a0b8] hover:bg-[#F5F4FC] dark:hover:bg-[#23243d]'
               }`}
             >
@@ -593,8 +951,12 @@ export const SlaConfigPage = ({ initialTab = 'sla' }) => {
               <span>Roles &amp; Permissions</span>
             </button>
             <button
-              onClick={() => handleTabSwitch('members', '/workspace/members')}
-              className="px-4 py-2.5 min-h-[44px] rounded-lg text-sm font-medium transition-all flex items-center gap-2 text-[#5C5C70] dark:text-[#a0a0b8] hover:bg-[#F5F4FC] dark:hover:bg-[#23243d] cursor-pointer"
+              onClick={() => handleTabSwitch('members', '/workspace/settings/members')}
+              className={`px-4 py-2.5 min-h-[44px] rounded-lg text-sm font-medium transition-all flex items-center gap-2 cursor-pointer ${
+                activeTab === 'members'
+                  ? 'bg-[#eeecff] dark:bg-[#2e2f41] text-[#6040F0] font-bold shadow-xs'
+                  : 'text-[#5C5C70] dark:text-[#a0a0b8] hover:bg-[#F5F4FC] dark:hover:bg-[#23243d]'
+              }`}
             >
               <Users className="w-4 h-4" />
               <span>Member Management</span>
@@ -642,6 +1004,47 @@ export const SlaConfigPage = ({ initialTab = 'sla' }) => {
             </button>
           </nav>
         </div>
+
+        {/* SECTION 0: Workspace Settings */}
+        <WorkspaceSettingsSection
+          isActive={activeTab === 'workspace' || activeTab === 'all'}
+          settingsData={workspaceSettings}
+          form={workspaceForm}
+          onFormChange={handleWorkspaceFormChange}
+          isDirty={isWorkspaceDirty}
+          canEdit={canEdit}
+          loading={workspaceLoading}
+          loadError={workspaceLoadError}
+          saving={workspaceSaving}
+          saveError={workspaceSaveError}
+          logoUploading={logoUploading}
+          onRetryLoad={fetchWorkspaceSettings}
+          onSave={handleSaveWorkspace}
+          onDiscard={handleDiscardWorkspaceChanges}
+          onUploadLogo={handleUploadWorkspaceLogo}
+          onDeleteLogo={handleDeleteWorkspaceLogo}
+        />
+
+        {/* SECTION 0B: Roles & Permissions */}
+        <RolesPermissionsSection
+          isActive={activeTab === 'roles' || activeTab === 'all'}
+          rbacData={rbacData}
+          loading={rbacLoading}
+          loadError={rbacLoadError}
+          onRetryLoad={fetchRbacMetadata}
+        />
+
+        {/* SECTION 0C: Member Management */}
+        <MemberManagementSection
+          isActive={activeTab === 'members' || activeTab === 'all'}
+          currentUser={currentUser}
+          rbacData={rbacData}
+          onMembersOrRolesChanged={() => {
+            fetchRbacMetadata();
+            authContext?.refreshUser?.();
+          }}
+          onNotify={triggerToast}
+        />
 
         {/* SECTION 1: SLA Configuration Settings */}
         <section
@@ -1187,6 +1590,88 @@ export const SlaConfigPage = ({ initialTab = 'sla' }) => {
                 )}
               </div>
 
+              {/* Warning, Urgent & Breach Percentage Thresholds */}
+              <div className="bg-[#F9F9FB] dark:bg-[#141529] rounded-xl p-5 border border-[#E5E5EF] dark:border-[#2e2f41] space-y-4">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                  <div>
+                    <h4 className="text-sm font-bold text-[#141529] dark:text-white">
+                      SLA Consumed Time Thresholds
+                    </h4>
+                    <p className="text-xs text-[#5C5C70] dark:text-[#a0a0b8]">
+                      Applies independently to effective working time for both Response and Resolution timers.
+                    </p>
+                  </div>
+                  <span className="px-2.5 py-1 rounded bg-white dark:bg-[#1a1b32] text-[#6040F0] font-mono text-xs font-semibold border border-[#E5E5EF] dark:border-[#2e2f41]">
+                    Breach fixed at 100% consumed
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                  <div className="bg-white dark:bg-[#1a1b32] p-4 rounded-xl border border-[#E5E5EF] dark:border-[#2e2f41] space-y-1.5">
+                    <label className="text-xs font-bold uppercase tracking-wider text-amber-700 dark:text-amber-300 block">
+                      Warning Trigger (% Consumed)
+                    </label>
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="number"
+                        min="1"
+                        max="98"
+                        disabled={!canEdit}
+                        value={slaForm.thresholds?.warning_consumed_pct ?? 75}
+                        onChange={(e) => {
+                          const v = parseInt(e.target.value, 10);
+                          setSlaForm((prev) => ({
+                            ...prev,
+                            thresholds: {
+                              ...(prev?.thresholds || { urgent_consumed_pct: 90, breach_consumed_pct: 100 }),
+                              warning_consumed_pct: Number.isNaN(v) ? '' : v,
+                            },
+                          }));
+                        }}
+                        className="w-24 px-3 py-1.5 rounded-lg bg-[#F9F9FB] dark:bg-[#141529] border border-[#E5E5EF] dark:border-[#2e2f41] text-sm font-mono font-bold text-[#141529] dark:text-white"
+                      />
+                      <span className="text-xs text-[#5C5C70] dark:text-[#a0a0b8]">% consumed (default 75%)</span>
+                    </div>
+                  </div>
+
+                  <div className="bg-white dark:bg-[#1a1b32] p-4 rounded-xl border border-[#E5E5EF] dark:border-[#2e2f41] space-y-1.5">
+                    <label className="text-xs font-bold uppercase tracking-wider text-orange-700 dark:text-orange-300 block">
+                      Urgent Trigger (% Consumed)
+                    </label>
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="number"
+                        min="2"
+                        max="99"
+                        disabled={!canEdit}
+                        value={slaForm.thresholds?.urgent_consumed_pct ?? 90}
+                        onChange={(e) => {
+                          const v = parseInt(e.target.value, 10);
+                          setSlaForm((prev) => ({
+                            ...prev,
+                            thresholds: {
+                              ...(prev?.thresholds || { warning_consumed_pct: 75, breach_consumed_pct: 100 }),
+                              urgent_consumed_pct: Number.isNaN(v) ? '' : v,
+                            },
+                          }));
+                        }}
+                        className="w-24 px-3 py-1.5 rounded-lg bg-[#F9F9FB] dark:bg-[#141529] border border-[#E5E5EF] dark:border-[#2e2f41] text-sm font-mono font-bold text-[#141529] dark:text-white"
+                      />
+                      <span className="text-xs text-[#5C5C70] dark:text-[#a0a0b8]">% consumed (default 90%)</span>
+                    </div>
+                  </div>
+
+                  <div className="bg-white dark:bg-[#1a1b32] p-4 rounded-xl border border-[#E5E5EF] dark:border-[#2e2f41] space-y-1.5">
+                    <span className="text-xs font-bold uppercase tracking-wider text-rose-700 dark:text-rose-300 block">
+                      Breach Trigger (% Consumed)
+                    </span>
+                    <div className="text-sm font-mono font-bold text-[#141529] dark:text-white pt-1">
+                      100% <span className="text-xs font-normal text-[#9C9CA9]">(deadline exceeded)</span>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
               {/* Dynamic SLA Target Preview Matrix Table */}
               <div className="bg-[#F9F9FB] dark:bg-[#141529] rounded-xl p-5 border border-[#E5E5EF] dark:border-[#2e2f41] flex flex-col space-y-3">
                 <div className="flex items-center justify-between">
@@ -1197,7 +1682,7 @@ export const SlaConfigPage = ({ initialTab = 'sla' }) => {
                         SLA Target Preview Matrix (Live Simulation)
                       </h4>
                       <p className="text-xs text-[#5C5C70] dark:text-[#a0a0b8]">
-                        Simulated calculation of deadlines and 80% escalation threshold from current time and saved targets in timezone: {slaForm.timezone}.
+                        Simulated calculation of deadlines and {slaForm.thresholds?.warning_consumed_pct ?? 75}% warning threshold from current time and saved targets in timezone: {slaForm.timezone}.
                       </p>
                     </div>
                   </div>
@@ -1216,7 +1701,7 @@ export const SlaConfigPage = ({ initialTab = 'sla' }) => {
                         <th className="px-4 py-3">Severity Level</th>
                         <th className="px-4 py-3">Contract Response Deadline</th>
                         <th className="px-4 py-3">Contract Resolution Deadline</th>
-                        <th className="px-4 py-3">Escalation Threshold (80%)</th>
+                        <th className="px-4 py-3">Warning Threshold ({slaForm.thresholds?.warning_consumed_pct ?? 75}%)</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-[#E5E5EF] dark:divide-[#2e2f41] text-[#141529] dark:text-[#eeecff]">
@@ -1229,7 +1714,8 @@ export const SlaConfigPage = ({ initialTab = 'sla' }) => {
                         };
                         const respMins = toMinutes(target.response_value, target.response_unit);
                         const resMins = toMinutes(target.resolution_value, target.resolution_unit);
-                        const thresholdMins = Math.max(1, Math.round(respMins * 0.8));
+                        const warnRatio = Math.min(0.99, Math.max(0.01, Number(slaForm.thresholds?.warning_consumed_pct ?? 75) / 100));
+                        const thresholdMins = Math.max(1, Math.round(respMins * warnRatio));
 
                         const now = Date.now();
                         const respDeadline = new Date(now + respMins * 60 * 1000);
@@ -1330,7 +1816,7 @@ export const SlaConfigPage = ({ initialTab = 'sla' }) => {
             <div className="flex items-center gap-2">
               <button
                 type="button"
-                onClick={() => triggerToast('Synced active routing rules with PagerDuty webhook.')}
+                onClick={() => triggerToast('PagerDuty webhook synchronization is not configured in this workspace.', 'info')}
                 className="px-3.5 py-1.5 rounded-lg bg-[#F5F4FC] dark:bg-[#242542] hover:bg-[#eeecff] dark:hover:bg-[#2e2f41] text-[#141529] dark:text-[#eeecff] text-xs font-semibold transition-all flex items-center gap-1.5 border border-[#E5E5EF] dark:border-[#2e2f41] cursor-pointer"
               >
                 <RefreshCw className="w-3.5 h-3.5 text-[#6040F0]" />
@@ -1657,109 +2143,209 @@ export const SlaConfigPage = ({ initialTab = 'sla' }) => {
           </div>
         </section>
 
-        {/* SECTION 3: Appearance Settings */}
+        {/* SECTION 3: Appearance Settings (Prompt 78) */}
         <section
-          className={`bg-white dark:bg-[#1a1b32] rounded-2xl p-6 lg:p-8 border border-[#E5E5EF] dark:border-[#2e2f41] shadow-xs flex flex-col space-y-6 ${
+          className={`bg-surface-card rounded-2xl p-6 lg:p-8 border border-border-subtle shadow-xs flex flex-col space-y-6 ${
             activeTab !== 'appearance' && activeTab !== 'all' ? 'hidden' : ''
           }`}
           id="appearance-section"
         >
           <div className="flex flex-col md:flex-row md:items-start justify-between gap-4">
             <div className="max-w-3xl">
-              <h2 className="text-xl font-bold text-[#141529] dark:text-white tracking-tight">
-                Interface Customization &amp; Visual Theme
-              </h2>
-              <p className="text-sm text-[#5C5C70] dark:text-[#a0a0b8] mt-1">
-                Customize operational color tones, contrast thresholds, and screen layout density.
+              <div className="flex flex-wrap items-center gap-2.5">
+                <h2 className="text-xl font-bold text-text-primary tracking-tight">
+                  Interface Customization &amp; Visual Theme
+                </h2>
+                <span className="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-canvas-lavender text-primary border border-border-subtle">
+                  {appearanceSource === 'personal' ? 'Personal Preference' : 'Default'}
+                </span>
+              </div>
+              <p className="text-sm text-text-secondary mt-1">
+                Customize your personal Light, Dark, or System theme and sidebar layout. Changes apply only to your account and do not affect other team members or workspace branding.
               </p>
+            </div>
+            <div className="flex items-center gap-2 px-3 py-1.5 rounded-xl bg-canvas-main border border-border-subtle text-xs font-semibold text-text-secondary shrink-0">
+              {resolvedTheme === 'dark' ? (
+                <Moon className="w-3.5 h-3.5 text-primary" />
+              ) : (
+                <Sun className="w-3.5 h-3.5 text-[#F8A040]" />
+              )}
+              <span>
+                Active: <strong className="text-text-primary capitalize">{resolvedTheme}</strong>
+                {appearanceForm.theme === 'system' ? ' (Following OS)' : ''}
+              </span>
             </div>
           </div>
 
           <div className="space-y-6">
             {/* Theme Mode */}
-            <div className="bg-[#F9F9FB] dark:bg-[#141529] rounded-xl p-5 border border-[#E5E5EF] dark:border-[#2e2f41] flex flex-col space-y-4">
-              <div className="flex items-center justify-between">
+            <div className="bg-canvas-main rounded-xl p-5 border border-border-subtle flex flex-col space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
-                  <h3 className="text-base font-bold text-[#141529] dark:text-white">Color Theme</h3>
-                  <p className="text-xs text-[#5C5C70] dark:text-[#a0a0b8]">Select UI appearance mode</p>
+                  <h3 className="text-base font-bold text-text-primary">Color Theme</h3>
+                  <p className="text-xs text-text-secondary">
+                    Choose Light, Dark, or follow your operating system theme automatically
+                  </p>
                 </div>
+                {appearanceForm.theme === 'system' && (
+                  <span className="text-xs font-semibold text-primary bg-canvas-lavender px-2.5 py-1 rounded-lg border border-border-subtle">
+                    OS currently reports: {systemPrefersDark ? 'Dark' : 'Light'}
+                  </span>
+                )}
               </div>
 
               <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
                 <button
                   type="button"
-                  onClick={() => setAppearanceForm((p) => ({ ...p, theme: 'dark' }))}
-                  className={`p-4 rounded-xl border text-left transition-all cursor-pointer ${
-                    appearanceForm.theme === 'dark'
-                      ? 'bg-[#1a1b32] border-[#6040F0] text-white ring-2 ring-[#6040F0]/20'
-                      : 'bg-white dark:bg-[#1a1b32] border-[#E5E5EF] dark:border-[#2e2f41] text-[#5C5C70]'
-                  }`}
-                >
-                  <span className="text-sm font-bold block mb-1">Dark Mode</span>
-                  <span className="text-xs text-[#9C9CA9]">High contrast, reduced glare</span>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => setAppearanceForm((p) => ({ ...p, theme: 'light' }))}
+                  onClick={() => updateAppearanceDraft({ theme: 'light' })}
                   className={`p-4 rounded-xl border text-left transition-all cursor-pointer ${
                     appearanceForm.theme === 'light'
-                      ? 'bg-white border-[#6040F0] text-[#141529] ring-2 ring-[#6040F0]/20'
-                      : 'bg-white dark:bg-[#1a1b32] border-[#E5E5EF] dark:border-[#2e2f41] text-[#5C5C70]'
+                      ? 'bg-surface-card border-btn-primary text-text-primary ring-2 ring-[#6040F0]/25'
+                      : 'bg-surface-card border-border-subtle text-text-secondary hover:border-primary/40'
                   }`}
                 >
-                  <span className="text-sm font-bold block mb-1">Light Mode</span>
-                  <span className="text-xs text-[#9C9CA9]">Crisp daytime visibility</span>
+                  <div className="flex items-center justify-between mb-2">
+                    <div className="w-8 h-8 rounded-lg bg-[#F9F9FB] border border-[#E5E5EF] flex items-center justify-center text-[#F8A040]">
+                      <Sun className="w-4 h-4" />
+                    </div>
+                    {appearanceForm.theme === 'light' && (
+                      <Check className="w-4 h-4 text-primary" />
+                    )}
+                  </div>
+                  <span className="text-sm font-bold text-text-primary block mb-0.5">Light Mode</span>
+                  <span className="text-xs text-text-muted">Crisp daytime visibility</span>
                 </button>
 
                 <button
                   type="button"
-                  onClick={() => setAppearanceForm((p) => ({ ...p, theme: 'system' }))}
+                  onClick={() => updateAppearanceDraft({ theme: 'dark' })}
                   className={`p-4 rounded-xl border text-left transition-all cursor-pointer ${
-                    appearanceForm.theme === 'system'
-                      ? 'bg-[#eeecff] dark:bg-[#2e2f41] border-[#6040F0] text-[#6040F0] ring-2 ring-[#6040F0]/20'
-                      : 'bg-white dark:bg-[#1a1b32] border-[#E5E5EF] dark:border-[#2e2f41] text-[#5C5C70]'
+                    appearanceForm.theme === 'dark'
+                      ? 'bg-surface-card border-btn-primary text-text-primary ring-2 ring-[#6040F0]/25'
+                      : 'bg-surface-card border-border-subtle text-text-secondary hover:border-primary/40'
                   }`}
                 >
-                  <span className="text-sm font-bold block mb-1">System Default</span>
-                  <span className="text-xs text-[#9C9CA9]">Follow OS settings</span>
+                  <div className="flex items-center justify-between mb-2">
+                    <div className="w-8 h-8 rounded-lg bg-[#141529] border border-[#2e2f41] flex items-center justify-center text-[#a796ff]">
+                      <Moon className="w-4 h-4" />
+                    </div>
+                    {appearanceForm.theme === 'dark' && (
+                      <Check className="w-4 h-4 text-primary" />
+                    )}
+                  </div>
+                  <span className="text-sm font-bold text-text-primary block mb-0.5">Dark Mode</span>
+                  <span className="text-xs text-text-muted">High contrast, reduced glare</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => updateAppearanceDraft({ theme: 'system' })}
+                  className={`p-4 rounded-xl border text-left transition-all cursor-pointer ${
+                    appearanceForm.theme === 'system'
+                      ? 'bg-surface-card border-btn-primary text-text-primary ring-2 ring-[#6040F0]/25'
+                      : 'bg-surface-card border-border-subtle text-text-secondary hover:border-primary/40'
+                  }`}
+                >
+                  <div className="flex items-center justify-between mb-2">
+                    <div className="w-8 h-8 rounded-lg bg-canvas-lavender border border-border-subtle flex items-center justify-center text-primary">
+                      <Laptop className="w-4 h-4" />
+                    </div>
+                    {appearanceForm.theme === 'system' && (
+                      <Check className="w-4 h-4 text-primary" />
+                    )}
+                  </div>
+                  <span className="text-sm font-bold text-text-primary block mb-0.5">System Default</span>
+                  <span className="text-xs text-text-muted">Sync automatically with OS</span>
                 </button>
               </div>
             </div>
 
-            {/* Sidebar & Density Settings */}
-            <div className="bg-[#F9F9FB] dark:bg-[#141529] rounded-xl p-5 border border-[#E5E5EF] dark:border-[#2e2f41] space-y-4">
-              <h3 className="text-base font-bold text-[#141529] dark:text-white">Layout Density</h3>
+            {/* Sidebar Display Preferences */}
+            <div className="bg-canvas-main rounded-xl p-5 border border-border-subtle space-y-4">
+              <div>
+                <h3 className="text-base font-bold text-text-primary">Sidebar Display</h3>
+                <p className="text-xs text-text-secondary">
+                  Choose the default desktop sidebar navigation width across the workspace
+                </p>
+              </div>
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                <label className="bg-white dark:bg-[#1a1b32] rounded-xl p-4 flex items-center justify-between cursor-pointer border border-[#E5E5EF] dark:border-[#2e2f41]">
+                <label
+                  className={`bg-surface-card rounded-xl p-4 flex items-center justify-between cursor-pointer border transition-all ${
+                    appearanceForm.sidebar_mode === 'expanded'
+                      ? 'border-btn-primary ring-2 ring-[#6040F0]/20'
+                      : 'border-border-subtle hover:border-primary/40'
+                  }`}
+                >
                   <div>
-                    <span className="text-sm font-bold text-[#141529] dark:text-white block">
+                    <span className="text-sm font-bold text-text-primary block">
                       Expanded Sidebar
                     </span>
-                    <span className="text-xs text-[#9C9CA9]">Full labels, sub-menus visible</span>
+                    <span className="text-xs text-text-muted">Full labels, sub-menus visible</span>
                   </div>
                   <input
                     type="radio"
                     name="sidebar_mode"
                     checked={appearanceForm.sidebar_mode === 'expanded'}
-                    onChange={() => setAppearanceForm((p) => ({ ...p, sidebar_mode: 'expanded' }))}
+                    onChange={() => updateAppearanceDraft({ sidebar_mode: 'expanded' })}
                     className="accent-[#6040F0]"
                   />
                 </label>
 
-                <label className="bg-white dark:bg-[#1a1b32] rounded-xl p-4 flex items-center justify-between cursor-pointer border border-[#E5E5EF] dark:border-[#2e2f41]">
+                <label
+                  className={`bg-surface-card rounded-xl p-4 flex items-center justify-between cursor-pointer border transition-all ${
+                    appearanceForm.sidebar_mode === 'collapsed'
+                      ? 'border-btn-primary ring-2 ring-[#6040F0]/20'
+                      : 'border-border-subtle hover:border-primary/40'
+                  }`}
+                >
                   <div>
-                    <span className="text-sm font-bold text-[#141529] dark:text-white block">
+                    <span className="text-sm font-bold text-text-primary block">
                       Collapsed Sidebar
                     </span>
-                    <span className="text-xs text-[#9C9CA9]">Icons only mode</span>
+                    <span className="text-xs text-text-muted">Compact icon-only navigation rail</span>
                   </div>
                   <input
                     type="radio"
                     name="sidebar_mode"
                     checked={appearanceForm.sidebar_mode === 'collapsed'}
-                    onChange={() => setAppearanceForm((p) => ({ ...p, sidebar_mode: 'collapsed' }))}
+                    onChange={() => updateAppearanceDraft({ sidebar_mode: 'collapsed' })}
                     className="accent-[#6040F0]"
+                  />
+                </label>
+              </div>
+            </div>
+
+            {/* Accessibility & Table Density */}
+            <div className="bg-canvas-main rounded-xl p-5 border border-border-subtle space-y-4">
+              <h3 className="text-base font-bold text-text-primary">Readability &amp; Density</h3>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                <label className="bg-surface-card rounded-xl p-4 flex items-center justify-between cursor-pointer border border-border-subtle">
+                  <div>
+                    <span className="text-sm font-bold text-text-primary block">
+                      High Contrast Borders
+                    </span>
+                    <span className="text-xs text-text-muted">Increase contrast on dividers and cards</span>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={Boolean(appearanceForm.high_contrast)}
+                    onChange={(e) => updateAppearanceDraft({ high_contrast: e.target.checked })}
+                    className="w-4 h-4 rounded accent-[#6040F0]"
+                  />
+                </label>
+
+                <label className="bg-surface-card rounded-xl p-4 flex items-center justify-between cursor-pointer border border-border-subtle">
+                  <div>
+                    <span className="text-sm font-bold text-text-primary block">
+                      Compact Tables
+                    </span>
+                    <span className="text-xs text-text-muted">Tighter row padding in data tables</span>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={Boolean(appearanceForm.compact_tables)}
+                    onChange={(e) => updateAppearanceDraft({ compact_tables: e.target.checked })}
+                    className="w-4 h-4 rounded accent-[#6040F0]"
                   />
                 </label>
               </div>
@@ -1767,27 +2353,50 @@ export const SlaConfigPage = ({ initialTab = 'sla' }) => {
           </div>
 
           {/* Section 3 Dedicated Save */}
-          <div className="flex items-center justify-end pt-4 border-t border-[#E5E5EF] dark:border-[#2e2f41]">
-            <button
-              type="button"
-              onClick={handleSaveAppearance}
-              disabled={appearanceSaving}
-              className="px-6 py-2 bg-[#6040F0] hover:bg-[#5639D8] disabled:opacity-50 text-white rounded-lg text-sm font-bold shadow-sm transition-all flex items-center gap-2 cursor-pointer"
-            >
-              <Save className="w-4 h-4" />
-              <span>{appearanceSaving ? 'Saving...' : 'Save Appearance'}</span>
-            </button>
+          <div className="flex flex-wrap items-center justify-between gap-3 pt-4 border-t border-border-subtle">
+            <div className="flex flex-wrap items-center gap-2">
+              {JSON.stringify(appearanceForm) !== JSON.stringify(normalizeAppearancePreferences(savedAppearance)) && (
+                <button
+                  type="button"
+                  onClick={handleResetAppearancePreview}
+                  className="px-3.5 py-2 rounded-lg border border-border-subtle bg-surface-card hover:bg-canvas-lavender text-text-secondary hover:text-text-primary text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  <span>Reset Preview</span>
+                </button>
+              )}
+              {!canEdit && (
+                <span className="text-xs text-text-muted">
+                  Personal appearance preferences apply to your account only.
+                </span>
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2.5 ml-auto">
+              {canEdit && (
+                <button
+                  type="button"
+                  onClick={handleSaveWorkspaceAppearanceDefault}
+                  disabled={workspaceAppearanceSaving || themeSaving}
+                  className="px-4 py-2 bg-surface-card hover:bg-canvas-lavender disabled:opacity-50 text-text-primary border border-border-subtle rounded-lg text-xs font-bold shadow-xs transition-all flex items-center gap-1.5 cursor-pointer"
+                >
+                  <ShieldCheck className="w-3.5 h-3.5 text-primary" />
+                  <span>{workspaceAppearanceSaving ? 'Saving Default...' : 'Set as Workspace Default'}</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={handleSaveAppearance}
+                disabled={themeSaving}
+                className="px-6 py-2 bg-[#6040F0] hover:bg-[#5639D8] disabled:opacity-50 text-white rounded-lg text-sm font-bold shadow-sm transition-all flex items-center gap-2 cursor-pointer"
+              >
+                <Save className="w-4 h-4" />
+                <span>{themeSaving ? 'Saving...' : 'Save Appearance'}</span>
+              </button>
+            </div>
           </div>
         </section>
       </div>
-
-      {/* Toast Notification Pop */}
-      {toastMessage && (
-        <div className="fixed bottom-6 right-6 z-50 bg-[#141529] text-white px-4 py-3 rounded-xl shadow-xl flex items-center gap-3 border border-[#2e2f41] animate-in fade-in slide-in-from-bottom-5">
-          <CheckCircle2 className="w-5 h-5 text-[#28C078]" />
-          <span className="text-sm font-medium">{toastMessage}</span>
-        </div>
-      )}
     </div>
   );
 };

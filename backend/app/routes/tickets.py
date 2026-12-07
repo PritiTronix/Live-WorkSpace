@@ -1,11 +1,13 @@
 import os
+import html
 import uuid
 import json
 import time
+import asyncio
 import logging
 from pathlib import Path
 from typing import List, Optional, Dict
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from fastapi import (
     APIRouter,
     Depends,
@@ -17,17 +19,38 @@ from fastapi import (
     File,
     status,
 )
-from sqlalchemy import select, and_, or_, desc, func, update
+from sqlalchemy import select, and_, or_, desc, func, update, delete
 from sqlalchemy.orm import selectinload, noload
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.exc import IntegrityError
 from backend.app.core.config import settings
 from backend.app.database import get_db
 from backend.app.dependencies import get_current_active_user
-from backend.app.services.sla import is_active_sla_breach, check_ticket_sla_breach
+from backend.app.services.sla import (
+    _as_utc,
+    add_working_minutes,
+    add_working_seconds,
+    build_sla_policy_snapshot,
+    calculate_working_seconds_between,
+    compute_ticket_ack_info,
+    compute_ticket_sla_details,
+    extract_ticket_lifecycle_timestamps,
+    get_first_response_target_minutes,
+    get_resolution_target_minutes,
+    is_active_sla_breach,
+    resolve_effective_sla_policy,
+    resolve_effective_sla_policy_for_ticket,
+)
+from backend.app.services.sla_alerts import evaluate_and_dispatch_sla_alerts
+from backend.app.routes.sla import DEFAULT_POLICIES
+from backend.app.routes.notifications import (
+    create_in_app_notifications,
+    broadcast_notification_events,
+)
 from backend.app.models import (
     Ticket,
     Project,
+    ProjectSLAPolicy,
     User,
     Organization,
     ProjectMember,
@@ -40,6 +63,8 @@ from backend.app.models import (
     Notification,
     Task,
     TaskActivity,
+    WorkspaceSetting,
+    RCARecord,
 )
 from backend.app.enums import TicketStatus
 from fastapi.responses import FileResponse
@@ -55,11 +80,14 @@ from backend.app.schemas import (
     TicketReopenRequest,
     TicketCloseRequest,
     TicketAcceptRequest,
+    TicketDeclineRequest,
     TicketPassRequest,
     TicketHoldRequest,
     TicketResumeRequest,
     TicketOwnerReassignRequest,
     TicketRead,
+    SLATicketSummary,
+    TicketRCASummary,
     TicketStats,
     CriticalIssuesResponse,
     CriticalIssuesKPI,
@@ -69,7 +97,23 @@ from backend.app.schemas import (
     TicketActivityRead,
     TicketHandoffRead,
 )
-from backend.app.core.websockets import ws_manager, authenticate_ws
+from backend.app.core.websockets import ws_manager, authenticate_ws, revalidate_ws_membership
+from backend.app.services.membership_auth import (
+    get_authorized_org_ids_sync,
+    get_user_org_role_sync,
+    is_org_owner_sync,
+    normalize_org_role,
+)
+from backend.app.services.project_auth import (
+    accessible_project_filter,
+    broadcast_project_ws,
+    ensure_project_write_access,
+    get_accessible_project_or_404,
+    get_restricted_project_authorized_user_ids,
+    is_effective_project_viewer,
+    is_project_accessible,
+    is_restricted_project,
+)
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
@@ -92,12 +136,26 @@ async def tickets_websocket_endpoint(
     if not user:
         return
 
-    await ws_manager.connect(websocket, workspace_id)
+    target_ws = user.organization_id or workspace_id
+    await ws_manager.connect(websocket, target_ws, user_id=user.id)
     try:
         while True:
-            await websocket.receive_text()
+            try:
+                await asyncio.wait_for(websocket.receive_text(), timeout=45.0)
+            except asyncio.TimeoutError:
+                if not await revalidate_ws_membership(
+                    websocket, user.id, target_ws, db, min_interval_seconds=45
+                ):
+                    break
+                continue
+            if not await revalidate_ws_membership(websocket, user.id, target_ws, db):
+                break
     except WebSocketDisconnect:
-        ws_manager.disconnect(websocket, workspace_id)
+        pass
+    except Exception:
+        pass
+    finally:
+        ws_manager.disconnect(websocket, target_ws, user_id=user.id)
 
 
 # =========================================================================
@@ -121,13 +179,14 @@ async def get_critical_priority_issues(
         .options(
             selectinload(Ticket.assignee),
             selectinload(Ticket.reporter),
-            selectinload(Ticket.project),
+            selectinload(Ticket.assigner),
+            selectinload(Ticket.project).selectinload(Project.sla_policy),
             selectinload(Ticket.comments),
             selectinload(Ticket.attachments),
             selectinload(Ticket.activities),
         )
         .join(Ticket.project)
-        .where(Project.organization_id == current_user.organization_id)
+        .where(*accessible_project_filter(current_user, allow_org_admin=False))
     )
 
     if project_id and project_id.lower() != "all":
@@ -150,23 +209,23 @@ async def get_critical_priority_issues(
     res = await db.execute(query)
     all_tickets = res.scalars().all()
 
+    await _enrich_and_notify_overdue_ack(db, all_tickets, current_user.organization_id)
+
     now = datetime.now(timezone.utc)
+    ws_setting = await _load_org_workspace_setting(db, current_user.organization_id)
     blockers = []
     critical = []
     major = []
 
-    # Active SLA breach defined once: deadline in past and status not resolved or closed
-    sla_breached_count = sum(1 for t in all_tickets if is_active_sla_breach(t, now))
+    sla_breached_count = 0
 
     for t in all_tickets:
-        is_breached = is_active_sla_breach(t, now)
-        is_approaching = False
-
-        if (t.status or "").lower() not in ("resolved", "closed") and t.deadline and not is_breached:
-            t_deadline = t.deadline if t.deadline.tzinfo else t.deadline.replace(tzinfo=timezone.utc)
-            diff_sec = (t_deadline - now).total_seconds()
-            if 0 <= diff_sec < 3600:
-                is_approaching = True
+        t_read = _serialize_ticket_read(t, ws_setting=ws_setting, now=now)
+        sla_d = t_read.sla_summary
+        is_breached = bool(sla_d.is_breached) if sla_d else is_active_sla_breach(t, now)
+        is_approaching = bool(sla_d.is_approaching_breach) if sla_d else False
+        if is_breached:
+            sla_breached_count += 1
 
         # Check sla_status filter if specified
         if sla_status and sla_status.lower() != "all":
@@ -180,11 +239,11 @@ async def get_critical_priority_issues(
 
         sev = (t.severity or "").lower()
         if sev == "blocker":
-            blockers.append(TicketRead.model_validate(t))
+            blockers.append(t_read)
         elif sev == "critical":
-            critical.append(TicketRead.model_validate(t))
+            critical.append(t_read)
         elif sev == "major":
-            major.append(TicketRead.model_validate(t))
+            major.append(t_read)
 
     kpi = CriticalIssuesKPI(
         blockers_active=len([t for t in blockers if t.status not in ("resolved", "closed")]),
@@ -214,13 +273,13 @@ async def get_ticket_stats(
         .options(
             noload(Ticket.comments),
             noload(Ticket.attachments),
-            noload(Ticket.activities),
+            selectinload(Ticket.activities),
             noload(Ticket.handoffs),
             noload(Ticket.assignee),
             noload(Ticket.reporter),
         )
         .join(Ticket.project)
-        .where(Project.organization_id == current_user.organization_id)
+        .where(*accessible_project_filter(current_user, allow_org_admin=False))
     )
     if project_id and project_id.lower() != "all":
         query = query.where(Ticket.project_id == project_id)
@@ -229,6 +288,8 @@ async def get_ticket_stats(
     tickets = res.scalars().all()
 
     now = datetime.now(timezone.utc)
+    ws_setting = await _load_org_workspace_setting(db, current_user.organization_id)
+    policy = resolve_effective_sla_policy(ws_setting.sla_config if ws_setting else None, ws_setting)
     total = len(tickets)
     open_count = sum(1 for t in tickets if (t.status or "").lower() == "open")
     wip_count = sum(1 for t in tickets if (t.status or "").lower() in ("wip", "in_progress"))
@@ -236,7 +297,7 @@ async def get_ticket_stats(
     on_hold_count = sum(1 for t in tickets if (t.status or "").lower() == "on_hold")
     resolved_count = sum(1 for t in tickets if (t.status or "").lower() == "resolved")
     closed_count = sum(1 for t in tickets if (t.status or "").lower() == "closed")
-    sla_breached = sum(1 for t in tickets if is_active_sla_breach(t, now))
+    sla_breached = sum(1 for t in tickets if is_active_sla_breach(t, now, pause_on_hold=policy.pause_on_hold))
 
     return TicketStats(
         total=total,
@@ -267,6 +328,199 @@ def normalize_ticket_severity(val: Optional[str]) -> Optional[str]:
     return val.lower().strip()
 
 
+async def _verify_project_member(
+    db: AsyncSession,
+    project: Project,
+    user_id: str,
+) -> None:
+    """Verify user_id is a member (or lead) of the ticket's project."""
+    if project.lead_id == user_id:
+        return
+    pm_res = await db.execute(
+        select(ProjectMember).where(
+            ProjectMember.project_id == project.id,
+            ProjectMember.user_id == user_id,
+        )
+    )
+    if not pm_res.scalars().first():
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Assignee must be a member of the selected project",
+        )
+
+
+async def _load_org_workspace_setting(
+    db: AsyncSession, organization_id: Optional[str]
+) -> Optional[WorkspaceSetting]:
+    if not organization_id:
+        return None
+    res = await db.execute(
+        select(WorkspaceSetting).where(WorkspaceSetting.organization_id == organization_id)
+    )
+    return res.scalars().first()
+
+
+async def _load_org_sla_config(db: AsyncSession, organization_id: str) -> Optional[str]:
+    ws_setting = await _load_org_workspace_setting(db, organization_id)
+    return ws_setting.sla_config if ws_setting else None
+
+
+def _serialize_ticket_read(
+    ticket: Ticket,
+    *,
+    ws_setting: Optional[WorkspaceSetting] = None,
+    now: Optional[datetime] = None,
+) -> TicketRead:
+    ticket_read = TicketRead.model_validate(ticket)
+    details = compute_ticket_sla_details(
+        ticket,
+        sla_config=None,
+        workspace_setting=ws_setting,
+        now=now,
+    )
+    ticket_read.sla_summary = SLATicketSummary.model_validate(details)
+    return ticket_read
+
+
+async def _build_ticket_read_with_sla(
+    db: AsyncSession,
+    ticket: Ticket,
+    now: Optional[datetime] = None,
+) -> TicketRead:
+    ws_setting = getattr(ticket, "_cached_ws_setting", None)
+    if ws_setting is None and getattr(ticket, "project", None) is not None:
+        ws_setting = await _load_org_workspace_setting(db, ticket.project.organization_id)
+        ticket._cached_ws_setting = ws_setting
+    return _serialize_ticket_read(ticket, ws_setting=ws_setting, now=now)
+
+
+async def _enrich_and_notify_overdue_ack(
+    db: AsyncSession,
+    tickets: List[Ticket],
+    organization_id: str,
+) -> None:
+    """
+    Attach org SLA first-response limits to tickets and send ticket_ack_overdue
+    plus deduplicated SLA warning/breach in-app notifications.
+    """
+    if not tickets:
+        return
+
+    now = datetime.now(timezone.utc)
+    ws_setting = await _load_org_workspace_setting(db, organization_id)
+    sla_config = ws_setting.sla_config if ws_setting else None
+    default_minutes = getattr(settings, "TICKET_ACK_DEFAULT_MINUTES", None)
+    ws_events = []
+
+    for t in tickets:
+        limit_minutes = get_first_response_target_minutes(
+            t.severity,
+            sla_config=sla_config,
+            default_minutes=default_minutes,
+        )
+        t._ack_limit_minutes = limit_minutes
+        ack_info = compute_ticket_ack_info(t, limit_minutes=limit_minutes, now=now)
+
+        if (
+            ack_info.is_overdue
+            and t.ack_overdue_notified_at is None
+            and (t.ack_status or "").lower() == "pending"
+        ):
+            claim_res = await db.execute(
+                update(Ticket)
+                .where(Ticket.id == t.id, Ticket.ack_overdue_notified_at.is_(None))
+                .values(ack_overdue_notified_at=now)
+            )
+            if claim_res.rowcount == 1:
+                t.ack_overdue_notified_at = now
+                proj_lead_id = t.project.lead_id if t.project else None
+                recipients = [t.assigned_by, proj_lead_id]
+                if t.project and is_restricted_project(t.project):
+                    authorized_ids = await get_restricted_project_authorized_user_ids(db, t.project)
+                    recipients = [uid for uid in recipients if uid and uid in authorized_ids]
+                assignee_name = (
+                    (t.assignee.display_name or t.assignee.full_name or t.assignee.email)
+                    if getattr(t, "assignee", None)
+                    else "the assignee"
+                )
+                ws_events.extend(
+                    create_in_app_notifications(
+                        db,
+                        organization_id=organization_id,
+                        recipient_ids=recipients,
+                        notif_type="ticket_ack_overdue",
+                        title="Ticket Acknowledgment Overdue",
+                        body=(
+                            f"{t.ticket_number} awaiting acknowledgment from {assignee_name} "
+                            f"exceeded the {limit_minutes}m target."
+                        ),
+                        actor_id=None,
+                        target_id=t.id,
+                        target_type="ticket",
+                        target_route=f"/workspace/tickets/{t.id}",
+                        exclude_actor=False,
+                    )
+                )
+
+    if ws_events:
+        await db.commit()
+        await broadcast_notification_events(ws_events)
+
+
+async def _auto_accept_if_pending(
+    db: AsyncSession,
+    ticket: Ticket,
+    current_user: User,
+    now: datetime,
+) -> list:
+    """
+    If the current assignee performs a real action while acknowledgment is pending,
+    automatically mark the ticket accepted, log ticket history, and notify assigner.
+    """
+    if (
+        ticket.assignee_id == current_user.id
+        and (ticket.ack_status or "").lower() == "pending"
+    ):
+        prev_assigner_id = ticket.assigned_by
+        ticket.ack_status = "accepted"
+        ticket.ack_at = now
+        if not ticket.first_response_at:
+            ticket.first_response_at = now
+        if (ticket.status or "").lower() == "passed":
+            ticket.status = "in_progress"
+
+        actor_name = current_user.display_name or current_user.full_name or current_user.email
+        db.add(
+            TicketActivity(
+                ticket_id=ticket.id,
+                actor_id=current_user.id,
+                action="accepted",
+                old_value="pending",
+                new_value=f"accepted automatically by {actor_name}",
+                created_at=now,
+            )
+        )
+        org_id = ticket.project.organization_id if ticket.project else current_user.organization_id
+        if prev_assigner_id and prev_assigner_id != current_user.id:
+            if ticket.project and is_restricted_project(ticket.project):
+                authorized_ids = await get_restricted_project_authorized_user_ids(db, ticket.project)
+                if prev_assigner_id not in authorized_ids:
+                    return []
+            return create_in_app_notifications(
+                db,
+                organization_id=org_id,
+                recipient_ids=[prev_assigner_id],
+                notif_type="ticket_accepted",
+                title="Ticket Acknowledged",
+                body=f"{actor_name} acknowledged ticket {ticket.ticket_number}",
+                actor_id=current_user.id,
+                target_id=ticket.id,
+                target_type="ticket",
+                target_route=f"/workspace/tickets/{ticket.id}",
+            )
+    return []
+
+
 async def get_filtered_tickets_query(
     db: AsyncSession,
     organization_id: str,
@@ -275,22 +529,31 @@ async def get_filtered_tickets_query(
     severity: Optional[str] = None,
     status: Optional[str] = None,
     assignee_id: Optional[str] = None,
+    ack: Optional[str] = None,
     search: Optional[str] = None,
     sla: Optional[str] = None,
     sla_status: Optional[str] = None,
+    current_user: Optional[User] = None,
 ) -> List[Ticket]:
     """
     Unified filtering logic for List, Board, and Priority ticket endpoints.
-    Strictly scoped to the user's organization.
+    Strictly scoped to the user's organization and accessible projects.
     Eagerly loads all nested relationships required by TicketRead.
     """
+    org_clauses = (
+        accessible_project_filter(current_user, organization_id=organization_id, allow_org_admin=False)
+        if current_user is not None
+        else [Project.organization_id == organization_id]
+    )
     query = (
         select(Ticket)
         .options(
             selectinload(Ticket.assignee),
             selectinload(Ticket.reporter),
-            selectinload(Ticket.project),
+            selectinload(Ticket.assigner),
+            selectinload(Ticket.project).selectinload(Project.sla_policy),
             selectinload(Ticket.task).selectinload(Task.assignee),
+            selectinload(Ticket.task).selectinload(Task.project),
             selectinload(Ticket.comments).selectinload(TicketComment.author),
             selectinload(Ticket.comments).selectinload(TicketComment.attachments).selectinload(TicketAttachment.uploader),
             selectinload(Ticket.attachments).selectinload(TicketAttachment.uploader),
@@ -299,7 +562,7 @@ async def get_filtered_tickets_query(
             selectinload(Ticket.handoffs).selectinload(TicketHandoff.to_user),
         )
         .join(Ticket.project)
-        .where(Project.organization_id == organization_id)
+        .where(*org_clauses)
     )
 
     if project_id and project_id.lower() != "all":
@@ -314,7 +577,7 @@ async def get_filtered_tickets_query(
 
     norm_status = normalize_ticket_status(status)
     if norm_status == "active":
-        query = query.where(Ticket.status.notin_(["resolved", "closed"]))
+        query = query.where(~func.lower(Ticket.status).in_(["resolved", "closed"]))
     elif norm_status in ("wip", "in_progress"):
         query = query.where(Ticket.status.in_(["wip", "in_progress", "inprogress", "in-progress"]))
     elif norm_status in ("on_hold",):
@@ -325,6 +588,15 @@ async def get_filtered_tickets_query(
     if assignee_id and assignee_id.lower() != "all":
         query = query.where(Ticket.assignee_id == assignee_id)
 
+    if ack and ack.strip().lower() != "all":
+        norm_ack = ack.strip().lower()
+        query = query.where(func.lower(Ticket.ack_status) == norm_ack)
+        if norm_ack == "pending":
+            query = query.where(
+                Ticket.assignee_id.isnot(None),
+                ~func.lower(Ticket.status).in_(["resolved", "closed"]),
+            )
+
     if search and search.strip():
         s = f"%{search.strip()}%"
         query = query.where(Ticket.title.ilike(s) | Ticket.ticket_number.ilike(s))
@@ -333,10 +605,14 @@ async def get_filtered_tickets_query(
     res = await db.execute(query)
     tickets = res.scalars().all()
 
+    await _enrich_and_notify_overdue_ack(db, tickets, organization_id)
+
     effective_sla = (sla or sla_status or "").lower()
     if effective_sla == "breached":
         now = datetime.now(timezone.utc)
-        tickets = [t for t in tickets if is_active_sla_breach(t, now)]
+        ws_setting = await _load_org_workspace_setting(db, organization_id)
+        policy = resolve_effective_sla_policy(ws_setting.sla_config if ws_setting else None, ws_setting)
+        tickets = [t for t in tickets if is_active_sla_breach(t, now, pause_on_hold=policy.pause_on_hold)]
 
     return tickets
 
@@ -365,6 +641,7 @@ async def get_ticket_board(
         search=search,
         sla=sla,
         sla_status=sla_status,
+        current_user=current_user,
     )
 
     has_resolved = any((t.status or "").lower() == "resolved" for t in tickets)
@@ -378,14 +655,17 @@ async def get_ticket_board(
         board["resolved"] = []
     board["closed"] = []
 
+    ws_setting = await _load_org_workspace_setting(db, current_user.organization_id)
+    now = datetime.now(timezone.utc)
     for t in tickets:
+        t_read = _serialize_ticket_read(t, ws_setting=ws_setting, now=now)
         status_key = (t.status or "").lower()
         if status_key in ("in_progress", "wip"):
-            board["wip"].append(TicketRead.model_validate(t))
+            board["wip"].append(t_read)
         elif status_key in board:
-            board[status_key].append(TicketRead.model_validate(t))
+            board[status_key].append(t_read)
         else:
-            board["open"].append(TicketRead.model_validate(t))
+            board["open"].append(t_read)
 
     return board
 
@@ -414,6 +694,7 @@ async def get_ticket_priority(
         search=search,
         sla=sla,
         sla_status=sla_status,
+        current_user=current_user,
     )
 
     priority_groups: Dict[str, List] = {
@@ -423,12 +704,15 @@ async def get_ticket_priority(
         "minor": [],
     }
 
+    ws_setting = await _load_org_workspace_setting(db, current_user.organization_id)
+    now = datetime.now(timezone.utc)
     for t in tickets:
+        t_read = _serialize_ticket_read(t, ws_setting=ws_setting, now=now)
         p_key = (t.severity or "").lower()
         if p_key in priority_groups:
-            priority_groups[p_key].append(TicketRead.model_validate(t))
+            priority_groups[p_key].append(t_read)
         else:
-            priority_groups["major"].append(TicketRead.model_validate(t))
+            priority_groups["major"].append(t_read)
 
     return priority_groups
 
@@ -440,7 +724,9 @@ async def list_tickets(
     task_id: Optional[str] = Query(None, description="Filter by task ID"),
     severity: Optional[str] = Query(None, description="Filter by severity (blocker, critical, major, minor)"),
     status: Optional[str] = Query(None, description="Filter by status (open, wip, on_hold, resolved, closed)"),
+    assignee: Optional[str] = Query(None, description="Filter by assignee ('me' or user ID)"),
     assignee_id: Optional[str] = Query(None, description="Filter by assignee ID"),
+    ack: Optional[str] = Query(None, description="Filter by acknowledgment status (pending, accepted, declined)"),
     search: Optional[str] = Query(None, description="Search in title or ticket number"),
     sla: Optional[str] = Query(None, description="Filter by SLA status: breached"),
     sla_status: Optional[str] = Query(None, description="Alias for sla filter: breached"),
@@ -448,18 +734,117 @@ async def list_tickets(
     db: AsyncSession = Depends(get_db)
 ):
     """Screen 61: List tickets for dashboard table with filtering."""
-    return await get_filtered_tickets_query(
+    resolved_assignee_id: Optional[str] = None
+    assignee_param = (assignee or "").strip()
+    assignee_id_param = (assignee_id or "").strip()
+
+    if assignee_param.lower() == "me" or assignee_id_param.lower() == "me":
+        # Never accept a client-supplied user ID to override 'me'
+        if (
+            assignee_id_param
+            and assignee_id_param.lower() not in ("all", "me")
+            and assignee_id_param != current_user.id
+        ):
+            raise HTTPException(
+                status_code=403,
+                detail="Cannot override 'me' assignee filter with another user ID",
+            )
+        if (
+            assignee_param
+            and assignee_param.lower() not in ("all", "me")
+            and assignee_param != current_user.id
+        ):
+            raise HTTPException(
+                status_code=403,
+                detail="Cannot override 'me' assignee filter with another user ID",
+            )
+        resolved_assignee_id = current_user.id
+    else:
+        explicit_assignee = assignee_param or assignee_id_param
+        if explicit_assignee and explicit_assignee.lower() != "all":
+            if explicit_assignee != current_user.id:
+                u_res = await db.execute(
+                    select(User)
+                    .outerjoin(Membership, Membership.user_id == User.id)
+                    .where(
+                        User.id == explicit_assignee,
+                        or_(
+                            User.organization_id == current_user.organization_id,
+                            and_(
+                                Membership.organization_id == current_user.organization_id,
+                                Membership.status == "active",
+                            ),
+                        ),
+                    )
+                )
+                if not u_res.scalars().first():
+                    raise HTTPException(
+                        status_code=403,
+                        detail="Assignee filter user does not belong to your organization",
+                    )
+            resolved_assignee_id = explicit_assignee
+
+    tickets = await get_filtered_tickets_query(
         db=db,
         organization_id=current_user.organization_id,
         project_id=project_id,
         task_id=task_id,
         severity=severity,
         status=status,
-        assignee_id=assignee_id,
+        assignee_id=resolved_assignee_id,
+        ack=ack,
         search=search,
         sla=sla,
         sla_status=sla_status,
+        current_user=current_user,
     )
+    ws_setting = await _load_org_workspace_setting(db, current_user.organization_id)
+    now = datetime.now(timezone.utc)
+    return [_serialize_ticket_read(t, ws_setting=ws_setting, now=now) for t in tickets]
+
+
+async def _resolve_sla_resolution_minutes(
+    db: AsyncSession,
+    organization_id: str,
+    severity: str,
+) -> int:
+    """Resolve SLA resolution target minutes from org settings or default SLA policies."""
+    sev = (severity or "major").lower()
+    res = await db.execute(
+        select(WorkspaceSetting).where(WorkspaceSetting.organization_id == organization_id)
+    )
+    setting = res.scalars().first()
+    if setting and setting.sla_config:
+        try:
+            cfg = json.loads(setting.sla_config)
+        except Exception:
+            cfg = {}
+        if isinstance(cfg, dict) and cfg.get("configured"):
+            target = (cfg.get("targets") or {}).get(sev)
+            if isinstance(target, dict) and target.get("resolution_value") is not None:
+                try:
+                    val = int(target.get("resolution_value", 0))
+                    unit = str(target.get("resolution_unit", "minutes")).lower()
+                    if val > 0:
+                        if unit == "hours":
+                            return val * 60
+                        if unit == "days":
+                            return val * 1440
+                        return val
+                except (TypeError, ValueError):
+                    pass
+
+    policy_id_by_sev = {
+        "blocker": "sla_p0",
+        "critical": "sla_p1",
+        "major": "sla_p2",
+        "minor": "sla_p3",
+    }
+    target_policy_id = policy_id_by_sev.get(sev, "sla_p2")
+    for policy in DEFAULT_POLICIES:
+        if policy.get("id") == target_policy_id:
+            return int(policy.get("resolution_time_minutes", 480))
+    return 480
 
 
 @router.post("", response_model=TicketRead, status_code=status.HTTP_201_CREATED)
@@ -492,7 +877,7 @@ async def create_ticket(
             raise HTTPException(status_code=422, detail="Task belongs to another organization")
         
         if ticket_in.project_id:
-            if task.project_id and task.project_id != ticket_in.project_id:
+            if task.project_id != ticket_in.project_id:
                 raise HTTPException(status_code=422, detail="Task belongs to a different project than the ticket")
             target_project_id = ticket_in.project_id
         else:
@@ -504,28 +889,110 @@ async def create_ticket(
         if not target_project_id:
             raise HTTPException(status_code=422, detail="project_id is required")
 
-    p_res = await db.execute(
-        select(Project).where(
-            Project.id == target_project_id,
-            Project.organization_id == current_user.organization_id
-        )
+    project = await get_accessible_project_or_404(
+        db,
+        target_project_id,
+        current_user,
     )
-    project = p_res.scalars().first()
-    if not project:
-        raise HTTPException(status_code=404, detail="Project not found or does not belong to your organization")
+    await ensure_project_write_access(db, project, current_user, action_label="create tickets")
 
-    # Validate assignee if provided
-    if ticket_in.assignee_id and ticket_in.assignee_id != current_user.id:
-        u_res = await db.execute(
-            select(User).where(
-                User.id == ticket_in.assignee_id,
-                User.organization_id == current_user.organization_id
+    # Validate assignee belongs to organization and is a member of the selected project
+    if ticket_in.assignee_id:
+        if ticket_in.assignee_id != current_user.id:
+            u_res = await db.execute(
+                select(User)
+                .outerjoin(Membership, Membership.user_id == User.id)
+                .where(
+                    User.id == ticket_in.assignee_id,
+                    or_(
+                        User.organization_id == current_user.organization_id,
+                        and_(
+                            Membership.organization_id == current_user.organization_id,
+                            Membership.status == "active",
+                        ),
+                    ),
+                )
             )
-        )
-        if not u_res.scalars().first():
-            raise HTTPException(status_code=400, detail="Assignee does not belong to your organization")
+            if not u_res.scalars().first():
+                raise HTTPException(status_code=400, detail="Assignee does not belong to your organization")
+
+        await _verify_project_member(db, project, ticket_in.assignee_id)
 
     now = datetime.now(timezone.utc)
+    if ticket_in.assignee_id:
+        if ticket_in.assignee_id == current_user.id:
+            initial_ack_status = "accepted"
+            initial_assigned_at = now
+            initial_assigned_by = current_user.id
+            initial_ack_at = now
+        else:
+            initial_ack_status = "pending"
+            initial_assigned_at = now
+            initial_assigned_by = current_user.id
+            initial_ack_at = None
+    else:
+        initial_ack_status = "accepted"
+        initial_assigned_at = None
+        initial_assigned_by = None
+        initial_ack_at = None
+
+    normalized_severity = (ticket_in.severity or "major").lower()
+    user_role = normalize_org_role(get_user_org_role_sync(current_user, project.organization_id))
+    ws_setting_create = await _load_org_workspace_setting(db, project.organization_id)
+    proj_sla_res = await db.execute(
+        select(ProjectSLAPolicy).where(ProjectSLAPolicy.project_id == project.id)
+    )
+    proj_sla_policy = proj_sla_res.scalars().first()
+    eff_policy_create = resolve_effective_sla_policy(
+        workspace_setting=ws_setting_create,
+        project=project,
+        project_sla_policy=proj_sla_policy,
+    )
+
+    resp_minutes = get_first_response_target_minutes(
+        normalized_severity,
+        sla_config=eff_policy_create,
+        allow_default_fallback=False,
+    )
+    resolved_response_deadline = (
+        add_working_minutes(now, resp_minutes, sla_config=eff_policy_create, workspace_setting=ws_setting_create)
+        if resp_minutes
+        else None
+    )
+
+    if ticket_in.deadline is not None:
+        if user_role not in ("owner", "admin"):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Only owners and admins can set a manual SLA resolution target override",
+            )
+        resolved_deadline = ticket_in.deadline
+    else:
+        res_minutes = get_resolution_target_minutes(
+            normalized_severity,
+            sla_config=eff_policy_create,
+            allow_default_fallback=False,
+        )
+        if res_minutes is None:
+            res_minutes = await _resolve_sla_resolution_minutes(
+                db=db,
+                organization_id=project.organization_id,
+                severity=normalized_severity,
+            )
+        resolved_deadline = add_working_minutes(
+            now,
+            res_minutes,
+            sla_config=eff_policy_create,
+            workspace_setting=ws_setting_create,
+        )
+
+    init_status = (ticket_in.status or "open").lower()
+    init_resolved_at = now if init_status in ("resolved", "closed") else None
+    init_paused_at = now if init_status == "on_hold" else None
+    init_policy_snapshot = (
+        build_sla_policy_snapshot(eff_policy_create) if eff_policy_create.configured else None
+    )
+
     new_ticket = None
     MAX_RETRIES = 5
 
@@ -567,13 +1034,24 @@ async def create_ticket(
                     ticket_number=tkt_num,
                     title=ticket_in.title.strip(),
                     description=ticket_in.description,
-                    severity=(ticket_in.severity or "major").lower(),
+                    severity=normalized_severity,
                     status=(ticket_in.status or "open").lower(),
                     project_id=target_project_id,
                     task_id=task.id if task else None,
                     assignee_id=ticket_in.assignee_id,
-                    reporter_id=ticket_in.reporter_id or current_user.id,
-                    deadline=ticket_in.deadline,
+                    reporter_id=current_user.id,
+                    deadline=resolved_deadline,
+                    response_deadline=resolved_response_deadline,
+                    resolved_at=init_resolved_at,
+                    paused_at=init_paused_at,
+                    total_paused_seconds=0,
+                    sla_cycle_version=1,
+                    sla_policy_snapshot=init_policy_snapshot,
+                    ack_status=initial_ack_status,
+                    assigned_at=initial_assigned_at,
+                    assigned_by=initial_assigned_by,
+                    ack_at=initial_ack_at,
+                    ack_overdue_notified_at=None,
                     first_response_at=ticket_in.first_response_at,
                     steps_to_reproduce=ticket_in.steps_to_reproduce,
                     diagnostic_trace=ticket_in.diagnostic_trace,
@@ -643,15 +1121,35 @@ async def create_ticket(
         )
         db.add(t_act_task)
 
+    assign_ws_events = []
+    if ticket_in.assignee_id and ticket_in.assignee_id != current_user.id:
+        actor_name = current_user.display_name or current_user.full_name or current_user.email
+        assign_ws_events = create_in_app_notifications(
+            db,
+            organization_id=project.organization_id,
+            recipient_ids=[ticket_in.assignee_id],
+            notif_type="ticket_assigned",
+            title="New Ticket Assigned to You",
+            body=f"{actor_name} assigned ticket {new_ticket.ticket_number} ({new_ticket.title}) to you",
+            actor_id=current_user.id,
+            target_id=new_ticket.id,
+            target_type="ticket",
+            target_route=f"/workspace/tickets/{new_ticket.id}",
+        )
+
     await db.commit()
+    if assign_ws_events:
+        await broadcast_notification_events(assign_ws_events)
 
     # Re-fetch full details
     res = await db.execute(
         select(Ticket).options(
             selectinload(Ticket.assignee),
             selectinload(Ticket.reporter),
-            selectinload(Ticket.project),
+            selectinload(Ticket.assigner),
+            selectinload(Ticket.project).selectinload(Project.sla_policy),
             selectinload(Ticket.task).selectinload(Task.assignee),
+            selectinload(Ticket.task).selectinload(Task.project),
             selectinload(Ticket.comments).selectinload(TicketComment.author),
             selectinload(Ticket.comments).selectinload(TicketComment.attachments).selectinload(TicketAttachment.uploader),
             selectinload(Ticket.attachments).selectinload(TicketAttachment.uploader),
@@ -661,21 +1159,34 @@ async def create_ticket(
         ).where(Ticket.id == new_ticket.id)
     )
     out_obj = res.scalars().first()
+    ws_setting_out = await _load_org_workspace_setting(db, project.organization_id)
+    sla_cfg = ws_setting_out.sla_config if ws_setting_out else None
+    out_obj._ack_limit_minutes = get_first_response_target_minutes(
+        out_obj.severity,
+        sla_config=sla_cfg,
+        default_minutes=getattr(settings, "TICKET_ACK_DEFAULT_MINUTES", None),
+    )
+
+    out_read = _serialize_ticket_read(out_obj, ws_setting=ws_setting_out, now=now)
 
     # Broadcast real-time event to workspace
     workspace_id = project.organization_id if project and project.organization_id else None
     if workspace_id:
-        await ws_manager.broadcast(
-            workspace_id=workspace_id,
+        await broadcast_project_ws(
+            db,
+            out_obj.project or project,
+            workspace_id,
             event_type="ticket_created",
-            data={"ticket": TicketRead.model_validate(out_obj).model_dump(mode="json")},
+            data={"ticket": out_read.model_dump(mode="json")},
         )
     else:
         logger.warning(
             f"Skipping ticket_created broadcast for ticket {new_ticket.id}: missing project.organization_id"
         )
 
-    return out_obj
+    out_read.can_verify_close = await can_verify_close_ticket(db, current_user, out_obj)
+    out_read.can_manage_ticket = await can_manage_ticket(db, current_user, out_obj)
+    return out_read
 
 
 
@@ -694,8 +1205,10 @@ async def get_ticket_details(
         select(Ticket).options(
             selectinload(Ticket.assignee),
             selectinload(Ticket.reporter),
-            selectinload(Ticket.project),
+            selectinload(Ticket.assigner),
+            selectinload(Ticket.project).selectinload(Project.sla_policy),
             selectinload(Ticket.task).selectinload(Task.assignee),
+            selectinload(Ticket.task).selectinload(Task.project),
             selectinload(Ticket.comments).selectinload(TicketComment.author),
             selectinload(Ticket.comments).selectinload(TicketComment.attachments).selectinload(TicketAttachment.uploader),
             selectinload(Ticket.attachments).selectinload(TicketAttachment.uploader),
@@ -705,9 +1218,82 @@ async def get_ticket_details(
         ).where(or_(Ticket.id == ticket_id, Ticket.ticket_number == ticket_id))
     )
     ticket = res.scalars().first()
-    if not ticket or not ticket.project or ticket.project.organization_id != current_user.organization_id:
+    if not ticket or not await is_project_accessible(db, ticket.project, current_user, allow_org_admin=False):
         raise HTTPException(status_code=404, detail="Ticket not found")
-    return ticket
+    await _enrich_and_notify_overdue_ack(db, [ticket], current_user.organization_id)
+
+    rca_res = await db.execute(
+        select(RCARecord)
+        .options(
+            selectinload(RCARecord.author),
+            selectinload(RCARecord.approved_by),
+            selectinload(RCARecord.reviewed_by),
+        )
+        .where(
+            RCARecord.ticket_id == ticket.id,
+            RCARecord.organization_id == current_user.organization_id,
+        )
+    )
+    rca_rec = rca_res.scalars().first()
+    ws_setting_detail = await _load_org_workspace_setting(db, current_user.organization_id)
+    ticket_read = _serialize_ticket_read(ticket, ws_setting=ws_setting_detail)
+    if rca_rec:
+        five_whys: List[str] = []
+        try:
+            parsed_whys = json.loads(rca_rec.five_whys or "[]")
+            if isinstance(parsed_whys, list):
+                five_whys = [str(item) for item in parsed_whys if item]
+        except Exception:
+            five_whys = []
+
+        preventative: List[str] = []
+        try:
+            parsed_prev = json.loads(rca_rec.preventative_actions or "[]")
+            if isinstance(parsed_prev, list):
+                preventative = [str(item) for item in parsed_prev if item]
+        except Exception:
+            preventative = []
+        ticket_read.rca_record = TicketRCASummary(
+            id=rca_rec.id,
+            title=rca_rec.title,
+            severity=rca_rec.severity,
+            status=rca_rec.status,
+            incident_date=rca_rec.incident_date,
+            five_whys=five_whys,
+            root_cause=rca_rec.root_cause,
+            immediate_mitigation=rca_rec.immediate_mitigation,
+            preventative_actions=preventative,
+            impact_summary=rca_rec.impact_summary,
+            timeline=rca_rec.timeline,
+            current_version=rca_rec.current_version or 0,
+            author_id=rca_rec.author_id,
+            author_name=(
+                (rca_rec.author.display_name or rca_rec.author.full_name or rca_rec.author.email)
+                if rca_rec.author
+                else None
+            ),
+            submitted_at=rca_rec.submitted_at,
+            reviewed_by_id=rca_rec.reviewed_by_id,
+            reviewed_by_name=(
+                (rca_rec.reviewed_by.display_name or rca_rec.reviewed_by.full_name or rca_rec.reviewed_by.email)
+                if rca_rec.reviewed_by
+                else None
+            ),
+            reviewed_at=rca_rec.reviewed_at,
+            review_feedback=rca_rec.review_feedback,
+            approved_by_id=rca_rec.approved_by_id,
+            approved_by_name=(
+                (rca_rec.approved_by.display_name or rca_rec.approved_by.full_name or rca_rec.approved_by.email)
+                if rca_rec.approved_by
+                else None
+            ),
+            approved_at=rca_rec.approved_at,
+            created_at=rca_rec.created_at,
+            updated_at=rca_rec.updated_at,
+        )
+    ticket_read.can_verify_close = await can_verify_close_ticket(db, current_user, ticket)
+    ticket_read.can_manage_ticket = await can_manage_ticket(db, current_user, ticket)
+    return ticket_read
 
 
 @router.patch("/{ticket_id}", response_model=TicketRead)
@@ -722,8 +1308,20 @@ async def update_ticket(
         select(Ticket).options(selectinload(Ticket.project)).where(or_(Ticket.id == ticket_id, Ticket.ticket_number == ticket_id))
     )
     ticket = res.scalars().first()
-    if not ticket or not ticket.project or ticket.project.organization_id != current_user.organization_id:
+    active_org_ids = get_authorized_org_ids_sync(current_user)
+    if not ticket or not ticket.project or ticket.project.organization_id not in active_org_ids:
         raise HTTPException(status_code=404, detail="Ticket not found")
+
+    gov_ctx = await _resolve_ticket_governance_context(db, current_user, ticket)
+    if gov_ctx["is_restricted_denied"]:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "code": "restricted_project_access_denied",
+                "message": "You do not have permission to edit tickets in this restricted project.",
+            },
+        )
+    await ensure_project_write_access(db, ticket.project, current_user, action_label="edit tickets")
 
     update_data = ticket_in.model_dump(exclude_unset=True)
     now = datetime.now(timezone.utc)
@@ -755,9 +1353,19 @@ async def update_ticket(
     if "description" in update_data:
         ticket.description = update_data["description"]
 
+    assignee_changed = False
+    ws_notif_events = []
     if "assignee_id" in update_data:
-        new_assignee = update_data["assignee_id"]
+        new_assignee = update_data["assignee_id"] or None
         if new_assignee != ticket.assignee_id:
+            allowed, denial_detail, _ = await check_ticket_creator_governance_permission(
+                db, current_user, ticket, action_label="assign or reassign"
+            )
+            if not allowed:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail=denial_detail,
+                )
             if (ticket.status or "").lower() not in ("open",):
                 raise HTTPException(
                     status_code=status.HTTP_409_CONFLICT,
@@ -773,9 +1381,30 @@ async def update_ticket(
 
             new_name = "unassigned"
             if new_assignee:
-                new_u = (await db.execute(select(User).where(User.id == new_assignee))).scalars().first()
-                if new_u:
-                    new_name = new_u.display_name or new_u.full_name or "Unknown User"
+                u_res = await db.execute(
+                    select(User)
+                    .outerjoin(Membership, Membership.user_id == User.id)
+                    .where(
+                        User.id == new_assignee,
+                        or_(
+                            User.organization_id == current_user.organization_id,
+                            and_(
+                                Membership.organization_id == current_user.organization_id,
+                                Membership.status == "active",
+                            ),
+                        ),
+                    )
+                )
+                new_u = u_res.scalars().first()
+                if not new_u:
+                    raise HTTPException(status_code=400, detail="Assignee does not belong to your organization")
+                await _verify_project_member(db, ticket.project, new_assignee)
+                if await is_effective_project_viewer(db, ticket.project, new_u):
+                    raise HTTPException(
+                        status_code=status.HTTP_403_FORBIDDEN,
+                        detail={"code": "target_user_viewer", "message": "Cannot assign a ticket to a read-only viewer."},
+                    )
+                new_name = new_u.display_name or new_u.full_name or "Unknown User"
 
             act = TicketActivity(
                 ticket_id=ticket.id,
@@ -787,9 +1416,48 @@ async def update_ticket(
             )
             db.add(act)
             ticket.assignee_id = new_assignee
+            assignee_changed = True
+            if not new_assignee:
+                ticket.ack_status = "accepted"
+                ticket.assigned_at = None
+                ticket.assigned_by = None
+                ticket.ack_at = None
+                ticket.decline_reason = None
+                ticket.ack_overdue_notified_at = None
+            elif new_assignee == current_user.id:
+                ticket.ack_status = "accepted"
+                ticket.assigned_at = now
+                ticket.assigned_by = current_user.id
+                ticket.ack_at = now
+                ticket.decline_reason = None
+                ticket.ack_overdue_notified_at = None
+            else:
+                ticket.ack_status = "pending"
+                ticket.assigned_at = now
+                ticket.assigned_by = current_user.id
+                ticket.ack_at = None
+                ticket.decline_reason = None
+                ticket.ack_overdue_notified_at = None
+                actor_name = current_user.display_name or current_user.full_name or current_user.email
+                ws_notif_events.extend(
+                    create_in_app_notifications(
+                        db,
+                        organization_id=ticket.project.organization_id,
+                        recipient_ids=[new_assignee],
+                        notif_type="ticket_assigned",
+                        title="Ticket Assigned to You",
+                        body=f"{actor_name} assigned ticket {ticket.ticket_number} to you",
+                        actor_id=current_user.id,
+                        target_id=ticket.id,
+                        target_type="ticket",
+                        target_route=f"/workspace/tickets/{ticket.id}",
+                    )
+                )
 
     if "deadline" in update_data:
         new_deadline = update_data["deadline"]
+        old_dl_utc = _as_utc(ticket.deadline)
+        new_dl_utc = _as_utc(new_deadline)
         act = TicketActivity(
             ticket_id=ticket.id,
             actor_id=current_user.id,
@@ -799,6 +1467,8 @@ async def update_ticket(
             created_at=now,
         )
         db.add(act)
+        if old_dl_utc != new_dl_utc:
+            ticket.sla_cycle_version = (ticket.sla_cycle_version or 1) + 1
         ticket.deadline = new_deadline
 
     if "first_response_at" in update_data:
@@ -913,16 +1583,23 @@ async def update_ticket(
             )
             db.add(t_act)
 
+    if not assignee_changed:
+        ws_notif_events.extend(await _auto_accept_if_pending(db, ticket, current_user, now))
+
     ticket.updated_at = now
     await db.commit()
+    if ws_notif_events:
+        await broadcast_notification_events(ws_notif_events)
 
     # Reload fresh
     res = await db.execute(
         select(Ticket).options(
             selectinload(Ticket.assignee),
             selectinload(Ticket.reporter),
-            selectinload(Ticket.project),
+            selectinload(Ticket.assigner),
+            selectinload(Ticket.project).selectinload(Project.sla_policy),
             selectinload(Ticket.task).selectinload(Task.assignee),
+            selectinload(Ticket.task).selectinload(Task.project),
             selectinload(Ticket.comments).selectinload(TicketComment.author),
             selectinload(Ticket.comments).selectinload(TicketComment.attachments).selectinload(TicketAttachment.uploader),
             selectinload(Ticket.attachments).selectinload(TicketAttachment.uploader),
@@ -935,13 +1612,18 @@ async def update_ticket(
 
     # Broadcast event to workspace
     workspace_id = out_obj.project.organization_id if out_obj.project else current_user.organization_id
-    await ws_manager.broadcast(
-        workspace_id=workspace_id,
+    await broadcast_project_ws(
+        db,
+        out_obj.project,
+        workspace_id,
         event_type="ticket_updated",
-        data={"ticket": TicketRead.model_validate(out_obj).model_dump(mode="json")},
+        data={"ticket": (await _build_ticket_read_with_sla(db, out_obj)).model_dump(mode="json")},
     )
 
-    return out_obj
+    out_read = await _build_ticket_read_with_sla(db, out_obj)
+    out_read.can_verify_close = await can_verify_close_ticket(db, current_user, out_obj)
+    out_read.can_manage_ticket = await can_manage_ticket(db, current_user, out_obj)
+    return out_read
 
 
 
@@ -951,13 +1633,29 @@ async def delete_ticket(
     current_user: User = Depends(get_current_active_user),
     db: AsyncSession = Depends(get_db)
 ):
-    """Delete a ticket with workspace-scoped broadcast."""
+    """Delete a ticket (restricted to organization owner or authorized administrator)."""
     res = await db.execute(select(Ticket).options(selectinload(Ticket.project)).where(or_(Ticket.id == ticket_id, Ticket.ticket_number == ticket_id)))
     ticket = res.scalars().first()
-    if not ticket or not ticket.project or ticket.project.organization_id != current_user.organization_id:
+    if not ticket or not await is_project_accessible(db, ticket.project, current_user):
         raise HTTPException(status_code=404, detail="Ticket not found")
 
     workspace_id = ticket.project.organization_id if ticket.project else current_user.organization_id
+    caller_org_role = get_user_org_role(current_user, workspace_id)
+    if caller_org_role not in ("owner", "admin"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "code": "ticket_delete_forbidden",
+                "message": "Only organization owners or administrators within authorized projects can delete tickets.",
+            },
+        )
+    await ensure_project_write_access(db, ticket.project, current_user, action_label="delete tickets")
+
+    precomputed_recipients = (
+        await get_restricted_project_authorized_user_ids(db, ticket.project)
+        if ticket.project and is_restricted_project(ticket.project)
+        else None
+    )
 
     # If ticket was linked to a task, record ticket_unlinked on the task
     if ticket.task_id:
@@ -977,13 +1675,43 @@ async def delete_ticket(
             )
             db.add(t_act)
 
+    db.add(
+        AuditLog(
+            organization_id=workspace_id,
+            actor_id=current_user.id,
+            action="ticket_deleted",
+            details=json.dumps(
+                {
+                    "ticket_id": ticket.id,
+                    "ticket_number": ticket.ticket_number,
+                    "project_id": ticket.project_id,
+                    "title": ticket.title,
+                    "reporter_id": ticket.reporter_id,
+                }
+            ),
+        )
+    )
+
+    target_refs = [ref for ref in (ticket.id, ticket.ticket_number) if ref]
+    if target_refs:
+        await db.execute(
+            delete(Notification).where(
+                Notification.organization_id == workspace_id,
+                Notification.target_type == "ticket",
+                Notification.target_id.in_(target_refs),
+            )
+        )
+
     await db.delete(ticket)
     await db.commit()
 
-    await ws_manager.broadcast(
-        workspace_id=workspace_id,
+    await broadcast_project_ws(
+        db,
+        None,
+        workspace_id,
         event_type="ticket_deleted",
         data={"id": ticket_id},
+        precomputed_user_ids=precomputed_recipients,
     )
 
     return {"success": True, "message": "Ticket deleted", "id": ticket_id}
@@ -1183,12 +1911,18 @@ def validate_file_content(content: bytes, ext: str) -> str:
     return detected_mime
 
 
-async def _get_authorized_ticket(ticket_id: str, current_user: User, db: AsyncSession) -> Ticket:
-    """Verifies ticket existence and server-side organization authorization from verified membership."""
+async def _get_authorized_ticket(
+    ticket_id: str,
+    current_user: User,
+    db: AsyncSession,
+    *,
+    require_write: bool = False,
+) -> Ticket:
+    """Verifies ticket existence, active org membership, and restricted project access."""
     res = await db.execute(
         select(Ticket)
         .options(
-            selectinload(Ticket.project),
+            selectinload(Ticket.project).selectinload(Project.sla_policy),
             noload(Ticket.comments),
             noload(Ticket.attachments),
             noload(Ticket.activities),
@@ -1199,28 +1933,219 @@ async def _get_authorized_ticket(ticket_id: str, current_user: User, db: AsyncSe
         )
     )
     ticket = res.scalars().first()
-    if not ticket or not ticket.project:
+    if not ticket or not await is_project_accessible(db, ticket.project, current_user):
         raise HTTPException(status_code=404, detail={"code": "not_found", "message": "Ticket not found"})
 
-    active_org_ids = {m.organization_id for m in current_user.memberships if m.status == "active"}
-    if current_user.organization_id:
-        active_org_ids.add(current_user.organization_id)
-
-    if ticket.project.organization_id not in active_org_ids:
-        raise HTTPException(status_code=404, detail={"code": "not_found", "message": "Ticket not found"})
+    if require_write:
+        await ensure_project_write_access(db, ticket.project, current_user, action_label="modify tickets")
 
     return ticket
 
 
+VERIFY_CLOSE_ORG_ROLES = {"owner", "manager", "project_manager", "lead"}
+VERIFY_CLOSE_PROJECT_ROLES = {"owner", "lead", "manager", "project_manager"}
+
+
+def get_user_org_role(user: User, organization_id: str) -> str:
+    """Resolve user's active role inside the target organization without stale fallbacks."""
+    return get_user_org_role_sync(user, organization_id)
+
+
 def is_org_owner(user: User, organization_id: str) -> bool:
-    """Check if the user has owner privileges in the organization."""
-    if user.role == "owner" and user.organization_id == organization_id:
-        return True
-    if user.memberships:
-        for m in user.memberships:
-            if m.organization_id == organization_id and m.role == "owner" and m.status == "active":
-                return True
-    return False
+    """Check if the user has active owner privileges in the organization."""
+    return is_org_owner_sync(user, organization_id)
+
+
+async def _resolve_ticket_governance_context(
+    db: AsyncSession,
+    user: User,
+    ticket: Ticket,
+) -> dict:
+    """
+    Resolve organization, project-membership, and role context for ticket governance checks.
+    Enforces organization isolation and restricted project membership boundaries.
+    """
+    if not ticket or not ticket.project:
+        return {
+            "in_org": False,
+            "org_id": None,
+            "org_role": "member",
+            "role_label": "member",
+            "is_owner": False,
+            "has_manager_or_lead_role": False,
+            "is_restricted_denied": True,
+            "is_creator": False,
+        }
+
+    org_id = ticket.project.organization_id
+    org_memberships = [m for m in (user.memberships or []) if m.organization_id == org_id]
+    if org_memberships:
+        in_org = any(m.status == "active" for m in org_memberships)
+    else:
+        in_org = bool(user.organization_id == org_id)
+
+    if not user.is_active or not in_org:
+        return {
+            "in_org": False,
+            "org_id": org_id,
+            "org_role": "member",
+            "role_label": "member",
+            "is_owner": False,
+            "has_manager_or_lead_role": False,
+            "is_restricted_denied": True,
+            "is_creator": False,
+        }
+
+    if is_org_owner(user, org_id):
+        return {
+            "in_org": True,
+            "org_id": org_id,
+            "org_role": "owner",
+            "role_label": "organization owner",
+            "is_owner": True,
+            "has_manager_or_lead_role": True,
+            "is_restricted_denied": False,
+            "is_creator": bool(ticket.reporter_id and ticket.reporter_id == user.id),
+        }
+
+    org_role = get_user_org_role(user, org_id)
+    is_project_lead = ticket.project.lead_id == user.id
+
+    pm_res = await db.execute(
+        select(ProjectMember).where(
+            ProjectMember.project_id == ticket.project.id,
+            ProjectMember.user_id == user.id,
+        )
+    )
+    pm = pm_res.scalars().first()
+    pm_role = (pm.role or "").strip().lower() if pm else ""
+
+    is_restricted = (ticket.project.visibility or "organization").strip().lower() == "restricted"
+    is_restricted_denied = bool(is_restricted and not (is_project_lead or pm is not None))
+
+    is_project_viewer = pm_role == "viewer" and not is_project_lead
+    has_manager_or_lead_role = False if is_project_viewer else (
+        org_role in VERIFY_CLOSE_ORG_ROLES
+        or is_project_lead
+        or pm_role in VERIFY_CLOSE_PROJECT_ROLES
+    )
+
+    if is_project_lead or pm_role == "lead" or org_role == "lead":
+        role_label = "team lead"
+    elif org_role in ("manager", "project_manager") or pm_role in ("manager", "project_manager"):
+        role_label = "manager"
+    elif pm_role == "owner":
+        role_label = "project owner"
+    else:
+        role_label = org_role or "member"
+
+    return {
+        "in_org": True,
+        "org_id": org_id,
+        "org_role": org_role or "member",
+        "role_label": role_label,
+        "is_owner": False,
+        "has_manager_or_lead_role": has_manager_or_lead_role,
+        "is_restricted_denied": is_restricted_denied,
+        "is_creator": bool(ticket.reporter_id and ticket.reporter_id == user.id),
+    }
+
+
+async def check_verify_close_permission(
+    db: AsyncSession,
+    user: User,
+    ticket: Ticket,
+) -> tuple[bool, Optional[dict], str]:
+    """
+    Verify whether user is authorized to verify & close / close the ticket.
+    Allowed roles: Owner, Manager ('manager', 'project_manager'), Team Lead ('lead' or project lead).
+    Enforces organization isolation and restricted project membership boundaries.
+    Returns (allowed, error_detail_or_none, role_label).
+    """
+    ctx = await _resolve_ticket_governance_context(db, user, ticket)
+    if not ctx["in_org"]:
+        return False, {"code": "not_found", "message": "Ticket not found"}, "member"
+
+    if ctx["is_owner"]:
+        return True, None, ctx["role_label"]
+
+    if ctx["is_restricted_denied"]:
+        return (
+            False,
+            {
+                "code": "restricted_project_access_denied",
+                "message": "You do not have permission to verify or close tickets in this restricted project.",
+            },
+            ctx["org_role"],
+        )
+
+    if ctx["has_manager_or_lead_role"]:
+        return True, None, ctx["role_label"]
+
+    return (
+        False,
+        {
+            "code": "owner_required",
+            "message": "Only the organization owner, managers, or team leads can verify and close tickets.",
+        },
+        ctx["org_role"],
+    )
+
+
+async def can_verify_close_ticket(db: AsyncSession, user: User, ticket: Ticket) -> bool:
+    """Boolean convenience wrapper around check_verify_close_permission."""
+    allowed, _, _ = await check_verify_close_permission(db, user, ticket)
+    return allowed
+
+
+async def check_ticket_creator_governance_permission(
+    db: AsyncSession,
+    user: User,
+    ticket: Ticket,
+    action_label: str = "manage",
+) -> tuple[bool, Optional[dict], str]:
+    """
+    Authorize ticket-level governance actions (reopen, assign/reassign, etc.).
+    Allowed for:
+    - Organization Owner on any ticket in the organization.
+    - Manager or Team Lead specifically for tickets they created (ticket.reporter_id == user.id)
+      within their authorized organization and project visibility scope.
+    Ordinary members, employees, developers, viewers, and non-creator managers/leads are denied.
+    """
+    ctx = await _resolve_ticket_governance_context(db, user, ticket)
+    if not ctx["in_org"]:
+        return False, {"code": "not_found", "message": "Ticket not found"}, "member"
+
+    if ctx["is_owner"]:
+        return True, None, ctx["role_label"]
+
+    if ctx["is_restricted_denied"]:
+        return (
+            False,
+            {
+                "code": "restricted_project_access_denied",
+                "message": "You do not have permission to manage tickets in this restricted project.",
+            },
+            ctx["org_role"],
+        )
+
+    if ctx["has_manager_or_lead_role"] and ctx["is_creator"]:
+        return True, None, ctx["role_label"]
+
+    return (
+        False,
+        {
+            "code": "owner_required",
+            "message": f"Only the organization owner, or the manager or team lead who created this ticket, can {action_label} tickets.",
+        },
+        ctx["role_label"],
+    )
+
+
+async def can_manage_ticket(db: AsyncSession, user: User, ticket: Ticket) -> bool:
+    """Boolean convenience wrapper around check_ticket_creator_governance_permission."""
+    allowed, _, _ = await check_ticket_creator_governance_permission(db, user, ticket)
+    return allowed
 
 
 _user_handoff_timestamps: Dict[str, List[float]] = {}
@@ -1256,9 +2181,14 @@ async def _send_transition_notifications(
     """Creates in-app notifications for ticket lifecycle transitions."""
     now = datetime.now(timezone.utc)
     org_id = ticket.project.organization_id if ticket.project else actor.organization_id
+    allowed_ids = None
+    if ticket.project and is_restricted_project(ticket.project):
+        allowed_ids = await get_restricted_project_authorized_user_ids(db, ticket.project)
     seen = set()
     for uid in recipient_ids:
         if not uid or uid == actor.id or uid in seen:
+            continue
+        if allowed_ids is not None and uid not in allowed_ids:
             continue
         seen.add(uid)
         notif = Notification(
@@ -1323,7 +2253,7 @@ async def add_ticket_comment(
     Accepts optional attachment IDs (max 5 per comment).
     A comment requires text content or at least one valid attachment.
     """
-    ticket = await _get_authorized_ticket(ticket_id, current_user, db)
+    ticket = await _get_authorized_ticket(ticket_id, current_user, db, require_write=True)
 
     content_text = (comment_in.content or "").strip()
     att_ids = comment_in.attachment_ids or []
@@ -1377,7 +2307,10 @@ async def add_ticket_comment(
         created_at=now,
     )
     db.add(act)
+    ws_notif_events = await _auto_accept_if_pending(db, ticket, current_user, now)
     await db.commit()
+    if ws_notif_events:
+        await broadcast_notification_events(ws_notif_events)
 
     res = await db.execute(
         select(TicketComment)
@@ -1390,20 +2323,24 @@ async def add_ticket_comment(
     out_c = res.scalars().first()
 
     workspace_id = ticket.project.organization_id
-    await ws_manager.broadcast(
-        workspace_id=workspace_id,
+    await broadcast_project_ws(
+        db,
+        ticket.project,
+        workspace_id,
         event_type="comment_added",
         data={"ticket_id": ticket.id, "comment": TicketCommentRead.model_validate(out_c).model_dump(mode="json")},
     )
     if verified_attachments:
-        await ws_manager.broadcast(
-            workspace_id=workspace_id,
+        await broadcast_project_ws(
+            db,
+            ticket.project,
+            workspace_id,
             event_type="ticket_attachment_changed",
             data={
                 "ticket_id": ticket.id,
                 "action": "linked_to_comment",
                 "comment_id": comment.id
-            }
+            },
         )
 
     return out_c
@@ -1428,7 +2365,7 @@ async def upload_ticket_attachment(
     - Broadcasts websocket event.
     """
     check_upload_rate_limit(current_user.id)
-    ticket = await _get_authorized_ticket(ticket_id, current_user, db)
+    ticket = await _get_authorized_ticket(ticket_id, current_user, db, require_write=True)
 
     max_ticket_files = getattr(settings, "ATTACHMENT_MAX_FILES_PER_TICKET", 50)
     count_res = await db.execute(
@@ -1543,7 +2480,10 @@ async def upload_ticket_attachment(
         created_at=now,
     )
     db.add(act)
+    ws_notif_events = await _auto_accept_if_pending(db, ticket, current_user, now)
     await db.commit()
+    if ws_notif_events:
+        await broadcast_notification_events(ws_notif_events)
 
     res_att = await db.execute(
         select(TicketAttachment).options(selectinload(TicketAttachment.uploader)).where(TicketAttachment.id == att.id)
@@ -1551,19 +2491,23 @@ async def upload_ticket_attachment(
     out_att = res_att.scalars().first()
 
     workspace_id = ticket.project.organization_id
-    await ws_manager.broadcast(
-        workspace_id=workspace_id,
+    await broadcast_project_ws(
+        db,
+        ticket.project,
+        workspace_id,
         event_type="attachment_added",
-        data={"ticket_id": ticket.id, "attachment": TicketAttachmentRead.model_validate(out_att).model_dump(mode="json")}
+        data={"ticket_id": ticket.id, "attachment": TicketAttachmentRead.model_validate(out_att).model_dump(mode="json")},
     )
-    await ws_manager.broadcast(
-        workspace_id=workspace_id,
+    await broadcast_project_ws(
+        db,
+        ticket.project,
+        workspace_id,
         event_type="ticket_attachment_changed",
         data={
             "ticket_id": ticket.id,
             "action": "added",
             "attachment": TicketAttachmentRead.model_validate(out_att).model_dump(mode="json")
-        }
+        },
     )
 
     return out_att
@@ -1685,7 +2629,7 @@ async def delete_ticket_attachment(
     - Removes the stored file from disk.
     - Records an AuditLog entry.
     """
-    ticket = await _get_authorized_ticket(ticket_id, current_user, db)
+    ticket = await _get_authorized_ticket(ticket_id, current_user, db, require_write=True)
     att_res = await db.execute(
         select(TicketAttachment).where(
             TicketAttachment.ticket_id == ticket.id,
@@ -1698,12 +2642,7 @@ async def delete_ticket_attachment(
 
     # Check delete permissions: only uploader or organization owner/admin
     is_uploader = (current_user.id == att.uploader_id)
-    is_org_admin = (current_user.role in ("owner", "admin"))
-    if not is_org_admin and current_user.memberships:
-        for m in current_user.memberships:
-            if m.organization_id == ticket.project.organization_id and m.role in ("owner", "admin") and m.status == "active":
-                is_org_admin = True
-                break
+    is_org_admin = get_user_org_role_sync(current_user, ticket.project.organization_id) in ("owner", "admin")
 
     if not (is_uploader or is_org_admin):
         raise HTTPException(
@@ -1747,15 +2686,19 @@ async def delete_ticket_attachment(
     await db.commit()
 
     workspace_id = ticket.project.organization_id
-    await ws_manager.broadcast(
-        workspace_id=workspace_id,
+    await broadcast_project_ws(
+        db,
+        ticket.project,
+        workspace_id,
         event_type="attachment_deleted",
-        data={"ticket_id": ticket.id, "attachment_id": attachment_id}
+        data={"ticket_id": ticket.id, "attachment_id": attachment_id},
     )
-    await ws_manager.broadcast(
-        workspace_id=workspace_id,
+    await broadcast_project_ws(
+        db,
+        ticket.project,
+        workspace_id,
         event_type="ticket_attachment_changed",
-        data={"ticket_id": ticket.id, "action": "deleted", "attachment_id": attachment_id}
+        data={"ticket_id": ticket.id, "action": "deleted", "attachment_id": attachment_id},
     )
 
     return {"success": True, "message": "Attachment deleted", "id": attachment_id}
@@ -1788,12 +2731,7 @@ async def change_ticket_status(
     the dedicated verified endpoints (/accept, /pass, /hold, /resume, /close, /reopen, /reassign).
     Retained with strict HTTP 409 guardrails.
     """
-    res = await db.execute(
-        select(Ticket).options(selectinload(Ticket.project)).where(or_(Ticket.id == ticket_id, Ticket.ticket_number == ticket_id))
-    )
-    ticket = res.scalars().first()
-    if not ticket or not ticket.project or ticket.project.organization_id != current_user.organization_id:
-        raise HTTPException(status_code=404, detail={"code": "not_found", "message": "Ticket not found"})
+    ticket = await _get_authorized_ticket(ticket_id, current_user, db, require_write=True)
 
     new_status = payload.status.lower().strip()
     valid_statuses = {"open", "in_progress", "wip", "passed", "on_hold", "resolved", "closed"}
@@ -1832,25 +2770,34 @@ async def change_ticket_status(
 
         org_id = ticket.project.organization_id
         if new_status == "closed":
-            if not is_org_owner(current_user, org_id):
+            allowed, denial_detail, _ = await check_verify_close_permission(db, current_user, ticket)
+            if not allowed:
                 raise HTTPException(
                     status_code=status.HTTP_403_FORBIDDEN,
-                    detail={"code": "owner_required", "message": "Only the organization owner can close tickets."}
+                    detail=denial_detail,
                 )
-            is_passed_to_owner = (old_status == "passed" and ticket.assignee_id == current_user.id)
-            is_owner_in_progress = (old_status in ("in_progress", "wip") and ticket.assignee_id == current_user.id)
+            is_passed_to_verifier = (old_status == "passed" and ticket.assignee_id == current_user.id)
+            is_verifier_in_progress = (old_status in ("in_progress", "wip") and ticket.assignee_id == current_user.id)
             is_resolved = (old_status == "resolved")
-            if not (is_passed_to_owner or is_owner_in_progress or is_resolved):
+            if not (is_passed_to_verifier or is_verifier_in_progress or is_resolved):
                 raise HTTPException(
                     status_code=status.HTTP_409_CONFLICT,
-                    detail={"code": "invalid_closing_state", "message": "Ticket can only be closed by the owner when it is passed to the owner or when the owner is the active assignee in progress."}
+                    detail={"code": "invalid_closing_state", "message": "Ticket can only be closed when it is passed to you, in progress and assigned to you, or resolved."}
                 )
 
         if new_status == "open" and old_status in ("closed", "resolved"):
-            if not is_org_owner(current_user, org_id):
+            allowed, denial_detail, _ = await check_ticket_creator_governance_permission(
+                db, current_user, ticket, action_label="reopen"
+            )
+            if not allowed:
                 raise HTTPException(
                     status_code=status.HTTP_403_FORBIDDEN,
-                    detail={"code": "owner_required", "message": "Only the organization owner can reopen tickets."}
+                    detail=denial_detail,
+                )
+            if not (payload.reason and payload.reason.strip()):
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail={"code": "missing_reason", "message": "Reason is mandatory when reopening a ticket."}
                 )
 
         if new_status == "on_hold":
@@ -1866,6 +2813,11 @@ async def change_ticket_status(
                 )
 
         if new_status in ("in_progress", "wip"):
+            if (ticket.ack_status or "").lower() == "declined":
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail={"code": "invalid_transition", "message": "Declined ticket must be reassigned before it can be accepted."}
+                )
             if old_status == "open":
                 if ticket.assignee_id and ticket.assignee_id != current_user.id:
                     raise HTTPException(
@@ -1897,17 +2849,32 @@ async def change_ticket_status(
             created_at=now,
         )
         db.add(act)
+        if new_status == "closed":
+            ticket.resolved_at = now
+            ticket.paused_at = None
+        elif new_status == "open" and old_status in ("closed", "resolved"):
+            ticket.resolved_at = None
+            ticket.paused_at = None
+            ticket.sla_cycle_version = (ticket.sla_cycle_version or 1) + 1
+        elif new_status == "on_hold":
+            ticket.paused_at = now
         ticket.status = new_status
         ticket.version = (ticket.version or 0) + 1
         ticket.updated_at = now
+        ws_notif_events = await _auto_accept_if_pending(db, ticket, current_user, now)
         await db.commit()
+        if ws_notif_events:
+            await broadcast_notification_events(ws_notif_events)
 
     # Return refreshed ticket
     refreshed = await db.execute(
         select(Ticket).options(
             selectinload(Ticket.assignee),
             selectinload(Ticket.reporter),
-            selectinload(Ticket.project),
+            selectinload(Ticket.assigner),
+            selectinload(Ticket.project).selectinload(Project.sla_policy),
+            selectinload(Ticket.task).selectinload(Task.assignee),
+            selectinload(Ticket.task).selectinload(Task.project),
             selectinload(Ticket.comments).selectinload(TicketComment.author),
             selectinload(Ticket.comments).selectinload(TicketComment.attachments).selectinload(TicketAttachment.uploader),
             selectinload(Ticket.attachments).selectinload(TicketAttachment.uploader),
@@ -1919,12 +2886,17 @@ async def change_ticket_status(
     out_obj = refreshed.scalars().first()
 
     workspace_id = out_obj.project.organization_id if out_obj.project else current_user.organization_id
-    await ws_manager.broadcast(
-        workspace_id=workspace_id,
+    await broadcast_project_ws(
+        db,
+        out_obj.project,
+        workspace_id,
         event_type="ticket_updated",
-        data={"ticket": TicketRead.model_validate(out_obj).model_dump(mode="json")},
+        data={"ticket": (await _build_ticket_read_with_sla(db, out_obj)).model_dump(mode="json")},
     )
-    return out_obj
+    out_read = await _build_ticket_read_with_sla(db, out_obj)
+    out_read.can_verify_close = await can_verify_close_ticket(db, current_user, out_obj)
+    out_read.can_manage_ticket = await can_manage_ticket(db, current_user, out_obj)
+    return out_read
 
 
 
@@ -1943,8 +2915,26 @@ async def change_ticket_severity(
         select(Ticket).options(selectinload(Ticket.project)).where(or_(Ticket.id == ticket_id, Ticket.ticket_number == ticket_id))
     )
     ticket = res.scalars().first()
-    if not ticket or not ticket.project or ticket.project.organization_id != current_user.organization_id:
+    active_org_ids = get_authorized_org_ids_sync(current_user)
+    if not ticket or not ticket.project or ticket.project.organization_id not in active_org_ids:
         raise HTTPException(status_code=404, detail="Ticket not found")
+
+    gov_ctx = await _resolve_ticket_governance_context(db, current_user, ticket)
+    if gov_ctx["is_restricted_denied"]:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "code": "restricted_project_access_denied",
+                "message": "You do not have permission to edit tickets in this restricted project.",
+            },
+        )
+    await ensure_project_write_access(db, ticket.project, current_user, action_label="edit tickets")
+
+    if (ticket.status or "").lower() == "closed":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"code": "ticket_closed", "message": "Cannot change severity of a closed ticket. Reopen it first."},
+        )
 
     new_sev = payload.severity.lower().strip()
     valid_severities = {"blocker", "critical", "major", "minor"}
@@ -1960,11 +2950,19 @@ async def change_ticket_severity(
             detail="A justification reason is required when changing ticket severity."
         )
 
-    old_sev = ticket.severity.lower()
+    old_sev = (ticket.severity or "").lower()
+    if new_sev == old_sev:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"code": "duplicate_severity", "message": "Ticket is already set to this severity."},
+        )
+
     now = datetime.now(timezone.utc)
-    act_parts = [f"Severity changed to {new_sev}", f"Reason: {payload.reason.strip()}"]
-    if payload.operational_notes:
-        act_parts.append(f"Notes: {payload.operational_notes.strip()}")
+    clean_reason = payload.reason.strip()
+    clean_notes = payload.operational_notes.strip() if payload.operational_notes and payload.operational_notes.strip() else None
+    act_parts = [f"Severity changed to {new_sev}", f"Reason: {clean_reason}"]
+    if clean_notes:
+        act_parts.append(f"Notes: {clean_notes}")
 
     act = TicketActivity(
         ticket_id=ticket.id,
@@ -1975,15 +2973,37 @@ async def change_ticket_severity(
         created_at=now,
     )
     db.add(act)
+    db.add(
+        AuditLog(
+            organization_id=ticket.project.organization_id,
+            actor_id=current_user.id,
+            action="ticket_severity_changed",
+            details=json.dumps({
+                "ticket_id": ticket.id,
+                "ticket_number": ticket.ticket_number,
+                "old_severity": old_sev,
+                "new_severity": new_sev,
+                "reason": clean_reason,
+                "operational_notes": clean_notes,
+                "sla_cycle_version": ticket.sla_cycle_version or 1,
+            }),
+        )
+    )
     ticket.severity = new_sev
     ticket.updated_at = now
+    ws_notif_events = await _auto_accept_if_pending(db, ticket, current_user, now)
     await db.commit()
+    if ws_notif_events:
+        await broadcast_notification_events(ws_notif_events)
 
     refreshed = await db.execute(
         select(Ticket).options(
             selectinload(Ticket.assignee),
             selectinload(Ticket.reporter),
-            selectinload(Ticket.project),
+            selectinload(Ticket.assigner),
+            selectinload(Ticket.project).selectinload(Project.sla_policy),
+            selectinload(Ticket.task).selectinload(Task.assignee),
+            selectinload(Ticket.task).selectinload(Task.project),
             selectinload(Ticket.comments).selectinload(TicketComment.author),
             selectinload(Ticket.comments).selectinload(TicketComment.attachments).selectinload(TicketAttachment.uploader),
             selectinload(Ticket.attachments).selectinload(TicketAttachment.uploader),
@@ -1995,12 +3015,17 @@ async def change_ticket_severity(
     out_obj = refreshed.scalars().first()
 
     workspace_id = out_obj.project.organization_id if out_obj.project else current_user.organization_id
-    await ws_manager.broadcast(
-        workspace_id=workspace_id,
+    await broadcast_project_ws(
+        db,
+        out_obj.project,
+        workspace_id,
         event_type="ticket_updated",
-        data={"ticket": TicketRead.model_validate(out_obj).model_dump(mode="json")},
+        data={"ticket": (await _build_ticket_read_with_sla(db, out_obj)).model_dump(mode="json")},
     )
-    return out_obj
+    out_read = await _build_ticket_read_with_sla(db, out_obj)
+    out_read.can_verify_close = await can_verify_close_ticket(db, current_user, out_obj)
+    out_read.can_manage_ticket = await can_manage_ticket(db, current_user, out_obj)
+    return out_read
 
 
 
@@ -2020,13 +3045,28 @@ async def reassign_ticket(
         select(Ticket).options(selectinload(Ticket.project)).where(or_(Ticket.id == ticket_id, Ticket.ticket_number == ticket_id))
     )
     ticket = res.scalars().first()
-    if not ticket or not ticket.project or ticket.project.organization_id != current_user.organization_id:
+    active_org_ids = get_authorized_org_ids_sync(current_user)
+    if not ticket or not ticket.project or ticket.project.organization_id not in active_org_ids:
         raise HTTPException(status_code=404, detail="Ticket not found")
 
-    if not is_org_owner(current_user, ticket.project.organization_id):
+    gov_ctx = await _resolve_ticket_governance_context(db, current_user, ticket)
+    if gov_ctx["is_restricted_denied"]:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail={"code": "owner_required", "message": "Only the organization owner can reassign tickets. Use the /pass endpoint for member handoffs."}
+            detail={
+                "code": "restricted_project_access_denied",
+                "message": "You do not have permission to edit tickets in this restricted project.",
+            },
+        )
+    await ensure_project_write_access(db, ticket.project, current_user, action_label="reassign tickets")
+
+    allowed, denial_detail, _ = await check_ticket_creator_governance_permission(
+        db, current_user, ticket, action_label="reassign"
+    )
+    if not allowed:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=denial_detail,
         )
 
     raise HTTPException(
@@ -2083,7 +3123,10 @@ async def reassign_ticket(
         select(Ticket).options(
             selectinload(Ticket.assignee),
             selectinload(Ticket.reporter),
-            selectinload(Ticket.project),
+            selectinload(Ticket.assigner),
+            selectinload(Ticket.project).selectinload(Project.sla_policy),
+            selectinload(Ticket.task).selectinload(Task.assignee),
+            selectinload(Ticket.task).selectinload(Task.project),
             selectinload(Ticket.comments).selectinload(TicketComment.author),
             selectinload(Ticket.comments).selectinload(TicketComment.attachments).selectinload(TicketAttachment.uploader),
             selectinload(Ticket.attachments).selectinload(TicketAttachment.uploader),
@@ -2095,12 +3138,17 @@ async def reassign_ticket(
     out_obj = refreshed.scalars().first()
 
     workspace_id = out_obj.project.organization_id if out_obj.project else current_user.organization_id
-    await ws_manager.broadcast(
-        workspace_id=workspace_id,
+    await broadcast_project_ws(
+        db,
+        out_obj.project,
+        workspace_id,
         event_type="ticket_updated",
-        data={"ticket": TicketRead.model_validate(out_obj).model_dump(mode="json")},
+        data={"ticket": (await _build_ticket_read_with_sla(db, out_obj)).model_dump(mode="json")},
     )
-    return out_obj
+    out_read = await _build_ticket_read_with_sla(db, out_obj)
+    out_read.can_verify_close = await can_verify_close_ticket(db, current_user, out_obj)
+    out_read.can_manage_ticket = await can_manage_ticket(db, current_user, out_obj)
+    return out_read
 
 
 
@@ -2119,8 +3167,20 @@ async def change_ticket_deadline(
         select(Ticket).options(selectinload(Ticket.project)).where(or_(Ticket.id == ticket_id, Ticket.ticket_number == ticket_id))
     )
     ticket = res.scalars().first()
-    if not ticket or not ticket.project or ticket.project.organization_id != current_user.organization_id:
+    active_org_ids = get_authorized_org_ids_sync(current_user)
+    if not ticket or not ticket.project or ticket.project.organization_id not in active_org_ids:
         raise HTTPException(status_code=404, detail="Ticket not found")
+
+    gov_ctx = await _resolve_ticket_governance_context(db, current_user, ticket)
+    if gov_ctx["is_restricted_denied"]:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "code": "restricted_project_access_denied",
+                "message": "You do not have permission to edit tickets in this restricted project.",
+            },
+        )
+    await ensure_project_write_access(db, ticket.project, current_user, action_label="edit tickets")
 
     if not (payload.reason and payload.reason.strip()):
         raise HTTPException(
@@ -2145,15 +3205,23 @@ async def change_ticket_deadline(
         created_at=now,
     )
     db.add(act)
+    if _as_utc(ticket.deadline) != _as_utc(payload.deadline):
+        ticket.sla_cycle_version = (ticket.sla_cycle_version or 1) + 1
     ticket.deadline = payload.deadline
     ticket.updated_at = now
+    ws_notif_events = await _auto_accept_if_pending(db, ticket, current_user, now)
     await db.commit()
+    if ws_notif_events:
+        await broadcast_notification_events(ws_notif_events)
 
     refreshed = await db.execute(
         select(Ticket).options(
             selectinload(Ticket.assignee),
             selectinload(Ticket.reporter),
-            selectinload(Ticket.project),
+            selectinload(Ticket.assigner),
+            selectinload(Ticket.project).selectinload(Project.sla_policy),
+            selectinload(Ticket.task).selectinload(Task.assignee),
+            selectinload(Ticket.task).selectinload(Task.project),
             selectinload(Ticket.comments).selectinload(TicketComment.author),
             selectinload(Ticket.comments).selectinload(TicketComment.attachments).selectinload(TicketAttachment.uploader),
             selectinload(Ticket.attachments).selectinload(TicketAttachment.uploader),
@@ -2165,12 +3233,17 @@ async def change_ticket_deadline(
     out_obj = refreshed.scalars().first()
 
     workspace_id = out_obj.project.organization_id if out_obj.project else current_user.organization_id
-    await ws_manager.broadcast(
-        workspace_id=workspace_id,
+    await broadcast_project_ws(
+        db,
+        out_obj.project,
+        workspace_id,
         event_type="ticket_updated",
-        data={"ticket": TicketRead.model_validate(out_obj).model_dump(mode="json")},
+        data={"ticket": (await _build_ticket_read_with_sla(db, out_obj)).model_dump(mode="json")},
     )
-    return out_obj
+    out_read = await _build_ticket_read_with_sla(db, out_obj)
+    out_read.can_verify_close = await can_verify_close_ticket(db, current_user, out_obj)
+    out_read.can_manage_ticket = await can_manage_ticket(db, current_user, out_obj)
+    return out_read
 
 
 
@@ -2187,18 +3260,31 @@ async def accept_ticket(
 ):
     """
     1. open -> in_progress:
-       The assignee accepts, or any member claims an unassigned ticket (sets assignee).
+       The assignee accepts, or any project member claims an unassigned ticket (sets assignee).
     2. passed -> in_progress:
        Only the intended recipient of the handoff can accept the ticket.
+    3. Any active status with ack_status == 'pending':
+       Only the current assignee can accept acknowledgment.
     """
-    ticket = await _get_authorized_ticket(ticket_id, current_user, db)
+    ticket = await _get_authorized_ticket(ticket_id, current_user, db, require_write=True)
     old_status = ticket.status.lower()
+    old_ack = (ticket.ack_status or "accepted").lower()
 
-    if old_status not in ("open", "passed"):
+    if old_ack == "declined":
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail={"code": "invalid_transition", "message": f"Cannot accept ticket in '{ticket.status}' status. Only open or passed tickets can be accepted."}
+            detail={"code": "invalid_transition", "message": "Declined ticket must be reassigned before it can be accepted."}
         )
+
+    is_pending_ack_only = False
+    if old_status not in ("open", "passed"):
+        if old_ack == "pending" and ticket.assignee_id == current_user.id and old_status not in ("resolved", "closed"):
+            is_pending_ack_only = True
+        else:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={"code": "invalid_transition", "message": f"Cannot accept ticket in '{ticket.status}' status. Only open, passed, or pending-acknowledgment tickets can be accepted."}
+            )
 
     sender_id = None
     if old_status == "passed":
@@ -2230,14 +3316,22 @@ async def accept_ticket(
             )
 
         new_assignee_id = current_user.id
-    else:
-        # old_status == "open"
+    elif old_status == "open":
         if ticket.assignee_id and ticket.assignee_id != current_user.id:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail={"code": "not_assignee", "message": "Only the assigned user can accept this ticket."}
             )
+        if not ticket.assignee_id:
+            await _verify_project_member(db, ticket.project, current_user.id)
         new_assignee_id = ticket.assignee_id or current_user.id
+    else:
+        if ticket.assignee_id != current_user.id:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail={"code": "not_assignee", "message": "Only the assigned user can accept this ticket."}
+            )
+        new_assignee_id = current_user.id
 
     current_v = ticket.version or 0
     if payload and payload.version is not None and payload.version != current_v:
@@ -2248,11 +3342,26 @@ async def accept_ticket(
 
     new_v = current_v + 1
     now = datetime.now(timezone.utc)
+    new_status = ticket.status if is_pending_ack_only else "in_progress"
+    assigner_id = ticket.assigned_by or sender_id or current_user.id
+    assigned_at_val = ticket.assigned_at or now
+    first_resp_val = ticket.first_response_at or now
 
     res_update = await db.execute(
         update(Ticket)
         .where(Ticket.id == ticket.id, Ticket.version == ticket.version)
-        .values(status="in_progress", assignee_id=new_assignee_id, version=new_v, updated_at=now)
+        .values(
+            status=new_status,
+            assignee_id=new_assignee_id,
+            ack_status="accepted",
+            ack_at=now,
+            assigned_at=assigned_at_val,
+            assigned_by=assigner_id,
+            first_response_at=first_resp_val,
+            ack_overdue_notified_at=None,
+            version=new_v,
+            updated_at=now,
+        )
     )
     if res_update.rowcount == 0:
         raise HTTPException(
@@ -2260,12 +3369,13 @@ async def accept_ticket(
             detail={"code": "concurrency_conflict", "message": "Ticket has been modified by another concurrent action. Please refresh and retry."}
         )
 
+    actor_name = current_user.display_name or current_user.full_name or current_user.email
     act = TicketActivity(
         ticket_id=ticket.id,
         actor_id=current_user.id,
         action="accepted",
         old_value=old_status,
-        new_value=f"in_progress (Assignee: {current_user.full_name or current_user.email})",
+        new_value=f"{new_status} (Acknowledged by {actor_name})",
         created_at=now,
     )
     db.add(act)
@@ -2281,33 +3391,39 @@ async def accept_ticket(
             "actor_id": current_user.id,
             "assignee_id": new_assignee_id,
             "old_status": old_status,
-            "new_status": "in_progress",
+            "new_status": new_status,
         })
     )
     db.add(audit)
 
-    notif_recipients = [ticket.reporter_id]
-    if old_status == "passed" and sender_id and sender_id not in notif_recipients:
-        notif_recipients.append(sender_id)
+    notif_recipients = [ticket.assigned_by, sender_id, ticket.reporter_id]
     notif_recipients = [uid for uid in notif_recipients if uid and uid != current_user.id]
 
-    await _send_transition_notifications(
-        db=db,
-        ticket=ticket,
-        actor=current_user,
-        action="accepted",
-        title="Ticket Accepted",
-        body=f"{current_user.full_name or current_user.email} accepted ticket {ticket.ticket_number}",
+    ws_notif_events = create_in_app_notifications(
+        db,
+        organization_id=ticket.project.organization_id,
         recipient_ids=notif_recipients,
+        notif_type="ticket_accepted",
+        title="Ticket Accepted",
+        body=f"{actor_name} accepted ticket {ticket.ticket_number}",
+        actor_id=current_user.id,
+        target_id=ticket.id,
+        target_type="ticket",
+        target_route=f"/workspace/tickets/{ticket.id}",
     )
 
     await db.commit()
+    if ws_notif_events:
+        await broadcast_notification_events(ws_notif_events)
 
     refreshed = await db.execute(
         select(Ticket).options(
             selectinload(Ticket.assignee),
             selectinload(Ticket.reporter),
-            selectinload(Ticket.project),
+            selectinload(Ticket.assigner),
+            selectinload(Ticket.project).selectinload(Project.sla_policy),
+            selectinload(Ticket.task).selectinload(Task.assignee),
+            selectinload(Ticket.task).selectinload(Task.project),
             selectinload(Ticket.comments).selectinload(TicketComment.author),
             selectinload(Ticket.comments).selectinload(TicketComment.attachments).selectinload(TicketAttachment.uploader),
             selectinload(Ticket.attachments).selectinload(TicketAttachment.uploader),
@@ -2317,15 +3433,225 @@ async def accept_ticket(
         ).where(Ticket.id == ticket.id)
     )
     out_obj = refreshed.scalars().first()
-
-    workspace_id = ticket.project.organization_id
-    await ws_manager.broadcast(
-        workspace_id=workspace_id,
-        event_type="ticket_updated",
-        data={"ticket": TicketRead.model_validate(out_obj).model_dump(mode="json")},
+    sla_cfg = await _load_org_sla_config(db, ticket.project.organization_id)
+    out_obj._ack_limit_minutes = get_first_response_target_minutes(
+        out_obj.severity,
+        sla_config=sla_cfg,
+        default_minutes=getattr(settings, "TICKET_ACK_DEFAULT_MINUTES", None),
     )
 
-    return out_obj
+    workspace_id = ticket.project.organization_id
+    await broadcast_project_ws(
+        db,
+        out_obj.project,
+        workspace_id,
+        event_type="ticket_updated",
+        data={"ticket": (await _build_ticket_read_with_sla(db, out_obj)).model_dump(mode="json")},
+    )
+
+    out_read = await _build_ticket_read_with_sla(db, out_obj)
+    out_read.can_verify_close = await can_verify_close_ticket(db, current_user, out_obj)
+    out_read.can_manage_ticket = await can_manage_ticket(db, current_user, out_obj)
+    return out_read
+
+
+@router.post("/{ticket_id}/decline", response_model=TicketRead)
+async def decline_ticket(
+    ticket_id: str,
+    payload: TicketDeclineRequest,
+    current_user: User = Depends(get_current_active_user),
+    db: AsyncSession = Depends(get_db)
+):
+    """
+    Decline a pending ticket assignment/handoff with a required reason (3-300 chars).
+    Returns the ticket to the previous assigner (or unassigned if none).
+    """
+    ticket = await _get_authorized_ticket(ticket_id, current_user, db, require_write=True)
+    old_status = (ticket.status or "open").lower()
+    old_ack = (ticket.ack_status or "accepted").lower()
+
+    if not ticket.assignee_id or ticket.assignee_id != current_user.id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={"code": "not_assignee", "message": "Only the current assignee can decline this ticket."}
+        )
+
+    if old_status in ("closed", "resolved"):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"code": "invalid_transition", "message": f"Cannot decline ticket in '{ticket.status}' status."}
+        )
+
+    if old_ack == "accepted":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"code": "already_accepted", "message": "Cannot decline a ticket after accepting it."}
+        )
+
+    if old_ack == "declined":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"code": "already_declined", "message": "Ticket acknowledgment has already been declined."}
+        )
+
+    current_v = ticket.version or 0
+    if payload.version is not None and payload.version != current_v:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"code": "concurrency_conflict", "message": "Ticket has been modified by another concurrent action. Please refresh and retry."}
+        )
+
+    prev_assigner_id = ticket.assigned_by
+    if not prev_assigner_id:
+        h_res = await db.execute(
+            select(TicketHandoff)
+            .where(TicketHandoff.ticket_id == ticket.id)
+            .order_by(desc(TicketHandoff.created_at))
+        )
+        latest_h = h_res.scalars().first()
+        if latest_h and latest_h.from_user_id and latest_h.from_user_id != current_user.id:
+            prev_assigner_id = latest_h.from_user_id
+
+    if prev_assigner_id == current_user.id:
+        prev_assigner_id = None
+
+    new_status = "open" if old_status == "passed" else ticket.status
+    new_v = current_v + 1
+    now = datetime.now(timezone.utc)
+    escaped_reason = payload.reason
+
+    res_update = await db.execute(
+        update(Ticket)
+        .where(Ticket.id == ticket.id, Ticket.version == ticket.version)
+        .values(
+            status=new_status,
+            assignee_id=prev_assigner_id,
+            ack_status="declined",
+            ack_at=now,
+            decline_reason=escaped_reason,
+            assigned_by=None,
+            ack_overdue_notified_at=None,
+            version=new_v,
+            updated_at=now,
+        )
+    )
+    if res_update.rowcount == 0:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"code": "concurrency_conflict", "message": "Ticket has been modified by another concurrent action. Please refresh and retry."}
+        )
+
+    actor_name = current_user.display_name or current_user.full_name or current_user.email
+    act = TicketActivity(
+        ticket_id=ticket.id,
+        actor_id=current_user.id,
+        action="declined",
+        old_value=old_ack,
+        new_value=f"Declined by {actor_name}: {escaped_reason}",
+        created_at=now,
+    )
+    db.add(act)
+
+    if prev_assigner_id:
+        handoff = TicketHandoff(
+            id=str(uuid.uuid4()),
+            ticket_id=ticket.id,
+            from_user_id=current_user.id,
+            to_user_id=prev_assigner_id,
+            message=escaped_reason,
+            status_before=old_status,
+            status_after=new_status,
+            kind="decline",
+            created_at=now,
+        )
+        db.add(handoff)
+
+    org_id = ticket.project.organization_id
+    audit = AuditLog(
+        organization_id=org_id,
+        actor_id=current_user.id,
+        action="ticket_declined",
+        details=json.dumps({
+            "ticket_id": ticket.id,
+            "ticket_number": ticket.ticket_number,
+            "kind": "decline",
+            "actor_id": current_user.id,
+            "returned_to_id": prev_assigner_id,
+            "reason": escaped_reason,
+        })
+    )
+    db.add(audit)
+
+    ws_notif_events = []
+    if prev_assigner_id:
+        ws_notif_events = create_in_app_notifications(
+            db,
+            organization_id=org_id,
+            recipient_ids=[prev_assigner_id],
+            notif_type="ticket_declined",
+            title="Ticket Assignment Declined",
+            body=f"{actor_name} declined ticket {ticket.ticket_number}: {escaped_reason}",
+            actor_id=current_user.id,
+            target_id=ticket.id,
+            target_type="ticket",
+            target_route=f"/workspace/tickets/{ticket.id}",
+        )
+
+    await db.commit()
+    if ws_notif_events:
+        await broadcast_notification_events(ws_notif_events)
+
+    refreshed = await db.execute(
+        select(Ticket).options(
+            selectinload(Ticket.assignee),
+            selectinload(Ticket.reporter),
+            selectinload(Ticket.assigner),
+            selectinload(Ticket.project).selectinload(Project.sla_policy),
+            selectinload(Ticket.task).selectinload(Task.assignee),
+            selectinload(Ticket.task).selectinload(Task.project),
+            selectinload(Ticket.comments).selectinload(TicketComment.author),
+            selectinload(Ticket.comments).selectinload(TicketComment.attachments).selectinload(TicketAttachment.uploader),
+            selectinload(Ticket.attachments).selectinload(TicketAttachment.uploader),
+            selectinload(Ticket.activities).selectinload(TicketActivity.actor),
+            selectinload(Ticket.handoffs).selectinload(TicketHandoff.from_user),
+            selectinload(Ticket.handoffs).selectinload(TicketHandoff.to_user),
+        ).where(Ticket.id == ticket.id)
+    )
+    out_obj = refreshed.scalars().first()
+    sla_cfg = await _load_org_sla_config(db, org_id)
+    out_obj._ack_limit_minutes = get_first_response_target_minutes(
+        out_obj.severity,
+        sla_config=sla_cfg,
+        default_minutes=getattr(settings, "TICKET_ACK_DEFAULT_MINUTES", None),
+    )
+
+    await broadcast_project_ws(
+        db,
+        out_obj.project,
+        org_id,
+        event_type="ticket_updated",
+        data={"ticket": (await _build_ticket_read_with_sla(db, out_obj)).model_dump(mode="json")},
+    )
+    if prev_assigner_id:
+        await broadcast_project_ws(
+            db,
+            out_obj.project,
+            org_id,
+            event_type="ticket_handoff",
+            data={
+                "ticket_id": ticket.id,
+                "kind": "decline",
+                "from_user_id": current_user.id,
+                "to_user_id": prev_assigner_id,
+                "status_before": old_status,
+                "status_after": new_status,
+            },
+        )
+
+    out_read = await _build_ticket_read_with_sla(db, out_obj)
+    out_read.can_verify_close = await can_verify_close_ticket(db, current_user, out_obj)
+    out_read.can_manage_ticket = await can_manage_ticket(db, current_user, out_obj)
+    return out_read
 
 
 
@@ -2343,7 +3669,7 @@ async def pass_ticket(
        Target becomes assignee, ticket_handoffs row (kind 'pass') written, message posted as comment.
     """
     check_handoff_rate_limit(current_user.id)
-    ticket = await _get_authorized_ticket(ticket_id, current_user, db)
+    ticket = await _get_authorized_ticket(ticket_id, current_user, db, require_write=True)
     old_status = ticket.status.lower()
 
     if old_status not in ("in_progress", "wip"):
@@ -2393,11 +3719,13 @@ async def pass_ticket(
         )
     )
     membership = mem_res.scalars().first()
-    if not membership or membership.status == "suspended":
+    if not membership or (membership.status or "").lower() != "active":
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail={"code": "target_user_suspended", "message": "Target user is suspended in this organization."}
+            detail={"code": "target_user_suspended", "message": "Target user does not have active membership in this organization."}
         )
+
+    await _verify_project_member(db, ticket.project, target_user.id)
 
     msg = (payload.message or "").strip()
     if len(msg) < 10 or len(msg) > 1000:
@@ -2419,7 +3747,18 @@ async def pass_ticket(
     res_update = await db.execute(
         update(Ticket)
         .where(Ticket.id == ticket.id, Ticket.version == ticket.version)
-        .values(status="passed", assignee_id=target_user.id, version=new_v, updated_at=now)
+        .values(
+            status="passed",
+            assignee_id=target_user.id,
+            ack_status="pending",
+            assigned_at=now,
+            assigned_by=current_user.id,
+            ack_at=None,
+            decline_reason=None,
+            ack_overdue_notified_at=None,
+            version=new_v,
+            updated_at=now,
+        )
     )
     if res_update.rowcount == 0:
         raise HTTPException(
@@ -2484,29 +3823,49 @@ async def pass_ticket(
     )
     db.add(audit)
 
-    await _send_transition_notifications(
-        db=db,
-        ticket=ticket,
-        actor=current_user,
-        action="passed",
+    actor_name = current_user.display_name or current_user.full_name or current_user.email
+    ws_notif_events = create_in_app_notifications(
+        db,
+        organization_id=org_id,
+        recipient_ids=[target_user.id],
+        notif_type="ticket_assigned",
         title="Ticket Passed to You",
-        body=f"{current_user.full_name or current_user.email} passed ticket {ticket.ticket_number} to you: {msg[:100]}",
-        recipient_ids=[target_user.id, ticket.reporter_id],
+        body=f"{actor_name} passed ticket {ticket.ticket_number} to you: {msg[:100]}",
+        actor_id=current_user.id,
+        target_id=ticket.id,
+        target_type="ticket",
+        target_route=f"/workspace/tickets/{ticket.id}",
     )
+
+    if ticket.reporter_id and ticket.reporter_id not in (current_user.id, target_user.id):
+        await _send_transition_notifications(
+            db=db,
+            ticket=ticket,
+            actor=current_user,
+            action="passed",
+            title="Ticket Passed",
+            body=f"{actor_name} passed ticket {ticket.ticket_number} to {target_user.full_name or target_user.email}: {msg[:100]}",
+            recipient_ids=[ticket.reporter_id],
+        )
 
     await _try_send_transition_email(
         to_email=target_user.email,
         subject=f"Ticket {ticket.ticket_number} Passed to You",
-        message=f"{current_user.full_name or current_user.email} passed ticket {ticket.ticket_number} to you.\n\nMessage: {msg}"
+        message=f"{actor_name} passed ticket {ticket.ticket_number} to you.\n\nMessage: {msg}"
     )
 
     await db.commit()
+    if ws_notif_events:
+        await broadcast_notification_events(ws_notif_events)
 
     refreshed = await db.execute(
         select(Ticket).options(
             selectinload(Ticket.assignee),
             selectinload(Ticket.reporter),
-            selectinload(Ticket.project),
+            selectinload(Ticket.assigner),
+            selectinload(Ticket.project).selectinload(Project.sla_policy),
+            selectinload(Ticket.task).selectinload(Task.assignee),
+            selectinload(Ticket.task).selectinload(Task.project),
             selectinload(Ticket.comments).selectinload(TicketComment.author),
             selectinload(Ticket.comments).selectinload(TicketComment.attachments).selectinload(TicketAttachment.uploader),
             selectinload(Ticket.attachments).selectinload(TicketAttachment.uploader),
@@ -2517,13 +3876,17 @@ async def pass_ticket(
     )
     out_obj = refreshed.scalars().first()
 
-    await ws_manager.broadcast(
-        workspace_id=org_id,
+    await broadcast_project_ws(
+        db,
+        out_obj.project,
+        org_id,
         event_type="ticket_updated",
-        data={"ticket": TicketRead.model_validate(out_obj).model_dump(mode="json")},
+        data={"ticket": (await _build_ticket_read_with_sla(db, out_obj)).model_dump(mode="json")},
     )
-    await ws_manager.broadcast(
-        workspace_id=org_id,
+    await broadcast_project_ws(
+        db,
+        out_obj.project,
+        org_id,
         event_type="ticket_handoff",
         data={
             "ticket_id": ticket.id,
@@ -2535,7 +3898,10 @@ async def pass_ticket(
         },
     )
 
-    return out_obj
+    out_read = await _build_ticket_read_with_sla(db, out_obj)
+    out_read.can_verify_close = await can_verify_close_ticket(db, current_user, out_obj)
+    out_read.can_manage_ticket = await can_manage_ticket(db, current_user, out_obj)
+    return out_read
 
 
 
@@ -2550,7 +3916,7 @@ async def hold_ticket(
     4. in_progress -> on_hold:
        Only current assignee, with required reason.
     """
-    ticket = await _get_authorized_ticket(ticket_id, current_user, db)
+    ticket = await _get_authorized_ticket(ticket_id, current_user, db, require_write=True)
     old_status = ticket.status.lower()
 
     if old_status not in ("in_progress", "wip"):
@@ -2585,13 +3951,23 @@ async def hold_ticket(
     res_update = await db.execute(
         update(Ticket)
         .where(Ticket.id == ticket.id, Ticket.version == ticket.version)
-        .values(status="on_hold", version=new_v, updated_at=now)
+        .values(
+            status="on_hold",
+            paused_at=now,
+            ack_status="accepted" if (ticket.ack_status or "").lower() == "pending" else ticket.ack_status,
+            ack_at=now if (ticket.ack_status or "").lower() == "pending" else ticket.ack_at,
+            first_response_at=ticket.first_response_at or now,
+            version=new_v,
+            updated_at=now,
+        )
     )
     if res_update.rowcount == 0:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail={"code": "concurrency_conflict", "message": "Ticket has been modified by another concurrent action. Please refresh and retry."}
         )
+
+    ws_notif_events = await _auto_accept_if_pending(db, ticket, current_user, now)
 
     act = TicketActivity(
         ticket_id=ticket.id,
@@ -2628,12 +4004,17 @@ async def hold_ticket(
     )
 
     await db.commit()
+    if ws_notif_events:
+        await broadcast_notification_events(ws_notif_events)
 
     refreshed = await db.execute(
         select(Ticket).options(
             selectinload(Ticket.assignee),
             selectinload(Ticket.reporter),
-            selectinload(Ticket.project),
+            selectinload(Ticket.assigner),
+            selectinload(Ticket.project).selectinload(Project.sla_policy),
+            selectinload(Ticket.task).selectinload(Task.assignee),
+            selectinload(Ticket.task).selectinload(Task.project),
             selectinload(Ticket.comments).selectinload(TicketComment.author),
             selectinload(Ticket.comments).selectinload(TicketComment.attachments).selectinload(TicketAttachment.uploader),
             selectinload(Ticket.attachments).selectinload(TicketAttachment.uploader),
@@ -2645,13 +4026,18 @@ async def hold_ticket(
     out_obj = refreshed.scalars().first()
 
     workspace_id = ticket.project.organization_id
-    await ws_manager.broadcast(
-        workspace_id=workspace_id,
+    await broadcast_project_ws(
+        db,
+        out_obj.project,
+        workspace_id,
         event_type="ticket_updated",
-        data={"ticket": TicketRead.model_validate(out_obj).model_dump(mode="json")},
+        data={"ticket": (await _build_ticket_read_with_sla(db, out_obj)).model_dump(mode="json")},
     )
 
-    return out_obj
+    out_read = await _build_ticket_read_with_sla(db, out_obj)
+    out_read.can_verify_close = await can_verify_close_ticket(db, current_user, out_obj)
+    out_read.can_manage_ticket = await can_manage_ticket(db, current_user, out_obj)
+    return out_read
 
 
 
@@ -2666,7 +4052,7 @@ async def resume_ticket(
     on_hold -> in_progress: only the assignee.
     (passed tickets must use /accept to ensure explicit acceptance by the recipient).
     """
-    ticket = await _get_authorized_ticket(ticket_id, current_user, db)
+    ticket = await _get_authorized_ticket(ticket_id, current_user, db, require_write=True)
     old_status = ticket.status.lower()
 
     if old_status in ("passed", "on_hold"):
@@ -2691,10 +4077,76 @@ async def resume_ticket(
     new_v = current_v + 1
     now = datetime.now(timezone.utc)
 
+    ws_setting_resume = await _load_org_workspace_setting(db, ticket.project.organization_id)
+    proj_sla_res = await db.execute(
+        select(ProjectSLAPolicy).where(ProjectSLAPolicy.project_id == ticket.project_id)
+    )
+    proj_sla_resume = proj_sla_res.scalars().first()
+    policy_resume = resolve_effective_sla_policy_for_ticket(
+        ticket,
+        workspace_setting=ws_setting_resume,
+        project_sla_policy=proj_sla_resume,
+    )
+    updated_deadline = ticket.deadline
+    updated_response_deadline = ticket.response_deadline
+    paused_working_sec = 0
+    total_paused_accum = ticket.total_paused_seconds or 0
+
+    if old_status == "on_hold" and policy_resume.pause_on_hold:
+        hold_start = _as_utc(ticket.paused_at)
+        if hold_start is None:
+            acts_res = await db.execute(
+                select(TicketActivity)
+                .where(TicketActivity.ticket_id == ticket.id)
+                .order_by(TicketActivity.created_at.asc())
+            )
+            acts_list = acts_res.scalars().all()
+            lifecycle = extract_ticket_lifecycle_timestamps(ticket, activities=acts_list)
+            hold_start = lifecycle.get("active_hold_start")
+
+        if hold_start and now > hold_start:
+            paused_working_sec = calculate_working_seconds_between(
+                hold_start,
+                now,
+                sla_config=policy_resume,
+                workspace_setting=ws_setting_resume,
+            )
+            if paused_working_sec > 0:
+                total_paused_accum += paused_working_sec
+                if ticket.deadline:
+                    dl_utc = _as_utc(ticket.deadline)
+                    if dl_utc and hold_start < dl_utc:
+                        updated_deadline = add_working_seconds(
+                            dl_utc,
+                            paused_working_sec,
+                            sla_config=policy_resume,
+                            workspace_setting=ws_setting_resume,
+                        )
+                if ticket.response_deadline and ticket.first_response_at is None:
+                    resp_dl_utc = _as_utc(ticket.response_deadline)
+                    if resp_dl_utc and hold_start < resp_dl_utc:
+                        updated_response_deadline = add_working_seconds(
+                            resp_dl_utc,
+                            paused_working_sec,
+                            sla_config=policy_resume,
+                            workspace_setting=ws_setting_resume,
+                        )
+
     res_update = await db.execute(
         update(Ticket)
         .where(Ticket.id == ticket.id, Ticket.version == ticket.version)
-        .values(status="in_progress", version=new_v, updated_at=now)
+        .values(
+            status="in_progress",
+            deadline=updated_deadline,
+            response_deadline=updated_response_deadline,
+            paused_at=None,
+            total_paused_seconds=total_paused_accum,
+            ack_status="accepted" if (ticket.ack_status or "").lower() == "pending" else ticket.ack_status,
+            ack_at=now if (ticket.ack_status or "").lower() == "pending" else ticket.ack_at,
+            first_response_at=ticket.first_response_at or now,
+            version=new_v,
+            updated_at=now,
+        )
     )
     if res_update.rowcount == 0:
         raise HTTPException(
@@ -2702,12 +4154,18 @@ async def resume_ticket(
             detail={"code": "concurrency_conflict", "message": "Ticket has been modified by another concurrent action. Please refresh and retry."}
         )
 
+    ws_notif_events = await _auto_accept_if_pending(db, ticket, current_user, now)
+
+    act_new_val = "in_progress"
+    if paused_working_sec > 0 and updated_deadline:
+        act_new_val = f"in_progress (SLA deadline extended +{paused_working_sec // 60}m for hold)"
+
     act = TicketActivity(
         ticket_id=ticket.id,
         actor_id=current_user.id,
         action="resumed",
         old_value=old_status,
-        new_value="in_progress",
+        new_value=act_new_val,
         created_at=now,
     )
     db.add(act)
@@ -2738,12 +4196,17 @@ async def resume_ticket(
     )
 
     await db.commit()
+    if ws_notif_events:
+        await broadcast_notification_events(ws_notif_events)
 
     refreshed = await db.execute(
         select(Ticket).options(
             selectinload(Ticket.assignee),
             selectinload(Ticket.reporter),
-            selectinload(Ticket.project),
+            selectinload(Ticket.assigner),
+            selectinload(Ticket.project).selectinload(Project.sla_policy),
+            selectinload(Ticket.task).selectinload(Task.assignee),
+            selectinload(Ticket.task).selectinload(Task.project),
             selectinload(Ticket.comments).selectinload(TicketComment.author),
             selectinload(Ticket.comments).selectinload(TicketComment.attachments).selectinload(TicketAttachment.uploader),
             selectinload(Ticket.attachments).selectinload(TicketAttachment.uploader),
@@ -2755,13 +4218,18 @@ async def resume_ticket(
     out_obj = refreshed.scalars().first()
 
     workspace_id = ticket.project.organization_id
-    await ws_manager.broadcast(
-        workspace_id=workspace_id,
+    await broadcast_project_ws(
+        db,
+        out_obj.project,
+        workspace_id,
         event_type="ticket_updated",
-        data={"ticket": TicketRead.model_validate(out_obj).model_dump(mode="json")},
+        data={"ticket": (await _build_ticket_read_with_sla(db, out_obj)).model_dump(mode="json")},
     )
 
-    return out_obj
+    out_read = await _build_ticket_read_with_sla(db, out_obj)
+    out_read.can_verify_close = await can_verify_close_ticket(db, current_user, out_obj)
+    out_read.can_manage_ticket = await can_manage_ticket(db, current_user, out_obj)
+    return out_read
 
 
 
@@ -2773,42 +4241,44 @@ async def close_ticket(
     db: AsyncSession = Depends(get_db)
 ):
     """
-    5. CLOSING:
-       Only the organization owner, and only when:
-       (a) ticket is currently passed to the owner (status passed and owner is assignee), or
-       (b) owner is the assignee in in_progress.
-       (7) If status is 'resolved', only owner can close or reopen.
-       Closing from any other state or by anyone else returns 409 or 403 with clear message.
+    5. CLOSING / VERIFY & CLOSE:
+       Authorized for organization Owner, Manager, and Team Lead within project scope, and only when:
+       (a) ticket is currently passed to the verifier (status passed and verifier is assignee), or
+       (b) verifier is the assignee in in_progress / wip.
+       (7) If status is 'resolved', authorized Owner, Manager, or Team Lead can close.
+       Closing from any other state or by unauthorized users returns 409 or 403 with clear message.
     """
-    ticket = await _get_authorized_ticket(ticket_id, current_user, db)
+    ticket = await _get_authorized_ticket(ticket_id, current_user, db, require_write=False)
     org_id = ticket.project.organization_id
 
-    if not is_org_owner(current_user, org_id):
+    allowed, denial_detail, reviewer_label = await check_verify_close_permission(db, current_user, ticket)
+    if not allowed:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail={"code": "owner_required", "message": "Only the organization owner can close tickets."}
+            detail=denial_detail,
         )
+    await ensure_project_write_access(db, ticket.project, current_user, action_label="close tickets")
 
     old_status = ticket.status.lower()
-    is_passed_to_owner = (old_status == "passed" and ticket.assignee_id == current_user.id)
+    is_passed_to_verifier = (old_status == "passed" and ticket.assignee_id == current_user.id)
     is_active_in_progress = (old_status in ("in_progress", "wip") and ticket.assignee_id == current_user.id)
     is_resolved = (old_status == "resolved")
 
-    if not (is_passed_to_owner or is_active_in_progress or is_resolved):
+    if not (is_passed_to_verifier or is_active_in_progress or is_resolved):
         if old_status in ("in_progress", "wip") and ticket.assignee_id != current_user.id:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
-                detail={"code": "owner_not_assignee", "message": "Owner can only close in-progress tickets if assigned to owner."}
+                detail={"code": "owner_not_assignee", "message": "You can only close in-progress tickets if assigned to you."}
             )
         elif old_status == "open":
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
-                detail={"code": "invalid_closing_state", "message": "Cannot close an open ticket. Ticket must be in progress or passed to the owner before closing."}
+                detail={"code": "invalid_closing_state", "message": "Cannot close an open ticket. Ticket must be in progress or passed to an authorized reviewer before closing."}
             )
         elif old_status == "passed" and ticket.assignee_id != current_user.id:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
-                detail={"code": "not_passed_to_owner", "message": "Owner can only close a passed ticket if it is currently passed to the owner."}
+                detail={"code": "not_passed_to_owner", "message": "You can only close a passed ticket if it is currently passed to you."}
             )
         elif old_status == "closed":
             raise HTTPException(
@@ -2832,7 +4302,7 @@ async def close_ticket(
     if payload:
         close_msg = (payload.message or payload.resolution_summary or "").strip()
     if not close_msg:
-        close_msg = "Closed by organization owner"
+        close_msg = f"Closed by {reviewer_label}"
 
     new_v = current_v + 1
     now = datetime.now(timezone.utc)
@@ -2840,13 +4310,23 @@ async def close_ticket(
     res_update = await db.execute(
         update(Ticket)
         .where(Ticket.id == ticket.id, Ticket.version == ticket.version)
-        .values(status="closed", version=new_v, updated_at=now)
+        .values(
+            status="closed",
+            resolved_at=now,
+            paused_at=None,
+            ack_status="accepted" if (ticket.ack_status or "").lower() == "pending" and ticket.assignee_id == current_user.id else ticket.ack_status,
+            ack_at=now if (ticket.ack_status or "").lower() == "pending" and ticket.assignee_id == current_user.id else ticket.ack_at,
+            version=new_v,
+            updated_at=now,
+        )
     )
     if res_update.rowcount == 0:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail={"code": "concurrency_conflict", "message": "Ticket has been modified by another concurrent action. Please refresh and retry."}
         )
+
+    ws_notif_events = await _auto_accept_if_pending(db, ticket, current_user, now)
 
     act = TicketActivity(
         ticket_id=ticket.id,
@@ -2885,12 +4365,17 @@ async def close_ticket(
     )
 
     await db.commit()
+    if ws_notif_events:
+        await broadcast_notification_events(ws_notif_events)
 
     refreshed = await db.execute(
         select(Ticket).options(
             selectinload(Ticket.assignee),
             selectinload(Ticket.reporter),
-            selectinload(Ticket.project),
+            selectinload(Ticket.assigner),
+            selectinload(Ticket.project).selectinload(Project.sla_policy),
+            selectinload(Ticket.task).selectinload(Task.assignee),
+            selectinload(Ticket.task).selectinload(Task.project),
             selectinload(Ticket.comments).selectinload(TicketComment.author),
             selectinload(Ticket.comments).selectinload(TicketComment.attachments).selectinload(TicketAttachment.uploader),
             selectinload(Ticket.attachments).selectinload(TicketAttachment.uploader),
@@ -2901,13 +4386,18 @@ async def close_ticket(
     )
     out_obj = refreshed.scalars().first()
 
-    await ws_manager.broadcast(
-        workspace_id=org_id,
+    await broadcast_project_ws(
+        db,
+        out_obj.project,
+        org_id,
         event_type="ticket_updated",
-        data={"ticket": TicketRead.model_validate(out_obj).model_dump(mode="json")},
+        data={"ticket": (await _build_ticket_read_with_sla(db, out_obj)).model_dump(mode="json")},
     )
 
-    return out_obj
+    out_read = await _build_ticket_read_with_sla(db, out_obj)
+    out_read.can_verify_close = True
+    out_read.can_manage_ticket = await can_manage_ticket(db, current_user, out_obj)
+    return out_read
 
 
 
@@ -2919,16 +4409,19 @@ async def reopen_ticket(
     db: AsyncSession = Depends(get_db)
 ):
     """
-    5. The owner may reopen (closed -> open) with a required message.
-    (7) If status is 'resolved', only owner can close or reopen.
+    5. The organization owner, or the manager or team lead who created this ticket,
+       may reopen (closed/resolved -> open) with a required message.
     """
-    ticket = await _get_authorized_ticket(ticket_id, current_user, db)
+    ticket = await _get_authorized_ticket(ticket_id, current_user, db, require_write=True)
     org_id = ticket.project.organization_id
 
-    if not is_org_owner(current_user, org_id):
+    allowed, denial_detail, actor_role_label = await check_ticket_creator_governance_permission(
+        db, current_user, ticket, action_label="reopen"
+    )
+    if not allowed:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail={"code": "owner_required", "message": "Only the organization owner can reopen tickets."}
+            detail=denial_detail,
         )
 
     old_status = ticket.status.lower()
@@ -2955,10 +4448,18 @@ async def reopen_ticket(
     new_v = current_v + 1
     now = datetime.now(timezone.utc)
 
+    new_cycle = (ticket.sla_cycle_version or 1) + 1
     res_update = await db.execute(
         update(Ticket)
         .where(Ticket.id == ticket.id, Ticket.version == ticket.version)
-        .values(status="open", version=new_v, updated_at=now)
+        .values(
+            status="open",
+            resolved_at=None,
+            paused_at=None,
+            sla_cycle_version=new_cycle,
+            version=new_v,
+            updated_at=now,
+        )
     )
     if res_update.rowcount == 0:
         raise HTTPException(
@@ -2992,13 +4493,14 @@ async def reopen_ticket(
     )
     db.add(audit)
 
+    reopen_actor_role = "owner" if actor_role_label == "organization owner" else actor_role_label
     await _send_transition_notifications(
         db=db,
         ticket=ticket,
         actor=current_user,
         action="reopened",
         title="Ticket Reopened",
-        body=f"Ticket {ticket.ticket_number} was reopened by owner: {reopen_msg}",
+        body=f"Ticket {ticket.ticket_number} was reopened by {reopen_actor_role}: {reopen_msg}",
         recipient_ids=[ticket.reporter_id, ticket.assignee_id],
     )
 
@@ -3008,7 +4510,10 @@ async def reopen_ticket(
         select(Ticket).options(
             selectinload(Ticket.assignee),
             selectinload(Ticket.reporter),
-            selectinload(Ticket.project),
+            selectinload(Ticket.assigner),
+            selectinload(Ticket.project).selectinload(Project.sla_policy),
+            selectinload(Ticket.task).selectinload(Task.assignee),
+            selectinload(Ticket.task).selectinload(Task.project),
             selectinload(Ticket.comments).selectinload(TicketComment.author),
             selectinload(Ticket.comments).selectinload(TicketComment.attachments).selectinload(TicketAttachment.uploader),
             selectinload(Ticket.attachments).selectinload(TicketAttachment.uploader),
@@ -3019,13 +4524,18 @@ async def reopen_ticket(
     )
     out_obj = refreshed.scalars().first()
 
-    await ws_manager.broadcast(
-        workspace_id=org_id,
+    await broadcast_project_ws(
+        db,
+        out_obj.project,
+        org_id,
         event_type="ticket_updated",
-        data={"ticket": TicketRead.model_validate(out_obj).model_dump(mode="json")},
+        data={"ticket": (await _build_ticket_read_with_sla(db, out_obj)).model_dump(mode="json")},
     )
 
-    return out_obj
+    out_read = await _build_ticket_read_with_sla(db, out_obj)
+    out_read.can_verify_close = await can_verify_close_ticket(db, current_user, out_obj)
+    out_read.can_manage_ticket = await can_manage_ticket(db, current_user, out_obj)
+    return out_read
 
 
 
@@ -3037,20 +4547,25 @@ async def reassign_ticket_endpoint(
     db: AsyncSession = Depends(get_db)
 ):
     """
-    6. OWNER REASSIGN:
-       The owner (not admins or members) can reassign any ticket that is not closed to another
-       active member, even if someone else holds it, with a REQUIRED message (10 to 1000 characters).
-       The new person becomes the assignee, status becomes passed, a handoff row with kind 'reassign'
-       is written, the message is posted as a comment, and previous holder and new assignee are notified.
+    6. GOVERNANCE REASSIGN:
+       The organization owner, or the manager or team lead who created this ticket,
+       can reassign any ticket that is not closed to another active member, even if someone else holds it,
+       with a REQUIRED message (10 to 1000 characters).
+       The new person becomes the assignee, status becomes passed (or in_progress if self-assigned),
+       a handoff row with kind 'reassign' is written, the message is posted as a comment,
+       and previous holder and new assignee are notified.
     """
     check_handoff_rate_limit(current_user.id)
-    ticket = await _get_authorized_ticket(ticket_id, current_user, db)
+    ticket = await _get_authorized_ticket(ticket_id, current_user, db, require_write=True)
     org_id = ticket.project.organization_id
 
-    if not is_org_owner(current_user, org_id):
+    allowed, denial_detail, actor_role_label = await check_ticket_creator_governance_permission(
+        db, current_user, ticket, action_label="reassign"
+    )
+    if not allowed:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail={"code": "owner_required", "message": "Only the organization owner can reassign tickets."}
+            detail=denial_detail,
         )
 
     old_status = ticket.status.lower()
@@ -3088,13 +4603,27 @@ async def reassign_ticket_endpoint(
         )
     )
     membership = mem_res.scalars().first()
-    if not membership or membership.status == "suspended":
+    if not membership or (membership.status or "").lower() != "active":
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail={"code": "target_user_suspended", "message": "Target user is suspended in this organization."}
+            detail={"code": "target_user_suspended", "message": "Target user does not have active membership in this organization."}
         )
 
-    msg = (payload.message or "").strip()
+    await _verify_project_member(db, ticket.project, target_user.id)
+
+    if await is_effective_project_viewer(db, ticket.project, target_user):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={"code": "target_user_viewer", "message": "Cannot reassign a ticket to a read-only viewer."},
+        )
+
+    if ticket.assignee_id and target_user.id == ticket.assignee_id:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"code": "duplicate_reassignment", "message": "Ticket is already assigned to this member."},
+        )
+
+    msg = (payload.message or payload.reason or "").strip()
     if len(msg) < 10 or len(msg) > 1000:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
@@ -3111,11 +4640,63 @@ async def reassign_ticket_endpoint(
     prev_holder_id = ticket.assignee_id
     new_v = current_v + 1
     now = datetime.now(timezone.utc)
+    is_self_assign = target_user.id == current_user.id
+    next_status = "in_progress" if is_self_assign else "passed"
+    next_ack_status = "accepted" if is_self_assign else "pending"
+    next_ack_at = now if is_self_assign else None
+
+    updated_deadline = ticket.deadline
+    updated_response_deadline = ticket.response_deadline
+    total_paused_accum = ticket.total_paused_seconds or 0
+    if old_status == "on_hold":
+        ws_setting_r = await _load_org_workspace_setting(db, org_id)
+        proj_sla_r = (
+            await db.execute(select(ProjectSLAPolicy).where(ProjectSLAPolicy.project_id == ticket.project_id))
+        ).scalars().first()
+        policy_r = resolve_effective_sla_policy_for_ticket(
+            ticket,
+            workspace_setting=ws_setting_r,
+            project_sla_policy=proj_sla_r,
+        )
+        hold_start = _as_utc(ticket.paused_at)
+        if policy_r.pause_on_hold and hold_start and now > hold_start:
+            paused_working_sec = calculate_working_seconds_between(
+                hold_start, now, sla_config=policy_r, workspace_setting=ws_setting_r
+            )
+            if paused_working_sec > 0:
+                total_paused_accum += paused_working_sec
+                if ticket.deadline:
+                    dl_utc = _as_utc(ticket.deadline)
+                    if dl_utc and hold_start < dl_utc:
+                        updated_deadline = add_working_seconds(
+                            dl_utc, paused_working_sec, sla_config=policy_r, workspace_setting=ws_setting_r
+                        )
+                if ticket.response_deadline and ticket.first_response_at is None:
+                    resp_dl_utc = _as_utc(ticket.response_deadline)
+                    if resp_dl_utc and hold_start < resp_dl_utc:
+                        updated_response_deadline = add_working_seconds(
+                            resp_dl_utc, paused_working_sec, sla_config=policy_r, workspace_setting=ws_setting_r
+                        )
 
     res_update = await db.execute(
         update(Ticket)
         .where(Ticket.id == ticket.id, Ticket.version == ticket.version)
-        .values(status="passed", assignee_id=target_user.id, version=new_v, updated_at=now)
+        .values(
+            status=next_status,
+            assignee_id=target_user.id,
+            ack_status=next_ack_status,
+            assigned_at=now,
+            assigned_by=current_user.id,
+            ack_at=next_ack_at,
+            decline_reason=None,
+            ack_overdue_notified_at=None,
+            paused_at=None,
+            total_paused_seconds=total_paused_accum,
+            deadline=updated_deadline,
+            response_deadline=updated_response_deadline,
+            version=new_v,
+            updated_at=now,
+        )
     )
     if res_update.rowcount == 0:
         raise HTTPException(
@@ -3130,7 +4711,7 @@ async def reassign_ticket_endpoint(
         to_user_id=target_user.id,
         message=msg,
         status_before=old_status,
-        status_after="passed",
+        status_after=next_status,
         kind="reassign",
         created_at=now,
     )
@@ -3181,29 +4762,53 @@ async def reassign_ticket_endpoint(
     )
     db.add(audit)
 
-    await _send_transition_notifications(
-        db=db,
-        ticket=ticket,
-        actor=current_user,
-        action="reassigned",
-        title="Ticket Reassigned",
-        body=f"Owner reassigned ticket {ticket.ticket_number} to {target_user.full_name or target_user.email}: {msg[:100]}",
-        recipient_ids=[prev_holder_id, target_user.id, ticket.reporter_id],
-    )
+    ws_notif_events = []
+    if not is_self_assign:
+        actor_name = current_user.display_name or current_user.full_name or current_user.email
+        ws_notif_events = create_in_app_notifications(
+            db,
+            organization_id=org_id,
+            recipient_ids=[target_user.id],
+            notif_type="ticket_assigned",
+            title="Ticket Reassigned to You",
+            body=f"{actor_name} reassigned ticket {ticket.ticket_number} to you: {msg[:100]}",
+            actor_id=current_user.id,
+            target_id=ticket.id,
+            target_type="ticket",
+            target_route=f"/workspace/tickets/{ticket.id}",
+        )
+
+    reassign_actor_title = "Owner" if actor_role_label == "organization owner" else actor_role_label.title()
+    other_recipients = [uid for uid in [prev_holder_id, ticket.reporter_id] if uid and uid not in (current_user.id, target_user.id)]
+    if other_recipients:
+        await _send_transition_notifications(
+            db=db,
+            ticket=ticket,
+            actor=current_user,
+            action="reassigned",
+            title="Ticket Reassigned",
+            body=f"{reassign_actor_title} reassigned ticket {ticket.ticket_number} to {target_user.full_name or target_user.email}: {msg[:100]}",
+            recipient_ids=other_recipients,
+        )
 
     await _try_send_transition_email(
         to_email=target_user.email,
         subject=f"Ticket {ticket.ticket_number} Reassigned to You",
-        message=f"Owner reassigned ticket {ticket.ticket_number} to you.\n\nMessage: {msg}"
+        message=f"{reassign_actor_title} reassigned ticket {ticket.ticket_number} to you.\n\nMessage: {msg}"
     )
 
     await db.commit()
+    if ws_notif_events:
+        await broadcast_notification_events(ws_notif_events)
 
     refreshed = await db.execute(
         select(Ticket).options(
             selectinload(Ticket.assignee),
             selectinload(Ticket.reporter),
-            selectinload(Ticket.project),
+            selectinload(Ticket.assigner),
+            selectinload(Ticket.project).selectinload(Project.sla_policy),
+            selectinload(Ticket.task).selectinload(Task.assignee),
+            selectinload(Ticket.task).selectinload(Task.project),
             selectinload(Ticket.comments).selectinload(TicketComment.author),
             selectinload(Ticket.comments).selectinload(TicketComment.attachments).selectinload(TicketAttachment.uploader),
             selectinload(Ticket.attachments).selectinload(TicketAttachment.uploader),
@@ -3214,13 +4819,17 @@ async def reassign_ticket_endpoint(
     )
     out_obj = refreshed.scalars().first()
 
-    await ws_manager.broadcast(
-        workspace_id=org_id,
+    await broadcast_project_ws(
+        db,
+        out_obj.project,
+        org_id,
         event_type="ticket_updated",
-        data={"ticket": TicketRead.model_validate(out_obj).model_dump(mode="json")},
+        data={"ticket": (await _build_ticket_read_with_sla(db, out_obj)).model_dump(mode="json")},
     )
-    await ws_manager.broadcast(
-        workspace_id=org_id,
+    await broadcast_project_ws(
+        db,
+        out_obj.project,
+        org_id,
         event_type="ticket_handoff",
         data={
             "ticket_id": ticket.id,
@@ -3228,11 +4837,14 @@ async def reassign_ticket_endpoint(
             "from_user_id": current_user.id,
             "to_user_id": target_user.id,
             "status_before": old_status,
-            "status_after": "passed",
+            "status_after": next_status,
         },
     )
 
-    return out_obj
+    out_read = await _build_ticket_read_with_sla(db, out_obj)
+    out_read.can_verify_close = await can_verify_close_ticket(db, current_user, out_obj)
+    out_read.can_manage_ticket = await can_manage_ticket(db, current_user, out_obj)
+    return out_read
 
 
 @router.get("/{ticket_id}/handoffs", response_model=List[TicketHandoffRead])

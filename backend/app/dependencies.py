@@ -1,29 +1,34 @@
 from datetime import datetime, timezone
-from typing import List, Optional, Callable, Dict
+from typing import List, Optional, Callable, Dict, Set
 from fastapi import Depends, HTTPException, status, Request
 from fastapi.security import OAuth2PasswordBearer
 from jose import JWTError, jwt
-from sqlalchemy import select
+from sqlalchemy import select, update as sa_update
 from sqlalchemy.orm import joinedload
 from sqlalchemy.ext.asyncio import AsyncSession
 from backend.app.core.config import settings
 from backend.app.database import get_db
 from backend.app.models import User, Membership
 from backend.app.core.websockets import ws_manager
+from backend.app.services.membership_auth import normalize_org_role, resolve_user_membership_context
 
 oauth2_scheme = OAuth2PasswordBearer(
     tokenUrl=f"{settings.API_V1_PREFIX}/auth/login",
     auto_error=False
 )
 
-# Standardized Enterprise RBAC Hierarchy
+_last_active_updating_users: Set[str] = set()
+
+# Standardized Enterprise RBAC Hierarchy (legacy aliases share canonical rank)
 ROLE_HIERARCHY: Dict[str, int] = {
     "owner": 100,
     "admin": 80,
     "manager": 60,
+    "project_manager": 60,
     "lead": 60,
     "member": 40,
     "employee": 40,
+    "developer": 40,
     "viewer": 20,
 }
 
@@ -107,46 +112,84 @@ async def get_current_active_user(
             detail="Inactive user account. Contact your workspace administrator.",
         )
 
-    # Throttled update of last_active_at on authenticated activity (at most once per minute)
-    now = datetime.now(timezone.utc)
-    ws_manager.touch_user_activity(user.id, now)
-    should_update_dt = False
-    if not user.last_active_at:
-        should_update_dt = True
-    else:
-        dt_val = user.last_active_at if user.last_active_at.tzinfo else user.last_active_at.replace(tzinfo=timezone.utc)
-        if (now - dt_val).total_seconds() >= 60:
-            should_update_dt = True
-
-    if should_update_dt:
-        user.last_active_at = now
-        try:
-            await db.commit()
-        except Exception:
-            await db.rollback()
-
-    # Server-side authorization: users without active organization can only call onboarding, profile, and auth
+    # Server-side authorization: resolve active membership authoritatively without falling back
+    # to stale User.role or User.organization_id when an explicit non-active membership exists.
+    resolved_org_id = user.organization_id
+    resolved_role = user.role
     if request is not None and not is_onboarding_or_profile_path(request.url.path, request.method):
-        # Verify active membership in memberships table using loaded relationships (zero extra queries)
-        active_memberships = [m for m in (user.memberships or []) if m.status == "active"]
-        membership = None
-        if user.organization_id:
-            membership = next((m for m in active_memberships if m.organization_id == user.organization_id), None)
-
-        if not membership and active_memberships:
-            membership = active_memberships[0]
-
-        if membership:
-            user.organization_id = membership.organization_id
-            user.role = membership.role
-        elif user.organization_id:
-            # User has legacy organization_id not yet migrated into memberships table
-            pass
-        else:
+        requested_org_id = (request.headers.get("X-Organization-Id") or "").strip() or None
+        auth_ctx = await resolve_user_membership_context(
+            user,
+            db=db,
+            target_org_id=requested_org_id,
+            check_pending_invite=True,
+        )
+        if not auth_ctx.authorized:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
-                detail={"code": "organization_required", "message": "User has no active organization membership. Please complete organization onboarding."},
+                detail={
+                    "code": auth_ctx.reason_code or "organization_required",
+                    "message": auth_ctx.reason_message or "User has no active organization membership.",
+                    "organization_id": user.organization_id,
+                    "active_organizations": auth_ctx.active_organizations,
+                },
             )
+        resolved_org_id = auth_ctx.organization_id
+        resolved_role = auth_ctx.role
+
+    now = datetime.now(timezone.utc)
+    ws_manager.touch_user_activity(user.id, now)
+    prev_last = user.last_active_at
+    if prev_last is not None and prev_last.tzinfo is None:
+        prev_last = prev_last.replace(tzinfo=timezone.utc)
+    should_update_dt = prev_last is None or (now - prev_last).total_seconds() >= 60
+
+    if should_update_dt and user.id not in _last_active_updating_users:
+        _last_active_updating_users.add(user.id)
+        try:
+            await db.execute(
+                sa_update(User).where(User.id == user.id).values(last_active_at=now)
+            )
+            await db.commit()
+            # Re-fetch cleanly with relationships so no stale/expired ORM state or transient override persists
+            refetched = await db.execute(
+                select(User)
+                .options(
+                    joinedload(User.organization),
+                    joinedload(User.memberships).joinedload(Membership.organization),
+                )
+                .where(User.id == user_id)
+            )
+            user = refetched.unique().scalars().first()
+            if not user:
+                raise credentials_exception
+        except HTTPException:
+            raise
+        except Exception:
+            await db.rollback()
+            refetched = await db.execute(
+                select(User)
+                .options(
+                    joinedload(User.organization),
+                    joinedload(User.memberships).joinedload(Membership.organization),
+                )
+                .where(User.id == user_id)
+            )
+            user = refetched.unique().scalars().first()
+            if not user:
+                raise credentials_exception
+        finally:
+            _last_active_updating_users.discard(user.id)
+
+    # Bind authoritative normalized request-scoped context without marking ORM attributes dirty for DB flush
+    if resolved_org_id is not None or resolved_role is not None:
+        from sqlalchemy.orm.attributes import set_committed_value
+        set_committed_value(user, "organization_id", resolved_org_id)
+        set_committed_value(
+            user,
+            "role",
+            normalize_org_role(resolved_role) if resolved_role is not None else None,
+        )
 
     return user
 
@@ -186,7 +229,7 @@ def require_roles(allowed_roles: List[str]) -> Callable:
     Enforces role privilege using both explicit role matching and hierarchy ranking.
     Elevated roles (such as Owner) automatically inherit downstream privileges.
     """
-    clean_allowed = [r.lower().strip() for r in allowed_roles]
+    clean_allowed = [normalize_org_role(r) for r in allowed_roles]
     # Compute the minimum rank required among specified roles
     min_required_rank = min(
         (ROLE_HIERARCHY.get(r, 0) for r in clean_allowed),
@@ -194,7 +237,7 @@ def require_roles(allowed_roles: List[str]) -> Callable:
     )
 
     async def role_checker(current_user: User = Depends(get_current_active_user)) -> User:
-        user_role = (current_user.role or "member").lower().strip()
+        user_role = normalize_org_role(current_user.role)
         user_rank = ROLE_HIERARCHY.get(user_role, 0)
 
         # Allow if exact role matched OR user outranks the required threshold (e.g. Owner)
@@ -213,11 +256,11 @@ def require_min_role(min_role: str) -> Callable:
     Enforce a minimum rank in the enterprise role hierarchy.
     Example: require_min_role("admin") allows both "admin" and "owner".
     """
-    clean_min = min_role.lower().strip()
+    clean_min = normalize_org_role(min_role)
     target_rank = ROLE_HIERARCHY.get(clean_min, 40)
 
     async def min_role_checker(current_user: User = Depends(get_current_active_user)) -> User:
-        user_role = (current_user.role or "member").lower().strip()
+        user_role = normalize_org_role(current_user.role)
         user_rank = ROLE_HIERARCHY.get(user_role, 0)
         if user_rank < target_rank:
             raise HTTPException(

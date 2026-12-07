@@ -1,4 +1,11 @@
-import { apiClient, authService, buildWebSocketUrl, safeCloseWebSocket, resolveApiUrl } from './api';
+import {
+  apiClient,
+  authService,
+  buildWebSocketUrl,
+  notifyWorkspaceAccessRevoked,
+  safeCloseWebSocket,
+  resolveApiUrl,
+} from './api';
 
 /**
  * Tickets API Service
@@ -32,6 +39,16 @@ export const ticketsService = {
 
   getTicket: async (ticketId) => {
     const res = await apiClient.get(`/tickets/${ticketId}`);
+    return res.data;
+  },
+
+  getSlaConfig: async () => {
+    const res = await apiClient.get('/settings/sla');
+    return res.data;
+  },
+
+  getSlaPolicies: async () => {
+    const res = await apiClient.get('/sla/policies');
     return res.data;
   },
 
@@ -144,6 +161,11 @@ export const ticketsService = {
 
   acceptTicket: async (ticketId, data = {}) => {
     const res = await apiClient.post(`/tickets/${ticketId}/accept`, data);
+    return res.data;
+  },
+
+  declineTicket: async (ticketId, data) => {
+    const res = await apiClient.post(`/tickets/${ticketId}/decline`, data);
     return res.data;
   },
 
@@ -286,6 +308,18 @@ export const createTicketsWebSocket = (workspaceId, onEvent, onStatusChange) => 
         if (isDisposed) return;
         try {
           const payload = JSON.parse(event.data);
+          if (payload?.event === 'workspace_access_revoked') {
+            isDisposed = true;
+            clearExistingTimer();
+            if (typeof onStatusChange === 'function') onStatusChange(false);
+            safeCloseWebSocket(ws);
+            ws = null;
+            notifyWorkspaceAccessRevoked({
+              code: payload?.data?.code || 'membership_suspended',
+              message: 'Your workspace access has been suspended or revoked.',
+            });
+            return;
+          }
           if (onEvent) onEvent(payload);
         } catch (e) {
           console.error('Error parsing WS message:', e);
@@ -297,6 +331,14 @@ export const createTicketsWebSocket = (workspaceId, onEvent, onStatusChange) => 
         if (typeof onStatusChange === 'function') onStatusChange(false);
         // Do not reconnect on normal closure (1000) or authentication / policy violation (1008)
         if (event && (event.code === 1000 || event.code === 1008 || event.code === 1003)) {
+          isDisposed = true;
+          clearExistingTimer();
+          if (event.code === 1008 && event.reason && !event.reason.includes('token')) {
+            notifyWorkspaceAccessRevoked({
+              code: event.reason,
+              message: 'Your workspace access has been suspended or revoked.',
+            });
+          }
           return;
         }
         scheduleReconnect();
@@ -314,17 +356,27 @@ export const createTicketsWebSocket = (workspaceId, onEvent, onStatusChange) => 
     }
   };
 
+  const handleRevoked = () => {
+    cleanup();
+  };
+  if (typeof window !== 'undefined') {
+    window.addEventListener('workspace-access-revoked', handleRevoked);
+  }
+
   connect();
 
-  const cleanup = () => {
+  function cleanup() {
     isDisposed = true;
     clearExistingTimer();
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('workspace-access-revoked', handleRevoked);
+    }
     if (typeof onStatusChange === 'function') onStatusChange(false);
     if (ws) {
       safeCloseWebSocket(ws);
       ws = null;
     }
-  };
+  }
 
   // Provide both functional cleanup and .close() compatibility
   cleanup.close = cleanup;

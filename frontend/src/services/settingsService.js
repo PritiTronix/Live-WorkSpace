@@ -11,6 +11,33 @@ export const settingsService = {
     return response.data;
   },
 
+  uploadWorkspaceLogo: async (file, onUploadProgress) => {
+    const formData = new FormData();
+    formData.append('file', file);
+    const response = await apiClient.post('/settings/workspace/logo', formData, {
+      headers: {
+        'Content-Type': 'multipart/form-data',
+      },
+      onUploadProgress: (progressEvent) => {
+        if (onUploadProgress && progressEvent.total) {
+          const percent = Math.round((progressEvent.loaded * 100) / progressEvent.total);
+          onUploadProgress(percent);
+        }
+      },
+    });
+    return response.data;
+  },
+
+  deleteWorkspaceLogo: async () => {
+    const response = await apiClient.delete('/settings/workspace/logo');
+    return response.data;
+  },
+
+  getRbacMetadata: async () => {
+    const response = await apiClient.get('/settings/rbac');
+    return response.data;
+  },
+
   getSlaConfig: async () => {
     const response = await apiClient.get('/settings/sla');
     return response.data;
@@ -43,6 +70,16 @@ export const settingsService = {
 
   updateAppearance: async (data) => {
     const response = await apiClient.patch('/settings/appearance', data);
+    return response.data;
+  },
+
+  getPersonalAppearance: async () => {
+    const response = await apiClient.get('/users/me/appearance');
+    return response.data;
+  },
+
+  updatePersonalAppearance: async (data) => {
+    const response = await apiClient.patch('/users/me/appearance', data);
     return response.data;
   },
 

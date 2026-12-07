@@ -1,13 +1,14 @@
 import html
 import re
 from datetime import datetime
-from typing import Optional, List, Dict, Any
+from typing import Optional, List, Dict, Any, Literal
 from pydantic import (
     BaseModel, EmailStr, ConfigDict, Field,
     field_validator, model_validator, ValidationInfo, field_serializer
 )
 from backend.app.core.security import validate_password_strength
 from backend.app.utils.address_builder import build_public_url
+from backend.app.utils.user_prefs import extract_user_bio, extract_user_appearance
 
 
 class BaseSchema(BaseModel):
@@ -31,6 +32,7 @@ class UserBase(BaseSchema):
     timezone: Optional[str] = None
     last_active_at: Optional[datetime] = None
     on_call_role: Optional[str] = None
+    bio: Optional[str] = None
     presence: Optional[str] = "offline"
     account_state: Optional[str] = "active"
     is_available: Optional[bool] = True
@@ -112,9 +114,16 @@ class ActiveOperationalQueue(BaseSchema):
 class OrganizationSummary(BaseSchema):
     id: str
     name: str
+    slug: Optional[str] = None
+    logo_path: Optional[str] = None
     plan: Optional[str] = None
     industry: Optional[str] = None
     industry_other: Optional[str] = None
+
+    @field_validator("logo_path", mode="before")
+    @classmethod
+    def sanitize_logo_path(cls, v: Optional[str]) -> Optional[str]:
+        return build_public_url(v)
 
     @field_serializer("industry_other", when_used="json-unless-none")
     def serialize_industry_other(self, v: Optional[str]) -> Optional[str]:
@@ -147,8 +156,11 @@ class UserRead(UserBase):
     id: str
     organization_id: Optional[str] = None
     organization_required: bool = False
+    membership_status: Optional[str] = None
+    access_revoked_reason: Optional[str] = None
     memberships: List[UserMembershipRead] = []
     created_at: datetime
+    appearance_preferences: Optional[Dict[str, Any]] = None
     operational_velocity: Optional[OperationalVelocity] = None
     active_queue: Optional[ActiveOperationalQueue] = None
     organization_summary: Optional[OrganizationSummary] = Field(default=None, serialization_alias="organization")
@@ -160,7 +172,11 @@ class UserRead(UserBase):
             raw_dict = {}
             for col in data.__table__.columns.keys():
                 raw_dict[col] = getattr(data, col, None)
+            raw_dict["bio"] = extract_user_bio(data)
+            raw_dict["appearance_preferences"] = extract_user_appearance(data)
             raw_dict["organization_required"] = getattr(data, "organization_required", False)
+            raw_dict["membership_status"] = getattr(data, "membership_status", None)
+            raw_dict["access_revoked_reason"] = getattr(data, "access_revoked_reason", None)
             raw_dict["operational_velocity"] = getattr(data, "operational_velocity", None)
             raw_dict["active_queue"] = getattr(data, "active_queue", None)
             raw_dict["organization_summary"] = getattr(data, "organization_summary", None)
@@ -169,6 +185,8 @@ class UserRead(UserBase):
                 converted = []
                 for m in mems:
                     if hasattr(m, "__table__") and getattr(m, "__tablename__", None) == "memberships":
+                        if (getattr(m, "status", "") or "").strip().lower() != "active":
+                            continue
                         org = getattr(m, "__dict__", {}).get("organization") or getattr(m, "organization", None)
                         converted.append(
                             UserMembershipRead(
@@ -190,6 +208,10 @@ class UserRead(UserBase):
         return data
 
 
+class SwitchOrganizationRequest(BaseSchema):
+    organization_id: str
+
+
 class UserUpdateProfile(BaseSchema):
     full_name: Optional[str] = None
     display_name: Optional[str] = None
@@ -200,6 +222,7 @@ class UserUpdateProfile(BaseSchema):
     on_call_role: Optional[str] = None
     phone: Optional[str] = None
     slack_handle: Optional[str] = None
+    bio: Optional[str] = None
 
     @field_validator("full_name")
     @classmethod
@@ -224,6 +247,18 @@ class UserUpdateProfile(BaseSchema):
             raise ValueError("Phone number must be in valid E.164 format (e.g. +14155552671)")
         return v_clean
 
+    @field_validator("bio")
+    @classmethod
+    def validate_bio(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return None
+        v_clean = v.strip()
+        if not v_clean:
+            return None
+        if len(v_clean) > 500:
+            raise ValueError("Bio cannot exceed 500 characters")
+        return v_clean
+
     @field_validator("display_name", "title", "department", "avatar_url", "timezone", "on_call_role", "slack_handle")
     @classmethod
     def empty_str_to_none(cls, v: Optional[str]) -> Optional[str]:
@@ -231,6 +266,14 @@ class UserUpdateProfile(BaseSchema):
             return None
         v_clean = v.strip()
         return v_clean if v_clean else None
+
+
+class UserAppearanceUpdate(BaseSchema):
+    theme: Optional[Literal["light", "dark", "system"]] = None
+    sidebar_mode: Optional[Literal["expanded", "collapsed"]] = None
+    density: Optional[Literal["comfortable", "compact"]] = None
+    high_contrast: Optional[bool] = None
+    compact_tables: Optional[bool] = None
 
 
 class UserChangePassword(BaseSchema):
@@ -246,7 +289,7 @@ class UserChangePassword(BaseSchema):
 
 class UserInviteRequest(BaseSchema):
     email: EmailStr
-    role: str = "employee"
+    role: str = "member"
     project_id: Optional[str] = None
     note: Optional[str] = None
 
@@ -529,12 +572,42 @@ class ProjectUpdate(BaseSchema):
 class ProjectRead(ProjectBase):
     id: str
     organization_id: str
+    sla_policy_mode: str = "inherit_workspace"
     created_at: datetime
     updated_at: Optional[datetime] = None
     lead: Optional[UserRead] = None
     members: List[ProjectMemberRead] = []
     invitations: List[ProjectInvitationRead] = []
     metrics: Optional[ProjectMetrics] = None
+
+    @field_validator("sla_policy_mode", mode="before")
+    @classmethod
+    def coerce_sla_policy_mode(cls, v: Optional[str]) -> str:
+        return v or "inherit_workspace"
+
+
+class ProjectSLAPolicyUpdate(BaseSchema):
+    sla_policy_mode: str = "inherit_workspace"  # inherit_workspace | project_specific
+    working_schedule: Optional[str] = None
+    timezone: Optional[str] = None
+    holidays: Optional[List[Any]] = None
+    pause_on_hold: Optional[bool] = None
+    targets: Optional[Dict[str, Any]] = None
+    thresholds: Optional[Dict[str, Any]] = None
+
+
+class ProjectSLAPolicyRead(BaseSchema):
+    project_id: str
+    organization_id: str
+    sla_policy_mode: str = "inherit_workspace"
+    effective_policy_source: str = "workspace"  # workspace | project
+    has_custom_policy: bool = False
+    can_manage: bool = False
+    project_policy: Optional[Dict[str, Any]] = None
+    workspace_policy: Dict[str, Any] = Field(default_factory=dict)
+    effective_policy: Dict[str, Any] = Field(default_factory=dict)
+    updated_at: Optional[datetime] = None
+    updated_by_id: Optional[str] = None
 
 
 # --- Ticket & Task Schemas ---
@@ -588,6 +661,44 @@ class TaskRead(TaskBase):
     assigner: Optional[UserRead] = None
 
 
+class TicketProjectSummary(BaseSchema):
+    id: str
+    name: str
+    key: str = "PROJ"
+    color: Optional[str] = None
+    sla_tier: Optional[str] = None
+    organization_id: Optional[str] = None
+    lead_id: Optional[str] = None
+    visibility: Optional[str] = None
+
+
+class TicketRCASummary(BaseSchema):
+    id: str
+    title: str
+    severity: Optional[str] = None
+    status: str
+    incident_date: Optional[datetime] = None
+    five_whys: List[str] = Field(default_factory=list)
+    root_cause: str
+    immediate_mitigation: str
+    preventative_actions: List[str] = Field(default_factory=list)
+    impact_summary: Optional[str] = None
+    timeline: Optional[str] = None
+    current_version: int = 0
+    author_id: Optional[str] = None
+    author_name: Optional[str] = None
+    submitted_at: Optional[datetime] = None
+    reviewed_by_id: Optional[str] = None
+    reviewed_by_name: Optional[str] = None
+    reviewed_at: Optional[datetime] = None
+    review_feedback: Optional[str] = None
+    approved_by_id: Optional[str] = None
+    approved_by_name: Optional[str] = None
+    approved_at: Optional[datetime] = None
+    created_at: Optional[datetime] = None
+    updated_at: Optional[datetime] = None
+
+
 class TaskSummary(BaseSchema):
     id: str
     key: str
@@ -595,6 +706,9 @@ class TaskSummary(BaseSchema):
     status: str
     assignee_name: Optional[str] = None
     due_date: Optional[datetime] = None
+    project_id: Optional[str] = None
+    project_name: Optional[str] = None
+    project: Optional[TicketProjectSummary] = None
 
     @model_validator(mode="before")
     @classmethod
@@ -605,6 +719,8 @@ class TaskSummary(BaseSchema):
             assignee_name = None
             if assignee:
                 assignee_name = (getattr(assignee, "display_name", None) or getattr(assignee, "full_name", None) or "").strip() or None
+            task_project = data.__dict__.get("project") if hasattr(data, "__dict__") else getattr(data, "project", None)
+            project_name = (getattr(task_project, "name", None) or "").strip() or None if task_project else None
             return {
                 "id": getattr(data, "id", ""),
                 "key": key,
@@ -612,6 +728,9 @@ class TaskSummary(BaseSchema):
                 "status": getattr(data, "status", ""),
                 "assignee_name": assignee_name,
                 "due_date": getattr(data, "due_date", None),
+                "project_id": getattr(data, "project_id", None),
+                "project_name": project_name,
+                "project": task_project,
             }
         return data
 
@@ -649,6 +768,22 @@ class TicketCreate(BaseSchema):
     rca_mitigation: Optional[str] = None
     rca_action_items: Optional[str] = None
     initial_comment: Optional[str] = None
+
+    @field_validator("title")
+    @classmethod
+    def validate_ticket_title(cls, v: str) -> str:
+        cleaned = (v or "").strip()
+        if not cleaned:
+            raise ValueError("Ticket title cannot be empty")
+        return cleaned
+
+    @field_validator("severity")
+    @classmethod
+    def validate_ticket_severity(cls, v: Optional[str]) -> str:
+        val = (v or "major").strip().lower()
+        if val not in ("blocker", "critical", "major", "minor"):
+            raise ValueError("Severity must be one of: blocker, critical, major, minor")
+        return val
 
 
 class TicketUpdate(BaseSchema):
@@ -697,6 +832,19 @@ class TicketAcceptRequest(BaseSchema):
     version: Optional[int] = None
 
 
+class TicketDeclineRequest(BaseSchema):
+    reason: str = Field(..., min_length=3, max_length=300)
+    version: Optional[int] = None
+
+    @field_validator("reason")
+    @classmethod
+    def validate_and_escape_reason(cls, v: str) -> str:
+        cleaned = (v or "").strip()
+        if len(cleaned) < 3 or len(cleaned) > 300:
+            raise ValueError("Decline reason must be between 3 and 300 characters.")
+        return html.escape(cleaned)
+
+
 class TicketPassRequest(BaseSchema):
     to_user_id: str
     message: str = Field(..., min_length=10, max_length=1000)
@@ -715,9 +863,18 @@ class TicketResumeRequest(BaseSchema):
 
 class TicketOwnerReassignRequest(BaseSchema):
     assignee_id: str
-    message: str = Field(..., min_length=10, max_length=1000)
+    message: Optional[str] = Field(default=None, max_length=1000)
+    reason: Optional[str] = Field(default=None, max_length=1000)
     attachment_ids: Optional[List[str]] = None
     version: Optional[int] = None
+
+    @model_validator(mode="after")
+    def validate_reassign_message_or_reason(self) -> "TicketOwnerReassignRequest":
+        msg = (self.message or self.reason or "").strip()
+        if len(msg) < 10 or len(msg) > 1000:
+            raise ValueError("Reassignment reason/message must be between 10 and 1000 characters.")
+        self.message = msg
+        return self
 
 
 class TicketReopenRequest(BaseSchema):
@@ -819,12 +976,60 @@ class TicketHandoffRead(BaseSchema):
     attachments: List[TicketAttachmentRead] = Field(default_factory=list)
 
 
+class SLATicketSummary(BaseSchema):
+    policy_configured: bool = False
+    state: str = "sla_not_configured"
+    is_active: bool = False
+    is_within_sla: bool = False
+    is_approaching_breach: bool = False
+    is_at_risk_urgent: bool = False
+    is_breached: bool = False
+    is_paused: bool = False
+    response_completed: bool = False
+    resolution_completed: bool = False
+    response_status: str = "sla_not_configured"
+    response_met: Optional[bool] = None
+    resolution_met: Optional[bool] = None
+    response_target_minutes: Optional[int] = None
+    resolution_target_minutes: Optional[int] = None
+    response_deadline: Optional[datetime] = None
+    resolution_deadline: Optional[datetime] = None
+    first_response_at: Optional[datetime] = None
+    resolved_at: Optional[datetime] = None
+    paused_at: Optional[datetime] = None
+    total_paused_seconds: int = 0
+    remaining_seconds: Optional[int] = None
+    wall_remaining_seconds: Optional[int] = None
+    response_remaining_seconds: Optional[int] = None
+    response_overrun_seconds: Optional[int] = None
+    response_elapsed_seconds: Optional[int] = None
+    response_elapsed_pct: Optional[float] = None
+    response_is_approaching_breach: bool = False
+    response_is_at_risk_urgent: bool = False
+    elapsed_seconds: Optional[int] = None
+    elapsed_pct: Optional[float] = None
+    overrun_seconds: Optional[int] = None
+    overrun_duration: Optional[str] = None
+    warning_threshold_pct: int = 25
+    warning_consumed_pct: int = 75
+    urgent_consumed_pct: int = 90
+    warning_threshold_is_default: bool = True
+    policy_source: str = "workspace"
+    project_sla_tier: Optional[str] = None
+    sla_cycle_version: int = 1
+    timezone: str = "UTC"
+    working_schedule: str = "24x7 Continuous Tier-1 Operations"
+    pause_on_hold: bool = True
+
+
 class TicketRead(TicketBase):
     id: str
     ticket_number: str
     project_id: str
+    project: Optional[TicketProjectSummary] = None
     task_id: Optional[str] = None
     task: Optional[TaskSummary] = None
+    rca_record: Optional[TicketRCASummary] = None
     version: Optional[int] = 0
     assignee_id: Optional[str] = None
     reporter_id: Optional[str] = None
@@ -840,6 +1045,24 @@ class TicketRead(TicketBase):
     breached_at: Optional[datetime] = None
     overrun_duration: Optional[str] = None
     overrun_seconds: Optional[int] = None
+    ack_status: str = "accepted"
+    assigned_at: Optional[datetime] = None
+    assigned_by: Optional[str] = None
+    ack_at: Optional[datetime] = None
+    decline_reason: Optional[str] = None
+    ack_overdue_notified_at: Optional[datetime] = None
+    assigner: Optional[UserRead] = None
+    is_overdue: bool = False
+    awaiting_seconds: int = 0
+    ack_limit_minutes: Optional[int] = None
+    can_verify_close: Optional[bool] = None
+    can_manage_ticket: Optional[bool] = None
+    response_deadline: Optional[datetime] = None
+    resolved_at: Optional[datetime] = None
+    paused_at: Optional[datetime] = None
+    total_paused_seconds: int = 0
+    sla_cycle_version: int = 1
+    sla_summary: Optional[SLATicketSummary] = None
 
 
 class TicketStats(BaseSchema):
@@ -899,6 +1122,22 @@ class DiscussionCommentRead(DiscussionCommentBase):
     attachments: List[TicketAttachmentRead] = Field(default_factory=list)
 
 
+class DiscussionCommentUpdate(BaseSchema):
+    content: str
+
+
+class ReactionUserSummary(BaseSchema):
+    id: str
+    full_name: str
+    avatar_url: Optional[str] = None
+
+
+class ReactionDetail(BaseSchema):
+    count: int = 0
+    user_reacted: bool = False
+    users: List[ReactionUserSummary] = Field(default_factory=list)
+
+
 class DiscussionBase(BaseSchema):
     title: str
     content: str
@@ -915,17 +1154,56 @@ class DiscussionCreate(BaseSchema):
     is_pinned: Optional[bool] = False
     reactions: Optional[str] = "{}"
     attachment_ids: Optional[List[str]] = None
+    send_notification: Optional[bool] = True
+
+
+class DiscussionUpdate(BaseSchema):
+    title: Optional[str] = None
+    content: Optional[str] = None
+    category: Optional[str] = None
+    is_pinned: Optional[bool] = None
+    is_resolved: Optional[bool] = None
 
 
 class DiscussionRead(DiscussionBase):
     id: str
     project_id: str
+    project_name: Optional[str] = None
+    project_visibility: Optional[str] = None
     author_id: str
     created_at: datetime
     updated_at: Optional[datetime] = None
     author: Optional[UserRead] = None
     comments: List[DiscussionCommentRead] = Field(default_factory=list)
+    comments_count: int = 0
     attachments: List[TicketAttachmentRead] = Field(default_factory=list)
+    tags: List[str] = Field(default_factory=list)
+    reaction_summary: Dict[str, ReactionDetail] = Field(default_factory=dict)
+
+
+class PinnedNoticeRead(BaseSchema):
+    id: str
+    title: str
+    category: str
+    project_id: str
+    project_name: Optional[str] = None
+    project_visibility: Optional[str] = None
+    author_name: Optional[str] = None
+    created_at: datetime
+    updated_at: Optional[datetime] = None
+
+
+class TopicCountRead(BaseSchema):
+    tag: str
+    count: int
+
+
+class DiscussionSummaryRead(BaseSchema):
+    total: int = 0
+    counts: Dict[str, int] = Field(default_factory=dict)
+    pinned_notices: List[PinnedNoticeRead] = Field(default_factory=list)
+    topics: List[TopicCountRead] = Field(default_factory=list)
+    trending_topics: List[TopicCountRead] = Field(default_factory=list)
 
 
 # --- Project Files Schemas ---
@@ -958,6 +1236,108 @@ class ProjectFileRead(ProjectFileBase):
     uploader_id: str
     created_at: datetime
     uploader: Optional[UserRead] = None
+    project: Optional[TicketProjectSummary] = None
+    is_external_link: bool = False
+
+    @model_validator(mode="after")
+    def compute_source_kind(self):
+        url = (self.file_url or "").strip().lower()
+        is_internal = (
+            not url
+            or "/api/v1/files/" in url
+            or url.startswith("/uploads/")
+            or "/uploads/" in url
+        )
+        self.is_external_link = (url.startswith("http://") or url.startswith("https://")) and not is_internal
+        return self
+
+
+class ProjectFileUpdate(BaseSchema):
+    is_pinned: Optional[bool] = None
+    linked_task_number: Optional[str] = None
+
+
+# --- Project Timeline, Sprint & Milestone Schemas ---
+class ProjectSprintRead(BaseSchema):
+    id: str
+    project_id: str
+    name: str
+    status: str = "active"
+    start_date: Optional[datetime] = None
+    end_date: Optional[datetime] = None
+    target_points: int = 0
+    completed_points: int = 0
+    progress_pct: int = 0
+    created_at: datetime
+
+
+class ProjectMilestoneCreate(BaseSchema):
+    title: str
+    description: Optional[str] = None
+    status: Optional[str] = "planned"
+    progress_pct: Optional[int] = Field(default=0, ge=0, le=100)
+    due_date: Optional[datetime] = None
+    owner_id: Optional[str] = None
+
+    @field_validator("title")
+    @classmethod
+    def validate_milestone_title(cls, v: str) -> str:
+        cleaned = (v or "").strip()
+        if not cleaned:
+            raise ValueError("Milestone title cannot be empty")
+        return cleaned
+
+
+class ProjectMilestoneUpdate(BaseSchema):
+    title: Optional[str] = None
+    description: Optional[str] = None
+    status: Optional[str] = None
+    progress_pct: Optional[int] = Field(default=None, ge=0, le=100)
+    due_date: Optional[datetime] = None
+    owner_id: Optional[str] = None
+
+
+class ProjectMilestoneRead(BaseSchema):
+    id: str
+    project_id: str
+    title: str
+    description: Optional[str] = None
+    status: str = "planned"
+    progress_pct: int = 0
+    due_date: Optional[datetime] = None
+    owner_id: Optional[str] = None
+    owner: Optional[UserRead] = None
+    created_at: datetime
+
+
+class TimelineTaskRead(BaseSchema):
+    id: str
+    task_number: str
+    title: str
+    description: Optional[str] = None
+    status: str = "todo"
+    priority: str = "medium"
+    task_type: str = "feature"
+    story_points: Optional[int] = None
+    due_date: Optional[datetime] = None
+    project_id: Optional[str] = None
+    assignee_id: Optional[str] = None
+    reporter_id: Optional[str] = None
+    created_at: datetime
+    updated_at: Optional[datetime] = None
+    assignee: Optional[UserRead] = None
+    reporter: Optional[UserRead] = None
+    tickets_count: int = 0
+    open_tickets_count: int = 0
+
+
+class ProjectTimelineResponse(BaseSchema):
+    project: ProjectRead
+    can_write: bool = False
+    sprints: List[ProjectSprintRead] = Field(default_factory=list)
+    milestones: List[ProjectMilestoneRead] = Field(default_factory=list)
+    tasks: List[TimelineTaskRead] = Field(default_factory=list)
+    tickets: List[TicketRead] = Field(default_factory=list)
 
 
 # --- Project Activity Schemas ---
@@ -1001,7 +1381,175 @@ class SLABase(BaseSchema):
 
 class SLARead(SLABase):
     id: str
+    is_default: bool = False
     created_at: datetime
+
+
+class SLAOverviewPolicyContext(BaseSchema):
+    configured: bool = False
+    working_schedule: str = "24x7 Continuous Tier-1 Operations"
+    timezone: str = "UTC"
+    pause_on_hold: bool = True
+    holidays_count: int = 0
+    warning_threshold_pct: int = 25
+    warning_consumed_pct: int = 75
+    urgent_consumed_pct: int = 90
+    warning_threshold_is_default: bool = True
+
+
+class SLAOverviewKPIs(BaseSchema):
+    total_tickets_in_scope: int = 0
+    total_sla_tracked: int = 0
+    untracked_tickets: int = 0
+    active_sla_tickets: int = 0
+    within_sla_count: int = 0
+    approaching_breach_count: int = 0
+    at_risk_urgent_count: int = 0
+    breached_count: int = 0
+    paused_count: int = 0
+    completed_count: int = 0
+    completed_within_sla_count: int = 0
+    completed_breached_count: int = 0
+    compliance_pct: Optional[float] = None
+    compliance_denominator: int = 0
+    response_sla_pct: Optional[float] = None
+    response_sla_denominator: int = 0
+    response_met_count: int = 0
+    resolution_sla_pct: Optional[float] = None
+    resolution_sla_denominator: int = 0
+    resolution_met_count: int = 0
+    avg_first_response_seconds: Optional[int] = None
+    avg_first_response_formatted: Optional[str] = None
+    avg_resolution_seconds: Optional[int] = None
+    avg_resolution_formatted: Optional[str] = None
+    overdue_count: int = 0
+
+
+class SLAStateBreakdownItem(BaseSchema):
+    key: str
+    label: str
+    count: int = 0
+    percentage: float = 0.0
+
+
+class SLASeverityBreakdownItem(BaseSchema):
+    severity: str
+    label: str
+    total_tracked: int = 0
+    within_sla: int = 0
+    approaching_breach: int = 0
+    breached: int = 0
+    paused: int = 0
+    completed_within_sla: int = 0
+    completed_breached: int = 0
+    response_met_pct: Optional[float] = None
+    resolution_met_pct: Optional[float] = None
+    compliance_pct: Optional[float] = None
+
+
+class SLAProjectBreakdownItem(BaseSchema):
+    project_id: str
+    project_name: str
+    project_key: str
+    sla_tier: Optional[str] = None
+    total_tracked: int = 0
+    active_tracked: int = 0
+    within_sla: int = 0
+    approaching_breach: int = 0
+    breached: int = 0
+    paused: int = 0
+    compliance_pct: Optional[float] = None
+
+
+class SLATrendPoint(BaseSchema):
+    date: str
+    label: str
+    total_tracked: int = 0
+    breached_count: int = 0
+    response_sla_pct: Optional[float] = None
+    resolution_sla_pct: Optional[float] = None
+
+
+class SLAOverviewTicketRow(BaseSchema):
+    id: str
+    ticket_number: str
+    title: str
+    severity: str
+    status: str
+    project_id: str
+    project_name: Optional[str] = None
+    project_key: Optional[str] = None
+    project_sla_tier: Optional[str] = None
+    assignee: Optional[UserRead] = None
+    created_at: datetime
+    deadline: Optional[datetime] = None
+    first_response_at: Optional[datetime] = None
+    sla_summary: SLATicketSummary
+
+
+class SLAFilterOptionProject(BaseSchema):
+    id: str
+    name: str
+    key: str
+    sla_tier: Optional[str] = None
+
+
+class SLAFilterOptionUser(BaseSchema):
+    id: str
+    full_name: str
+    email: Optional[str] = None
+
+
+class SLAOverviewResponse(BaseSchema):
+    synced_at: datetime
+    date_range: str = "30d"
+    policy: SLAOverviewPolicyContext
+    kpis: SLAOverviewKPIs
+    state_breakdown: List[SLAStateBreakdownItem] = Field(default_factory=list)
+    severity_breakdown: List[SLASeverityBreakdownItem] = Field(default_factory=list)
+    project_breakdown: List[SLAProjectBreakdownItem] = Field(default_factory=list)
+    trends: List[SLATrendPoint] = Field(default_factory=list)
+    tickets: List[SLAOverviewTicketRow] = Field(default_factory=list)
+    total_tickets: int = 0
+    page: int = 1
+    page_size: int = 15
+    total_pages: int = 1
+    filter_projects: List[SLAFilterOptionProject] = Field(default_factory=list)
+    filter_assignees: List[SLAFilterOptionUser] = Field(default_factory=list)
+
+
+class SLAAlertItem(BaseSchema):
+    id: str
+    alert_type: str  # sla_breach | sla_warning
+    milestone: str = "resolution"  # response | resolution
+    alert_level: str = "warning"  # warning | urgent | breach
+    ticket_id: str
+    ticket_number: str
+    title: str
+    severity: str
+    status: str
+    project_id: str
+    project_name: Optional[str] = None
+    project_key: Optional[str] = None
+    assignee_id: Optional[str] = None
+    assignee_name: Optional[str] = None
+    assignee_avatar_url: Optional[str] = None
+    deadline: Optional[datetime] = None
+    remaining_seconds: Optional[int] = None
+    overrun_seconds: Optional[int] = None
+    overrun_duration: Optional[str] = None
+    elapsed_pct: Optional[float] = None
+    message: str
+    target_route: str
+    sla_summary: SLATicketSummary
+
+
+class SLAAlertsResponse(BaseSchema):
+    synced_at: datetime
+    breach_count: int = 0
+    warning_count: int = 0
+    active_monitored_count: int = 0
+    alerts: List[SLAAlertItem] = Field(default_factory=list)
 
 
 # --- Batch 05: Reports & Analytics Schemas (Screen 01) ---
