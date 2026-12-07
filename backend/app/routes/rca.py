@@ -35,6 +35,7 @@ from backend.app.routes.notifications import (
     create_in_app_notifications,
 )
 from backend.app.services.membership_auth import normalize_org_role
+from backend.app.services.ticket_ack import ensure_ticket_acknowledged_for_mutation
 from backend.app.services.project_auth import (
     accessible_project_filter,
     broadcast_project_ws,
@@ -1016,6 +1017,7 @@ async def submit_ticket_rca(
     if not ticket or not await is_project_accessible(db, ticket.project, current_user):
         raise HTTPException(status_code=404, detail="Ticket not found")
     await ensure_project_write_access(db, ticket.project, current_user, action_label="submit or update RCA")
+    ensure_ticket_acknowledged_for_mutation(ticket, current_user, action_label="update ticket RCA")
 
     existing_rca_res = await db.execute(
         select(RCARecord).where(
@@ -1164,6 +1166,7 @@ async def create_rca_record(
     if not ticket or not await is_project_accessible(db, ticket.project, current_user):
         raise HTTPException(status_code=404, detail="Referenced ticket not found in your organization")
     await ensure_project_write_access(db, ticket.project, current_user, action_label="create RCA records")
+    ensure_ticket_acknowledged_for_mutation(ticket, current_user, action_label="create an RCA record")
 
     existing_rca = await db.execute(select(RCARecord).where(RCARecord.ticket_id == payload.ticket_id))
     if existing_rca.scalars().first():
@@ -1286,6 +1289,7 @@ async def update_rca_record(
     """Update a draft RCA record without creating a submitted version. Under-review, approved, and closed records cannot be edited."""
     rca = await _fetch_authorized_rca_or_404(db, rca_id, current_user, for_update=True)
     await ensure_project_write_access(db, rca.ticket.project, current_user, action_label="update RCA records")
+    ensure_ticket_acknowledged_for_mutation(rca.ticket, current_user, action_label="update RCA records")
 
     is_leader = await has_project_role_or_org_role(
         db,
@@ -1389,6 +1393,7 @@ async def submit_rca_record(
     """Transition a complete draft RCA to under_review, creating an immutable sequential RCAVersion snapshot."""
     rca = await _fetch_authorized_rca_or_404(db, rca_id, current_user, for_update=True)
     await ensure_project_write_access(db, rca.ticket.project, current_user, action_label="submit RCA records")
+    ensure_ticket_acknowledged_for_mutation(rca.ticket, current_user, action_label="submit RCA records")
 
     is_leader = await has_project_role_or_org_role(
         db,
@@ -1589,6 +1594,7 @@ async def return_rca_to_draft(
     """
     rca = await _fetch_authorized_rca_or_404(db, rca_id, current_user, for_update=True)
     await ensure_project_write_access(db, rca.ticket.project, current_user, action_label="return RCA to draft")
+    ensure_ticket_acknowledged_for_mutation(rca.ticket, current_user, action_label="return RCA to draft")
 
     if not await has_project_role_or_org_role(
         db,
@@ -1740,6 +1746,7 @@ async def approve_rca_record(
 ):
     """Sign off and approve an under-review RCA version (Requires Lead, Manager, Admin, or Owner; never Viewers)."""
     rca = await _fetch_authorized_rca_or_404(db, rca_id, current_user, for_update=True)
+    ensure_ticket_acknowledged_for_mutation(rca.ticket, current_user, action_label="approve RCA records")
 
     if not await has_project_role_or_org_role(
         db,
@@ -1903,6 +1910,7 @@ async def close_rca_record(
 ):
     """Archive/close an approved RCA record while preserving its approved version (Requires Lead, Manager, Admin, or Owner; never Viewers)."""
     rca = await _fetch_authorized_rca_or_404(db, rca_id, current_user, for_update=True)
+    ensure_ticket_acknowledged_for_mutation(rca.ticket, current_user, action_label="close RCA records")
 
     if not await has_project_role_or_org_role(
         db,

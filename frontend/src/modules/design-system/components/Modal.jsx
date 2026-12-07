@@ -33,6 +33,7 @@ export const Modal = ({
   unsavedChangesPrompt = 'You have unsaved changes. Are you sure you want to discard them?',
   triggerRef: triggerRefProp,
   className = '',
+  overlayClassName = '',
 }) => {
   const modalRef = useRef(null);
   const triggerRef = useRef(null);
@@ -137,7 +138,7 @@ export const Modal = ({
       role="dialog"
       aria-modal="true"
       aria-labelledby={title ? titleId : undefined}
-      className="fixed inset-0 z-[100] flex items-center justify-center p-2 sm:p-4 md:p-6"
+      className={`fixed inset-0 z-[100] flex items-center justify-center p-2 sm:p-4 md:p-6 ${overlayClassName}`}
     >
       {/* Fixed Backdrop Overlay */}
       <div

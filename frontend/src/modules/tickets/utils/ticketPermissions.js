@@ -374,58 +374,59 @@ export function getValidStatusTransitions(
         icon: 'check_circle',
         requiresReason: false,
       });
-    }
-    if (isAssignee) {
-      transitions.push({
-        key: 'on_hold',
-        action: 'hold',
-        targetStatus: 'on_hold',
-        label: 'On Hold',
-        actionLabel: 'Put on Hold',
-        subtitle: 'Temporarily blocked / pause SLA',
-        dotClass: 'bg-status-on-hold',
-        badgeTextClass: 'text-status-on-hold',
-        selectedBgClass: 'bg-status-on-hold/10',
-        buttonClass: 'bg-status-on-hold hover:opacity-95 text-on-primary',
-        icon: 'pause_circle',
-        requiresReason: true,
-        minReasonLen: 3,
-        maxReasonLen: 500,
-      });
-      transitions.push({
-        key: 'passed',
-        action: 'pass',
-        targetStatus: 'passed',
-        label: 'Pass to Colleague',
-        actionLabel: 'Pass Ticket',
-        subtitle: 'Hand over with context note',
-        dotClass: 'bg-purple-500',
-        badgeTextClass: 'text-purple-600 dark:text-purple-400',
-        selectedBgClass: 'bg-purple-500/10',
-        buttonClass: 'bg-btn-primary hover:bg-primary-hover text-on-primary',
-        icon: 'forward',
-        requiresTargetUser: true,
-        requiresMessage: true,
-        minMessageLen: 10,
-        maxMessageLen: 1000,
-      });
-    }
-    if (canVerifyOrClose && isVerifyCloseEligible && closeEnabled) {
-      transitions.push({
-        key: 'closed',
-        action: 'close',
-        targetStatus: 'closed',
-        label: 'Closed (Verify & Close)',
-        actionLabel: 'Verify & Close',
-        subtitle: 'Confirm fix & finalize SLA',
-        dotClass: 'bg-status-closed',
-        badgeTextClass: 'text-status-resolved',
-        selectedBgClass: 'bg-status-resolved/10',
-        buttonClass: 'bg-emerald-600 hover:bg-emerald-700 text-white',
-        icon: 'verified',
-        isVerifyClose: true,
-        requiresReason: false,
-      });
+    } else {
+      if (isAssignee) {
+        transitions.push({
+          key: 'on_hold',
+          action: 'hold',
+          targetStatus: 'on_hold',
+          label: 'On Hold',
+          actionLabel: 'Put on Hold',
+          subtitle: 'Temporarily blocked / pause SLA',
+          dotClass: 'bg-status-on-hold',
+          badgeTextClass: 'text-status-on-hold',
+          selectedBgClass: 'bg-status-on-hold/10',
+          buttonClass: 'bg-status-on-hold hover:opacity-95 text-on-primary',
+          icon: 'pause_circle',
+          requiresReason: true,
+          minReasonLen: 3,
+          maxReasonLen: 500,
+        });
+        transitions.push({
+          key: 'passed',
+          action: 'pass',
+          targetStatus: 'passed',
+          label: 'Pass to Colleague',
+          actionLabel: 'Pass Ticket',
+          subtitle: 'Hand over with context note',
+          dotClass: 'bg-purple-500',
+          badgeTextClass: 'text-purple-600 dark:text-purple-400',
+          selectedBgClass: 'bg-purple-500/10',
+          buttonClass: 'bg-btn-primary hover:bg-primary-hover text-on-primary',
+          icon: 'forward',
+          requiresTargetUser: true,
+          requiresMessage: true,
+          minMessageLen: 10,
+          maxMessageLen: 1000,
+        });
+      }
+      if (canVerifyOrClose && isVerifyCloseEligible && closeEnabled) {
+        transitions.push({
+          key: 'closed',
+          action: 'close',
+          targetStatus: 'closed',
+          label: 'Closed (Verify & Close)',
+          actionLabel: 'Verify & Close',
+          subtitle: 'Confirm fix & finalize SLA',
+          dotClass: 'bg-status-closed',
+          badgeTextClass: 'text-status-resolved',
+          selectedBgClass: 'bg-status-resolved/10',
+          buttonClass: 'bg-emerald-600 hover:bg-emerald-700 text-white',
+          icon: 'verified',
+          isVerifyClose: true,
+          requiresReason: false,
+        });
+      }
     }
   } else if (currentStatus === 'passed') {
     if (recipientFlag && ackStatus !== 'declined') {
@@ -462,7 +463,7 @@ export function getValidStatusTransitions(
         maxReasonLen: 300,
       });
     }
-    if (canVerifyOrClose && isVerifyCloseEligible && closeEnabled) {
+    if (canVerifyOrClose && isVerifyCloseEligible && closeEnabled && !(ackStatus === 'pending' && isAssignee)) {
       transitions.push({
         key: 'closed',
         action: 'close',
@@ -480,7 +481,22 @@ export function getValidStatusTransitions(
       });
     }
   } else if (currentStatus === 'on_hold') {
-    if (isAssignee) {
+    if (ackStatus === 'pending' && isAssignee) {
+      transitions.push({
+        key: 'acknowledge',
+        action: 'accept',
+        targetStatus: 'on_hold',
+        label: 'Acknowledge Assignment',
+        actionLabel: 'Acknowledge Ticket',
+        subtitle: 'Confirm receipt before resuming',
+        dotClass: 'bg-status-resolved',
+        badgeTextClass: 'text-status-resolved',
+        selectedBgClass: 'bg-status-resolved/10',
+        buttonClass: 'bg-status-resolved hover:opacity-95 text-on-primary',
+        icon: 'check_circle',
+        requiresReason: false,
+      });
+    } else if (isAssignee) {
       transitions.push({
         key: 'wip',
         action: 'resume',

@@ -123,6 +123,20 @@ apiClient.interceptors.response.use(
       error.retryAfter = retryAfter;
     }
 
+    if (
+      status === 409 &&
+      errorCode === 'TICKET_ACKNOWLEDGMENT_REQUIRED' &&
+      typeof window !== 'undefined'
+    ) {
+      const ackTicketId =
+        data?.detail?.ticket_id || data?.error?.ticket_id || null;
+      window.dispatchEvent(
+        new CustomEvent('mandatory-ack-revalidate', {
+          detail: { code: errorCode, ticketId: ackTicketId },
+        })
+      );
+    }
+
     // Clear cached workspace data and notify AuthContext + WebSockets when membership/org access is revoked
     if (status === 403 && MEMBERSHIP_REVOCATION_CODES.has(errorCode)) {
       const activeOrgs =
