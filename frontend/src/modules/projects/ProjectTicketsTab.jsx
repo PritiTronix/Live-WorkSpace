@@ -3,6 +3,7 @@ import { useParams, useOutletContext, useNavigate, Link } from 'react-router-dom
 import ticketsService from '../../services/ticketsService';
 import CreateTicketModal from '../tickets/components/CreateTicketModal';
 import Avatar from '../../components/common/Avatar';
+import { SlaTimerPill, useSlaClock, formatTimestampInTz } from '../sla';
 
 const SEVERITY_COLORS = {
   blocker: 'bg-severity-blocker/15 text-severity-blocker border-severity-blocker/30',
@@ -34,6 +35,7 @@ export const ProjectTicketsTab = () => {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
   const [showCreateModal, setShowCreateModal] = useState(false);
+  const slaNowMs = useSlaClock(tickets.length > 0, 1000);
 
   // Filter states
   const [search, setSearch] = useState('');
@@ -176,7 +178,7 @@ export const ProjectTicketsTab = () => {
                   <th className="py-3 px-4">Severity</th>
                   <th className="py-3 px-4">Status</th>
                   <th className="py-3 px-4">Assignee</th>
-                  <th className="py-3 px-4">Deadline</th>
+                  <th className="py-3 px-4">SLA / Deadline</th>
                   <th className="py-3 px-4 text-right">Actions</th>
                 </tr>
               </thead>
@@ -236,15 +238,19 @@ export const ProjectTicketsTab = () => {
                         <span className="font-body-sm text-body-sm text-text-muted italic">Unassigned</span>
                       )}
                     </td>
-                    <td className="py-3.5 px-4 font-body-sm text-body-sm text-text-secondary whitespace-nowrap">
-                      {ticket.deadline
-                        ? new Date(ticket.deadline).toLocaleDateString(undefined, {
-                            month: 'short',
-                            day: 'numeric',
-                            hour: '2-digit',
-                            minute: '2-digit',
-                          })
-                        : '—'}
+                    <td className="py-3.5 px-4 whitespace-nowrap">
+                      <div className="flex flex-col gap-1 items-start">
+                        <SlaTimerPill ticket={ticket} nowMs={slaNowMs} />
+                        {(ticket.sla_summary?.resolution_deadline || ticket.deadline) && (
+                          <span className="font-mono text-[11px] text-text-muted">
+                            {formatTimestampInTz(
+                              ticket.sla_summary?.resolution_deadline || ticket.deadline,
+                              ticket.sla_summary?.timezone || 'UTC',
+                              { includeDate: true }
+                            )}
+                          </span>
+                        )}
+                      </div>
                     </td>
                     <td className="py-3.5 px-4 text-right">
                       <button

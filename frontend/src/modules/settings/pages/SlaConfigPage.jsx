@@ -131,6 +131,11 @@ const createDefaultSlaPolicy = () => ({
     { id: 'h-4', name: 'Christmas Day', date: '2026-12-25' }
   ],
   pause_on_hold: true,
+  thresholds: {
+    warning_consumed_pct: 75,
+    urgent_consumed_pct: 90,
+    breach_consumed_pct: 100
+  },
   targets: {
     blocker: {
       response_value: 15,
@@ -410,8 +415,17 @@ export const SlaConfigPage = ({ initialTab = 'sla' }) => {
             setInitialSlaForm(null);
           } else {
             setIsConfigured(true);
-            setSlaForm(val);
-            setInitialSlaForm(val);
+            const normalizedCfg = {
+              ...val,
+              thresholds: {
+                warning_consumed_pct: val.thresholds?.warning_consumed_pct ?? 75,
+                urgent_consumed_pct: val.thresholds?.urgent_consumed_pct ?? 90,
+                breach_consumed_pct: 100,
+                ...(val.thresholds || {}),
+              },
+            };
+            setSlaForm(normalizedCfg);
+            setInitialSlaForm(normalizedCfg);
           }
         } else {
           setIsConfigured(false);
@@ -602,6 +616,19 @@ export const SlaConfigPage = ({ initialTab = 'sla' }) => {
         errors.push(`${sev.name}: Response target cannot exceed resolution target.`);
       }
     });
+    if (slaForm.thresholds) {
+      const warnPct = Number(slaForm.thresholds.warning_consumed_pct ?? 75);
+      const urgPct = Number(slaForm.thresholds.urgent_consumed_pct ?? 90);
+      if (!Number.isInteger(warnPct) || warnPct < 1 || warnPct > 98) {
+        errors.push('Warning threshold must be a whole percentage between 1% and 98%.');
+      }
+      if (!Number.isInteger(urgPct) || urgPct < 2 || urgPct > 99) {
+        errors.push('Urgent threshold must be a whole percentage between 2% and 99%.');
+      }
+      if (Number.isFinite(warnPct) && Number.isFinite(urgPct) && warnPct >= urgPct) {
+        errors.push('Warning threshold (%) must be strictly less than Urgent threshold (%).');
+      }
+    }
     return errors;
   }, [slaForm]);
 
@@ -1506,6 +1533,88 @@ export const SlaConfigPage = ({ initialTab = 'sla' }) => {
                 )}
               </div>
 
+              {/* Warning, Urgent & Breach Percentage Thresholds */}
+              <div className="bg-[#F9F9FB] dark:bg-[#141529] rounded-xl p-5 border border-[#E5E5EF] dark:border-[#2e2f41] space-y-4">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                  <div>
+                    <h4 className="text-sm font-bold text-[#141529] dark:text-white">
+                      SLA Consumed Time Thresholds
+                    </h4>
+                    <p className="text-xs text-[#5C5C70] dark:text-[#a0a0b8]">
+                      Applies independently to effective working time for both Response and Resolution timers.
+                    </p>
+                  </div>
+                  <span className="px-2.5 py-1 rounded bg-white dark:bg-[#1a1b32] text-[#6040F0] font-mono text-xs font-semibold border border-[#E5E5EF] dark:border-[#2e2f41]">
+                    Breach fixed at 100% consumed
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                  <div className="bg-white dark:bg-[#1a1b32] p-4 rounded-xl border border-[#E5E5EF] dark:border-[#2e2f41] space-y-1.5">
+                    <label className="text-xs font-bold uppercase tracking-wider text-amber-700 dark:text-amber-300 block">
+                      Warning Trigger (% Consumed)
+                    </label>
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="number"
+                        min="1"
+                        max="98"
+                        disabled={!canEdit}
+                        value={slaForm.thresholds?.warning_consumed_pct ?? 75}
+                        onChange={(e) => {
+                          const v = parseInt(e.target.value, 10);
+                          setSlaForm((prev) => ({
+                            ...prev,
+                            thresholds: {
+                              ...(prev?.thresholds || { urgent_consumed_pct: 90, breach_consumed_pct: 100 }),
+                              warning_consumed_pct: Number.isNaN(v) ? '' : v,
+                            },
+                          }));
+                        }}
+                        className="w-24 px-3 py-1.5 rounded-lg bg-[#F9F9FB] dark:bg-[#141529] border border-[#E5E5EF] dark:border-[#2e2f41] text-sm font-mono font-bold text-[#141529] dark:text-white"
+                      />
+                      <span className="text-xs text-[#5C5C70] dark:text-[#a0a0b8]">% consumed (default 75%)</span>
+                    </div>
+                  </div>
+
+                  <div className="bg-white dark:bg-[#1a1b32] p-4 rounded-xl border border-[#E5E5EF] dark:border-[#2e2f41] space-y-1.5">
+                    <label className="text-xs font-bold uppercase tracking-wider text-orange-700 dark:text-orange-300 block">
+                      Urgent Trigger (% Consumed)
+                    </label>
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="number"
+                        min="2"
+                        max="99"
+                        disabled={!canEdit}
+                        value={slaForm.thresholds?.urgent_consumed_pct ?? 90}
+                        onChange={(e) => {
+                          const v = parseInt(e.target.value, 10);
+                          setSlaForm((prev) => ({
+                            ...prev,
+                            thresholds: {
+                              ...(prev?.thresholds || { warning_consumed_pct: 75, breach_consumed_pct: 100 }),
+                              urgent_consumed_pct: Number.isNaN(v) ? '' : v,
+                            },
+                          }));
+                        }}
+                        className="w-24 px-3 py-1.5 rounded-lg bg-[#F9F9FB] dark:bg-[#141529] border border-[#E5E5EF] dark:border-[#2e2f41] text-sm font-mono font-bold text-[#141529] dark:text-white"
+                      />
+                      <span className="text-xs text-[#5C5C70] dark:text-[#a0a0b8]">% consumed (default 90%)</span>
+                    </div>
+                  </div>
+
+                  <div className="bg-white dark:bg-[#1a1b32] p-4 rounded-xl border border-[#E5E5EF] dark:border-[#2e2f41] space-y-1.5">
+                    <span className="text-xs font-bold uppercase tracking-wider text-rose-700 dark:text-rose-300 block">
+                      Breach Trigger (% Consumed)
+                    </span>
+                    <div className="text-sm font-mono font-bold text-[#141529] dark:text-white pt-1">
+                      100% <span className="text-xs font-normal text-[#9C9CA9]">(deadline exceeded)</span>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
               {/* Dynamic SLA Target Preview Matrix Table */}
               <div className="bg-[#F9F9FB] dark:bg-[#141529] rounded-xl p-5 border border-[#E5E5EF] dark:border-[#2e2f41] flex flex-col space-y-3">
                 <div className="flex items-center justify-between">
@@ -1516,7 +1625,7 @@ export const SlaConfigPage = ({ initialTab = 'sla' }) => {
                         SLA Target Preview Matrix (Live Simulation)
                       </h4>
                       <p className="text-xs text-[#5C5C70] dark:text-[#a0a0b8]">
-                        Simulated calculation of deadlines and 80% escalation threshold from current time and saved targets in timezone: {slaForm.timezone}.
+                        Simulated calculation of deadlines and {slaForm.thresholds?.warning_consumed_pct ?? 75}% warning threshold from current time and saved targets in timezone: {slaForm.timezone}.
                       </p>
                     </div>
                   </div>
@@ -1535,7 +1644,7 @@ export const SlaConfigPage = ({ initialTab = 'sla' }) => {
                         <th className="px-4 py-3">Severity Level</th>
                         <th className="px-4 py-3">Contract Response Deadline</th>
                         <th className="px-4 py-3">Contract Resolution Deadline</th>
-                        <th className="px-4 py-3">Escalation Threshold (80%)</th>
+                        <th className="px-4 py-3">Warning Threshold ({slaForm.thresholds?.warning_consumed_pct ?? 75}%)</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-[#E5E5EF] dark:divide-[#2e2f41] text-[#141529] dark:text-[#eeecff]">
@@ -1548,7 +1657,8 @@ export const SlaConfigPage = ({ initialTab = 'sla' }) => {
                         };
                         const respMins = toMinutes(target.response_value, target.response_unit);
                         const resMins = toMinutes(target.resolution_value, target.resolution_unit);
-                        const thresholdMins = Math.max(1, Math.round(respMins * 0.8));
+                        const warnRatio = Math.min(0.99, Math.max(0.01, Number(slaForm.thresholds?.warning_consumed_pct ?? 75) / 100));
+                        const thresholdMins = Math.max(1, Math.round(respMins * warnRatio));
 
                         const now = Date.now();
                         const respDeadline = new Date(now + respMins * 60 * 1000);

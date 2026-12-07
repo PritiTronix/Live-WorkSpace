@@ -546,12 +546,42 @@ class ProjectUpdate(BaseSchema):
 class ProjectRead(ProjectBase):
     id: str
     organization_id: str
+    sla_policy_mode: str = "inherit_workspace"
     created_at: datetime
     updated_at: Optional[datetime] = None
     lead: Optional[UserRead] = None
     members: List[ProjectMemberRead] = []
     invitations: List[ProjectInvitationRead] = []
     metrics: Optional[ProjectMetrics] = None
+
+    @field_validator("sla_policy_mode", mode="before")
+    @classmethod
+    def coerce_sla_policy_mode(cls, v: Optional[str]) -> str:
+        return v or "inherit_workspace"
+
+
+class ProjectSLAPolicyUpdate(BaseSchema):
+    sla_policy_mode: str = "inherit_workspace"  # inherit_workspace | project_specific
+    working_schedule: Optional[str] = None
+    timezone: Optional[str] = None
+    holidays: Optional[List[Any]] = None
+    pause_on_hold: Optional[bool] = None
+    targets: Optional[Dict[str, Any]] = None
+    thresholds: Optional[Dict[str, Any]] = None
+
+
+class ProjectSLAPolicyRead(BaseSchema):
+    project_id: str
+    organization_id: str
+    sla_policy_mode: str = "inherit_workspace"
+    effective_policy_source: str = "workspace"  # workspace | project
+    has_custom_policy: bool = False
+    can_manage: bool = False
+    project_policy: Optional[Dict[str, Any]] = None
+    workspace_policy: Dict[str, Any] = Field(default_factory=dict)
+    effective_policy: Dict[str, Any] = Field(default_factory=dict)
+    updated_at: Optional[datetime] = None
+    updated_by_id: Optional[str] = None
 
 
 # --- Ticket & Task Schemas ---
@@ -911,6 +941,52 @@ class TicketHandoffRead(BaseSchema):
     attachments: List[TicketAttachmentRead] = Field(default_factory=list)
 
 
+class SLATicketSummary(BaseSchema):
+    policy_configured: bool = False
+    state: str = "sla_not_configured"
+    is_active: bool = False
+    is_within_sla: bool = False
+    is_approaching_breach: bool = False
+    is_at_risk_urgent: bool = False
+    is_breached: bool = False
+    is_paused: bool = False
+    response_completed: bool = False
+    resolution_completed: bool = False
+    response_status: str = "sla_not_configured"
+    response_met: Optional[bool] = None
+    resolution_met: Optional[bool] = None
+    response_target_minutes: Optional[int] = None
+    resolution_target_minutes: Optional[int] = None
+    response_deadline: Optional[datetime] = None
+    resolution_deadline: Optional[datetime] = None
+    first_response_at: Optional[datetime] = None
+    resolved_at: Optional[datetime] = None
+    paused_at: Optional[datetime] = None
+    total_paused_seconds: int = 0
+    remaining_seconds: Optional[int] = None
+    wall_remaining_seconds: Optional[int] = None
+    response_remaining_seconds: Optional[int] = None
+    response_overrun_seconds: Optional[int] = None
+    response_elapsed_seconds: Optional[int] = None
+    response_elapsed_pct: Optional[float] = None
+    response_is_approaching_breach: bool = False
+    response_is_at_risk_urgent: bool = False
+    elapsed_seconds: Optional[int] = None
+    elapsed_pct: Optional[float] = None
+    overrun_seconds: Optional[int] = None
+    overrun_duration: Optional[str] = None
+    warning_threshold_pct: int = 25
+    warning_consumed_pct: int = 75
+    urgent_consumed_pct: int = 90
+    warning_threshold_is_default: bool = True
+    policy_source: str = "workspace"
+    project_sla_tier: Optional[str] = None
+    sla_cycle_version: int = 1
+    timezone: str = "UTC"
+    working_schedule: str = "24x7 Continuous Tier-1 Operations"
+    pause_on_hold: bool = True
+
+
 class TicketRead(TicketBase):
     id: str
     ticket_number: str
@@ -946,6 +1022,12 @@ class TicketRead(TicketBase):
     ack_limit_minutes: Optional[int] = None
     can_verify_close: Optional[bool] = None
     can_manage_ticket: Optional[bool] = None
+    response_deadline: Optional[datetime] = None
+    resolved_at: Optional[datetime] = None
+    paused_at: Optional[datetime] = None
+    total_paused_seconds: int = 0
+    sla_cycle_version: int = 1
+    sla_summary: Optional[SLATicketSummary] = None
 
 
 class TicketStats(BaseSchema):
@@ -1162,7 +1244,175 @@ class SLABase(BaseSchema):
 
 class SLARead(SLABase):
     id: str
+    is_default: bool = False
     created_at: datetime
+
+
+class SLAOverviewPolicyContext(BaseSchema):
+    configured: bool = False
+    working_schedule: str = "24x7 Continuous Tier-1 Operations"
+    timezone: str = "UTC"
+    pause_on_hold: bool = True
+    holidays_count: int = 0
+    warning_threshold_pct: int = 25
+    warning_consumed_pct: int = 75
+    urgent_consumed_pct: int = 90
+    warning_threshold_is_default: bool = True
+
+
+class SLAOverviewKPIs(BaseSchema):
+    total_tickets_in_scope: int = 0
+    total_sla_tracked: int = 0
+    untracked_tickets: int = 0
+    active_sla_tickets: int = 0
+    within_sla_count: int = 0
+    approaching_breach_count: int = 0
+    at_risk_urgent_count: int = 0
+    breached_count: int = 0
+    paused_count: int = 0
+    completed_count: int = 0
+    completed_within_sla_count: int = 0
+    completed_breached_count: int = 0
+    compliance_pct: Optional[float] = None
+    compliance_denominator: int = 0
+    response_sla_pct: Optional[float] = None
+    response_sla_denominator: int = 0
+    response_met_count: int = 0
+    resolution_sla_pct: Optional[float] = None
+    resolution_sla_denominator: int = 0
+    resolution_met_count: int = 0
+    avg_first_response_seconds: Optional[int] = None
+    avg_first_response_formatted: Optional[str] = None
+    avg_resolution_seconds: Optional[int] = None
+    avg_resolution_formatted: Optional[str] = None
+    overdue_count: int = 0
+
+
+class SLAStateBreakdownItem(BaseSchema):
+    key: str
+    label: str
+    count: int = 0
+    percentage: float = 0.0
+
+
+class SLASeverityBreakdownItem(BaseSchema):
+    severity: str
+    label: str
+    total_tracked: int = 0
+    within_sla: int = 0
+    approaching_breach: int = 0
+    breached: int = 0
+    paused: int = 0
+    completed_within_sla: int = 0
+    completed_breached: int = 0
+    response_met_pct: Optional[float] = None
+    resolution_met_pct: Optional[float] = None
+    compliance_pct: Optional[float] = None
+
+
+class SLAProjectBreakdownItem(BaseSchema):
+    project_id: str
+    project_name: str
+    project_key: str
+    sla_tier: Optional[str] = None
+    total_tracked: int = 0
+    active_tracked: int = 0
+    within_sla: int = 0
+    approaching_breach: int = 0
+    breached: int = 0
+    paused: int = 0
+    compliance_pct: Optional[float] = None
+
+
+class SLATrendPoint(BaseSchema):
+    date: str
+    label: str
+    total_tracked: int = 0
+    breached_count: int = 0
+    response_sla_pct: Optional[float] = None
+    resolution_sla_pct: Optional[float] = None
+
+
+class SLAOverviewTicketRow(BaseSchema):
+    id: str
+    ticket_number: str
+    title: str
+    severity: str
+    status: str
+    project_id: str
+    project_name: Optional[str] = None
+    project_key: Optional[str] = None
+    project_sla_tier: Optional[str] = None
+    assignee: Optional[UserRead] = None
+    created_at: datetime
+    deadline: Optional[datetime] = None
+    first_response_at: Optional[datetime] = None
+    sla_summary: SLATicketSummary
+
+
+class SLAFilterOptionProject(BaseSchema):
+    id: str
+    name: str
+    key: str
+    sla_tier: Optional[str] = None
+
+
+class SLAFilterOptionUser(BaseSchema):
+    id: str
+    full_name: str
+    email: Optional[str] = None
+
+
+class SLAOverviewResponse(BaseSchema):
+    synced_at: datetime
+    date_range: str = "30d"
+    policy: SLAOverviewPolicyContext
+    kpis: SLAOverviewKPIs
+    state_breakdown: List[SLAStateBreakdownItem] = Field(default_factory=list)
+    severity_breakdown: List[SLASeverityBreakdownItem] = Field(default_factory=list)
+    project_breakdown: List[SLAProjectBreakdownItem] = Field(default_factory=list)
+    trends: List[SLATrendPoint] = Field(default_factory=list)
+    tickets: List[SLAOverviewTicketRow] = Field(default_factory=list)
+    total_tickets: int = 0
+    page: int = 1
+    page_size: int = 15
+    total_pages: int = 1
+    filter_projects: List[SLAFilterOptionProject] = Field(default_factory=list)
+    filter_assignees: List[SLAFilterOptionUser] = Field(default_factory=list)
+
+
+class SLAAlertItem(BaseSchema):
+    id: str
+    alert_type: str  # sla_breach | sla_warning
+    milestone: str = "resolution"  # response | resolution
+    alert_level: str = "warning"  # warning | urgent | breach
+    ticket_id: str
+    ticket_number: str
+    title: str
+    severity: str
+    status: str
+    project_id: str
+    project_name: Optional[str] = None
+    project_key: Optional[str] = None
+    assignee_id: Optional[str] = None
+    assignee_name: Optional[str] = None
+    assignee_avatar_url: Optional[str] = None
+    deadline: Optional[datetime] = None
+    remaining_seconds: Optional[int] = None
+    overrun_seconds: Optional[int] = None
+    overrun_duration: Optional[str] = None
+    elapsed_pct: Optional[float] = None
+    message: str
+    target_route: str
+    sla_summary: SLATicketSummary
+
+
+class SLAAlertsResponse(BaseSchema):
+    synced_at: datetime
+    breach_count: int = 0
+    warning_count: int = 0
+    active_monitored_count: int = 0
+    alerts: List[SLAAlertItem] = Field(default_factory=list)
 
 
 # --- Batch 05: Reports & Analytics Schemas (Screen 01) ---

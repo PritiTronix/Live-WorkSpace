@@ -35,9 +35,14 @@ from reportlab.pdfgen import canvas
 
 from backend.app.database import get_db
 from backend.app.dependencies import get_current_active_user
-from backend.app.models import Project, ProjectMember, Task, Ticket, ProjectActivity, User, Organization, Membership
+from backend.app.models import Project, ProjectMember, Task, Ticket, ProjectActivity, User, Organization, Membership, WorkspaceSetting
 from backend.app.enums import OPEN_TICKET_STATUSES
-from backend.app.services.sla import is_active_sla_breach
+from backend.app.services.sla import (
+    calculate_working_seconds_between,
+    compute_ticket_sla_details,
+    is_active_sla_breach,
+    resolve_effective_sla_policy,
+)
 from backend.app.services.metrics import (
     get_my_tasks_count,
     get_my_tasks_stats,
@@ -404,6 +409,10 @@ async def get_dashboard_metrics(
     # 3. Load filtered tickets scoped to accessible projects in organization
     tickets_q = (
         select(Ticket)
+        .options(
+            selectinload(Ticket.activities),
+            selectinload(Ticket.project).selectinload(Project.sla_policy),
+        )
         .join(Ticket.project)
         .where(
             Project.organization_id == org_id,
@@ -456,8 +465,16 @@ async def get_dashboard_metrics(
             active_project_ids.add(tk.project_id)
     active_teams_count = len(active_project_ids) if active_project_ids else (1 if work_in_progress > 0 else 0)
 
-    # SLA calculations from centralized active breach definition
-    breached_count = sum(1 for t in tickets if is_active_sla_breach(t, now))
+    ws_res = await db.execute(
+        select(WorkspaceSetting).where(WorkspaceSetting.organization_id == org_id)
+    )
+    ws_setting = ws_res.scalars().first()
+    policy = resolve_effective_sla_policy(ws_setting.sla_config if ws_setting else None, ws_setting)
+
+    # SLA calculations from centralized active breach definition & pause rules
+    breached_count = sum(
+        1 for t in tickets if is_active_sla_breach(t, now, pause_on_hold=policy.pause_on_hold)
+    )
     tickets_with_timers = [t for t in tickets if t.deadline is not None]
     total_timers = len(tickets_with_timers)
     if total_timers > 0:
@@ -642,6 +659,10 @@ async def get_sla_performance(
 
     tickets_q = (
         select(Ticket)
+        .options(
+            selectinload(Ticket.activities),
+            selectinload(Ticket.project).selectinload(Project.sla_policy),
+        )
         .join(Ticket.project)
         .where(
             Project.organization_id == org_id,
@@ -661,7 +682,22 @@ async def get_sla_performance(
     res = await db.execute(tickets_q)
     tickets = res.scalars().all()
 
-    timed_tickets = [t for t in tickets if t.deadline is not None]
+    ws_res = await db.execute(
+        select(WorkspaceSetting).where(WorkspaceSetting.organization_id == org_id)
+    )
+    ws_setting = ws_res.scalars().first()
+    sla_config = ws_setting.sla_config if ws_setting else None
+
+    details_by_id = {
+        t.id: compute_ticket_sla_details(t, sla_config=sla_config, workspace_setting=ws_setting, now=now)
+        for t in tickets
+    }
+
+    timed_tickets = [
+        t for t in tickets
+        if details_by_id[t.id].get("resolution_deadline") is not None
+        or details_by_id[t.id].get("response_deadline") is not None
+    ]
     seven_days_ago = now - timedelta(days=7)
     fourteen_days_ago = now - timedelta(days=14)
 
@@ -672,21 +708,19 @@ async def get_sla_performance(
     ]
 
     if timed_tickets:
-        breached = sum(
+        non_compliant = sum(
             1 for t in timed_tickets
-            if (t.status or "").lower() not in ("resolved", "closed")
-            and (t.deadline if t.deadline.tzinfo else t.deadline.replace(tzinfo=timezone.utc)) < now
+            if details_by_id[t.id]["is_breached"] or details_by_id[t.id]["resolution_met"] is False
         )
-        adherence = round(((len(timed_tickets) - breached) / len(timed_tickets) * 100), 1)
+        adherence = round(((len(timed_tickets) - non_compliant) / len(timed_tickets) * 100), 1)
 
         # Only compute adherence_delta if a valid previous baseline exists
         if prev_timed:
-            prev_breached = sum(
+            prev_non_comp = sum(
                 1 for t in prev_timed
-                if (t.status or "").lower() not in ("resolved", "closed")
-                and (t.deadline if t.deadline.tzinfo else t.deadline.replace(tzinfo=timezone.utc)) < seven_days_ago
+                if details_by_id[t.id]["is_breached"] or details_by_id[t.id]["resolution_met"] is False
             )
-            prev_adherence = round(((len(prev_timed) - prev_breached) / len(prev_timed) * 100), 1)
+            prev_adherence = round(((len(prev_timed) - prev_non_comp) / len(prev_timed) * 100), 1)
             delta = round(adherence - prev_adherence, 1)
             adherence_delta = f"{'+' if delta >= 0 else ''}{delta}%"
         else:
@@ -698,7 +732,7 @@ async def get_sla_performance(
     resolved_tickets = [t for t in tickets if (t.status or "").lower() in ("resolved", "closed")]
     resolved_total = len(resolved_tickets)
 
-    # Rolling 7 days: real resolved counts
+    # Rolling 7 days: real resolved counts derived from TicketActivity resolved_at
     rolling: List[RollingDay] = []
     max_count = 1
     day_counts = []
@@ -707,7 +741,8 @@ async def get_sla_performance(
         day_label = "Today" if i == 0 else target_date.strftime("%a")
         count = sum(
             1 for t in resolved_tickets
-            if t.updated_at and (t.updated_at.date() if hasattr(t.updated_at, "date") else target_date) == target_date
+            if (details_by_id[t.id].get("resolved_at") or t.updated_at)
+            and (details_by_id[t.id].get("resolved_at") or t.updated_at).date() == target_date
         )
         day_counts.append((day_label, count))
         if count > max_count:
@@ -717,27 +752,24 @@ async def get_sla_performance(
         height_pct = max(10, int(round(count / max_count * 100))) if count > 0 else 5
         rolling.append(RollingDay(day=d_label, count=count, height=f"{height_pct}%"))
 
-    # Average MTTR calculation
+    # Average MTTR calculation using TicketActivity resolved_at and working-hours/pause accounting
     mttr_durations = []
     for t in resolved_tickets:
-        if t.created_at and t.updated_at:
-            c_at = t.created_at if t.created_at.tzinfo else t.created_at.replace(tzinfo=timezone.utc)
-            u_at = t.updated_at if t.updated_at.tzinfo else t.updated_at.replace(tzinfo=timezone.utc)
-            diff_mins = max(1, int((u_at - c_at).total_seconds() / 60))
-            mttr_durations.append(diff_mins)
+        d = details_by_id[t.id]
+        if d.get("resolved_at") and d.get("elapsed_seconds") is not None:
+            mttr_durations.append(max(1, int(d["elapsed_seconds"] // 60)))
 
     # Prior week baseline for MTTR
     prev_resolved = [
         t for t in resolved_tickets
-        if t.updated_at and fourteen_days_ago <= (t.updated_at if t.updated_at.tzinfo else t.updated_at.replace(tzinfo=timezone.utc)) < seven_days_ago
+        if details_by_id[t.id].get("resolved_at")
+        and fourteen_days_ago <= details_by_id[t.id]["resolved_at"] < seven_days_ago
     ]
     prev_mttr_durations = []
     for t in prev_resolved:
-        if t.created_at and t.updated_at:
-            c_at = t.created_at if t.created_at.tzinfo else t.created_at.replace(tzinfo=timezone.utc)
-            u_at = t.updated_at if t.updated_at.tzinfo else t.updated_at.replace(tzinfo=timezone.utc)
-            diff_mins = max(1, int((u_at - c_at).total_seconds() / 60))
-            prev_mttr_durations.append(diff_mins)
+        d = details_by_id[t.id]
+        if d.get("resolved_at") and d.get("elapsed_seconds") is not None:
+            prev_mttr_durations.append(max(1, int(d["elapsed_seconds"] // 60)))
 
     if mttr_durations:
         avg_mins = sum(mttr_durations) // len(mttr_durations)

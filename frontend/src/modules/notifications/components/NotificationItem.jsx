@@ -10,6 +10,8 @@ import { resolveApiUrl } from '../../../utils/apiUrl';
 /** Map notification type → Material Symbol icon name + color classes */
 export const TYPE_META = {
   sla_breach: { label: 'SLA Breach', icon: 'timer_off', color: 'text-severity-blocker', bg: 'bg-red-100' },
+  sla_warning: { label: 'SLA Warning', icon: 'hourglass_top', color: 'text-status-on-hold', bg: 'bg-amber-100' },
+  ticket_ack_overdue: { label: 'Ack Overdue', icon: 'schedule', color: 'text-severity-blocker', bg: 'bg-red-100' },
   ticket_assigned: { label: 'Ticket Assigned', icon: 'confirmation_number', color: 'text-status-open', bg: 'bg-blue-100' },
   task_assigned: { label: 'Task Assigned', icon: 'task_alt', color: 'text-primary', bg: 'bg-canvas-lavender' },
   mention: { label: 'Mention', icon: 'alternate_email', color: 'text-primary', bg: 'bg-canvas-lavender' },

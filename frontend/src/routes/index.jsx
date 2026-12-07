@@ -30,6 +30,7 @@ import { TeamDiscussionsPage, DiscussionThreadPage } from '../modules/discussion
 import { CentralFilesPage } from '../modules/files';
 import { TeamMembersPage, MemberProfilePage } from '../modules/members';
 import { SlaConfigPage, UserProfilePage } from '../modules/settings';
+import { SlaOverviewPage } from '../modules/sla';
 import {
   LoginPage,
   RegisterPage,
@@ -194,10 +195,10 @@ export const AppRoutes = () => {
           <Route path="monitoring/priority" element={<Navigate to="/workspace/tickets/critical" replace />} />
         </Route>
 
-        {/* SLA Governance & Engine Configuration (Screen 49 / Prompt 76-78) */}
-        <Route path="sla" element={<SlaConfigPage initialTab="sla" />} />
-        <Route path="sla/overview" element={<SlaConfigPage initialTab="sla" />} />
-        <Route path="sla/*" element={<SlaConfigPage initialTab="sla" />} />
+        {/* SLA Overview & Telemetry (Prompt 50) */}
+        <Route path="sla" element={<SlaOverviewPage />} />
+        <Route path="sla/overview" element={<SlaOverviewPage />} />
+        <Route path="sla/*" element={<SlaOverviewPage />} />
 
         {/* RCA Governance */}
         <Route path="rca" element={<RcaManagementPage />} />

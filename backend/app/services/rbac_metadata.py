@@ -575,11 +575,11 @@ PERMISSION_CATEGORIES: List[Dict[str, Any]] = [
             },
             {
                 "id": "sla_manage",
-                "name": "Create, update, or delete SLA policies and thresholds",
-                "enforcement": "Available to Owners and Administrators only",
+                "name": "Create, update, or delete workspace and project SLA policies and thresholds",
+                "enforcement": "Available to Organization Owners and Administrators only (restricted projects require membership or Lead assignment for Administrators)",
                 "roles": {
                     "owner": _cell("allowed", "Allowed"),
-                    "admin": _cell("allowed", "Allowed"),
+                    "admin": _cell("conditional", "Conditional", "Manages workspace SLA policies and project-specific SLA overrides for accessible projects; restricted projects require membership or designated Project Lead assignment."),
                     "manager": _cell("not_allowed", "Not allowed"),
                     "lead": _cell("not_allowed", "Not allowed"),
                     "member": _cell("not_allowed", "Not allowed"),

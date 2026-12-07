@@ -9,6 +9,13 @@ import Avatar from '../../../components/common/Avatar';
 import { taskService } from '../../tasks/services/taskService';
 import ticketsService from '../../../services/ticketsService';
 import { getApiErrorMessage } from '../../../services/api';
+import {
+  SlaTimerPill,
+  SlaAlertBanner,
+  SlaAlertDetailModal,
+  useSlaAlerts,
+  useSlaClock,
+} from '../../sla';
 
 /**
  * Screen 61: Ticket Management Dashboard (Prompts 36 & 37)
@@ -66,6 +73,11 @@ export const TicketsDashboardPage = () => {
   // Modal & Workspace Tasks for filter
   const [showCreateModal, setShowCreateModal] = useState(false);
   const [tasks, setTasks] = useState([]);
+  const [inspectAlert, setInspectAlert] = useState(null);
+  const [dismissedAlertIds, setDismissedAlertIds] = useState(() => new Set());
+  const { alerts: slaAlerts, fetchedAtMs: alertsFetchedAtMs } = useSlaAlerts();
+  const slaNowMs = useSlaClock(true, 1000);
+  const activeSlaBannerAlert = slaAlerts.find((a) => !dismissedAlertIds.has(a.id)) || null;
 
   useEffect(() => {
     taskService.list({ page_size: 100 })
@@ -615,6 +627,15 @@ export const TicketsDashboardPage = () => {
         </div>
       )}
 
+      {/* Active SLA Warning / Breach Alert Banner */}
+      {activeSlaBannerAlert && (
+        <SlaAlertBanner
+          alert={activeSlaBannerAlert}
+          onInspect={(a) => setInspectAlert(a)}
+          onDismiss={(id) => setDismissedAlertIds((prev) => new Set([...prev, id]))}
+        />
+      )}
+
       {/* Main Ticket Table View (Screen 61) */}
       <div className="bg-surface-card rounded-xl shadow-sm border border-border-subtle/50 overflow-hidden flex flex-col">
         {displayedLoading ? (
@@ -648,6 +669,7 @@ export const TicketsDashboardPage = () => {
                   <th className="py-3 px-4">Project</th>
                   <th className="py-3 px-4">Severity</th>
                   <th className="py-3 px-4">Status</th>
+                  <th className="py-3 px-4">SLA Timer</th>
                   <th className="py-3 px-4">Assignee</th>
                   <th className="py-3 px-4 text-right">Actions</th>
                 </tr>
@@ -745,6 +767,15 @@ export const TicketsDashboardPage = () => {
                         </div>
                       </td>
 
+                      {/* SLA Timer Matrix Pill */}
+                      <td className="py-3 px-4 whitespace-nowrap">
+                        <SlaTimerPill
+                          ticket={t}
+                          nowMs={slaNowMs}
+                          fetchedAtMs={alertsFetchedAtMs}
+                        />
+                      </td>
+
                       {/* Assignee Avatar */}
                       <td className="py-3 px-4">
                         <div className="flex items-center gap-2">
@@ -791,6 +822,13 @@ export const TicketsDashboardPage = () => {
           }}
         />
       )}
+
+      {/* SLA Alert Inspection Modal */}
+      <SlaAlertDetailModal
+        alert={inspectAlert}
+        isOpen={Boolean(inspectAlert)}
+        onClose={() => setInspectAlert(null)}
+      />
     </div>
   );
 };

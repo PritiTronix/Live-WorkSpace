@@ -7,6 +7,7 @@ import { STATUS_CONFIG, SEVERITY_CONFIG, TICKET_STATUSES } from '../constants/ti
 import ErrorState from '../../design-system/components/ErrorState';
 import Avatar from '../../../components/common/Avatar';
 import { taskService } from '../../tasks/services/taskService';
+import { SlaTimerCard, useSlaClock } from '../../sla';
 
 /**
  * Screen 62: Ticket Board View (Prompt 38)
@@ -41,6 +42,7 @@ export const TicketBoardPage = () => {
   const [showCreateModal, setShowCreateModal] = useState(false);
   const [draggedTicketId, setDraggedTicketId] = useState(null);
   const [tasks, setTasks] = useState([]);
+  const slaNowMs = useSlaClock(boardTickets.length > 0, 1000);
 
   useEffect(() => {
     taskService.list({ page_size: 100 })
@@ -206,6 +208,11 @@ export const TicketBoardPage = () => {
                                 <span>{t.task.key}</span>
                               </span>
                             </div>
+                          )}
+
+                          {/* SLA Timer Matrix Card (compact) */}
+                          {(t.sla_summary?.resolution_deadline || t.deadline || t.sla_summary?.is_completed) && (
+                            <SlaTimerCard ticket={t} compact nowMs={slaNowMs} />
                           )}
 
                           <div className="pt-space-xs flex items-center justify-between mt-auto border-t border-border-subtle/40">

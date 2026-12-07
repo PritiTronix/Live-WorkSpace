@@ -1,7 +1,15 @@
 import React, { useState, useEffect } from 'react';
+import { useNavigate } from 'react-router-dom';
 import { ticketsService, createTicketsWebSocket } from '../../../services/ticketsService';
 import { projectsService } from '../../../services/projectsService';
 import { authService } from '../../../services/api';
+import {
+  SlaTimerPill,
+  SlaAlertBanner,
+  SlaAlertDetailModal,
+  useSlaAlerts,
+  useSlaClock,
+} from '../../sla';
 import EditTicketModal from '../components/EditTicketModal';
 import SeverityChangeModal from '../components/SeverityChangeModal';
 import ChangeDeadlineModal from '../components/ChangeDeadlineModal';
@@ -13,6 +21,7 @@ import {
 } from '../utils/ticketPermissions';
 
 export const PriorityIssuesPage = () => {
+  const navigate = useNavigate();
   const [data, setData] = useState({
     kpi: {
       blockers_active: 0,
@@ -41,6 +50,13 @@ export const PriorityIssuesPage = () => {
   const [activeModal, setActiveModal] = useState(null);
   const [modalTicket, setModalTicket] = useState(null);
   const [currentUser, setCurrentUser] = useState(() => authService.getCurrentUserSync());
+  const [inspectAlert, setInspectAlert] = useState(null);
+  const [dismissedAlertIds, setDismissedAlertIds] = useState(() => new Set());
+  const { alerts: slaAlerts, fetchedAtMs: alertsFetchedAtMs, refetch: refetchAlerts } = useSlaAlerts({
+    projectId: selectedProjectId !== 'all' ? selectedProjectId : null,
+  });
+  const slaNowMs = useSlaClock(true, 1000);
+  const activeSlaBannerAlert = slaAlerts.find((a) => !dismissedAlertIds.has(a.id)) || null;
 
   const fetchIssues = async () => {
     try {
@@ -231,7 +247,7 @@ export const PriorityIssuesPage = () => {
             <span className="font-body-sm text-body-sm text-text-secondary font-medium">Across active services</span>
           </div>
           <div className="mt-space-sm flex items-center justify-between text-body-sm text-text-muted">
-            <span>SLA target: 4h</span>
+            <span>Active SLA policy</span>
             <span className="font-label-sm text-label-sm text-text-secondary font-medium">Triage queue</span>
           </div>
         </div>
@@ -272,15 +288,24 @@ export const PriorityIssuesPage = () => {
             <span className="font-headline-xl text-headline-xl text-severity-blocker font-bold">
               {data.kpi.sla_breached}
             </span>
-            <span className="font-body-sm text-body-sm text-text-secondary font-medium">Target: 0 breached</span>
+            <span className="font-body-sm text-body-sm text-text-secondary font-medium">Active SLA breaches</span>
           </div>
           <div className="mt-space-sm flex items-center justify-between text-body-sm text-text-muted">
             <span className="flex items-center gap-1 text-severity-blocker font-medium">
-              <span className="material-symbols-outlined text-[14px]">warning</span> Escalate to VP Ops
+              <span className="material-symbols-outlined text-[14px]">warning</span> Immediate triage required
             </span>
           </div>
         </div>
       </div>
+
+      {/* Active SLA Warning / Breach Banner (Prompt 51) */}
+      {activeSlaBannerAlert && (
+        <SlaAlertBanner
+          alert={activeSlaBannerAlert}
+          onInspect={(a) => setInspectAlert(a)}
+          onDismiss={(id) => setDismissedAlertIds((prev) => new Set([...prev, id]))}
+        />
+      )}
 
       {/* Filter & Search Bar */}
       <div className="bg-surface-card rounded-xl p-space-md shadow-sm border border-border-subtle space-y-space-md">
@@ -421,6 +446,7 @@ export const PriorityIssuesPage = () => {
                           <span>Ack Overdue</span>
                         </span>
                       )}
+                      <SlaTimerPill ticket={ticket} nowMs={slaNowMs} fetchedAtMs={alertsFetchedAtMs} />
                     </div>
                     <h3 className="font-headline-sm text-headline-sm text-text-primary truncate">
                       {ticket.title}
@@ -556,6 +582,7 @@ export const PriorityIssuesPage = () => {
                           <span>Ack Overdue</span>
                         </span>
                       )}
+                      <SlaTimerPill ticket={ticket} nowMs={slaNowMs} fetchedAtMs={alertsFetchedAtMs} />
                     </div>
                     <h3 className="font-headline-sm text-headline-sm text-text-primary truncate">
                       {ticket.title}
@@ -661,7 +688,17 @@ export const PriorityIssuesPage = () => {
         isOpen={activeModal === 'close'}
         onClose={closeModal}
         ticket={modalTicket}
-        onUpdated={onTicketUpdated}
+        onUpdated={() => {
+          onTicketUpdated();
+          refetchAlerts({ silent: true });
+        }}
+      />
+
+      {/* SLA Alert Inspection Modal */}
+      <SlaAlertDetailModal
+        alert={inspectAlert}
+        isOpen={Boolean(inspectAlert)}
+        onClose={() => setInspectAlert(null)}
       />
     </div>
   );

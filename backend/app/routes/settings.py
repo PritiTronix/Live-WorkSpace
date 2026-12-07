@@ -27,6 +27,7 @@ from backend.app.dependencies import get_current_active_user, oauth2_scheme, req
 from backend.app.models import AuditLog, Membership, Organization, Project, ProjectMember, User, WorkspaceSetting
 from backend.app.services.membership_auth import resolve_user_membership_context
 from backend.app.services.rbac_metadata import build_rbac_metadata_payload
+from backend.app.services.sla import parse_and_validate_sla_thresholds
 from backend.app.utils.address_builder import (
     build_public_url,
     generate_org_logo_signed_url,
@@ -568,6 +569,13 @@ async def get_sla_configuration(
     cfg["timezone"] = cfg.get("timezone") or setting.timezone
     cfg["holidays_observed"] = cfg.get("holidays_observed") if "holidays_observed" in cfg else setting.holidays_observed
     cfg["pause_on_hold"] = cfg.get("pause_on_hold") if "pause_on_hold" in cfg else setting.pause_on_hold
+    warn_c, urg_c, is_def_t = parse_and_validate_sla_thresholds(cfg.get("thresholds"), strict=False)
+    cfg["thresholds"] = {
+        "warning_consumed_pct": warn_c,
+        "urgent_consumed_pct": urg_c,
+        "breach_consumed_pct": 100,
+        "is_default": is_def_t,
+    }
     return cfg
 
 
@@ -595,16 +603,60 @@ async def update_sla_configuration(
     if "working_schedule" in payload and payload["working_schedule"] is not None:
         setting.working_schedule = str(payload.pop("working_schedule")).strip()
     if "timezone" in payload and payload["timezone"] is not None:
-        setting.timezone = str(payload.pop("timezone")).strip()
+        tz_val = str(payload.pop("timezone")).strip()
+        try:
+            ZoneInfo(tz_val)
+        except (ZoneInfoNotFoundError, Exception):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=f"Invalid IANA timezone '{tz_val}'.",
+            )
+        setting.timezone = tz_val
     if "holidays_observed" in payload and payload["holidays_observed"] is not None:
         setting.holidays_observed = int(payload.pop("holidays_observed"))
     if "pause_on_hold" in payload and payload["pause_on_hold"] is not None:
         setting.pause_on_hold = bool(payload.pop("pause_on_hold"))
+    if "thresholds" in payload and payload["thresholds"] is not None:
+        try:
+            warn_c, urg_c, is_def_t = parse_and_validate_sla_thresholds(payload["thresholds"], strict=True)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=str(exc),
+            )
+        payload["thresholds"] = {
+            "warning_consumed_pct": warn_c,
+            "urgent_consumed_pct": urg_c,
+            "breach_consumed_pct": 100,
+            "is_default": is_def_t,
+        }
 
     payload["configured"] = True
     cfg.update(payload)
+    if isinstance(cfg.get("holidays"), list):
+        setting.holidays_observed = len(cfg["holidays"])
+    now = datetime.now(timezone.utc)
     setting.sla_config = json.dumps(cfg)
-    setting.updated_at = datetime.now(timezone.utc)
+    setting.updated_at = now
+    eff_warn, eff_urg, eff_is_def = parse_and_validate_sla_thresholds(cfg.get("thresholds"), strict=False)
+    db.add(
+        AuditLog(
+            id=f"aud_{uuid.uuid4().hex[:8]}",
+            organization_id=current_user.organization_id,
+            actor_id=current_user.id,
+            action="sla_policy_updated",
+            details=json.dumps({
+                "working_schedule": setting.working_schedule,
+                "timezone": setting.timezone,
+                "pause_on_hold": setting.pause_on_hold,
+                "holidays_observed": setting.holidays_observed,
+                "warning_consumed_pct": eff_warn,
+                "urgent_consumed_pct": eff_urg,
+                "thresholds_is_default": eff_is_def,
+            }),
+            created_at=now,
+        )
+    )
     await db.commit()
 
     cfg["working_schedule"] = setting.working_schedule
@@ -635,8 +687,19 @@ async def delete_sla_configuration(
     )
     setting = res.scalars().first()
     if setting:
+        now = datetime.now(timezone.utc)
         setting.sla_config = "{}"
-        setting.updated_at = datetime.now(timezone.utc)
+        setting.updated_at = now
+        db.add(
+            AuditLog(
+                id=f"aud_{uuid.uuid4().hex[:8]}",
+                organization_id=current_user.organization_id,
+                actor_id=current_user.id,
+                action="sla_policy_deleted",
+                details="Reset organization SLA policy configuration",
+                created_at=now,
+            )
+        )
         await db.commit()
     return {"status": "success", "message": "SLA policy deleted."}
 

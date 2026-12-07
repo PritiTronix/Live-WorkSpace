@@ -23,6 +23,7 @@ import { RelatedTaskCard } from '../components/RelatedTaskCard';
 import { Modal } from '../../../components/common/Modal';
 import { RcaFormModal } from '../../rca/components/RcaFormModal';
 import { canUserEditRca, getRcaStatusMeta } from '../../rca/utils/rcaPermissions';
+import { SlaDetailBar, SlaTimerPill, SlaAlertBanner, SlaAlertDetailModal, getEffectiveSlaSnapshot } from '../../sla';
 
 const formatAwaitingDuration = (totalSeconds) => {
   const secs = Math.max(0, Math.floor(Number(totalSeconds) || 0));
@@ -61,6 +62,8 @@ export const TicketDetailsPage = () => {
   const [declineReason, setDeclineReason] = useState('');
   const [declineSubmitting, setDeclineSubmitting] = useState(false);
   const [declineError, setDeclineError] = useState(null);
+  const [showSlaInspectModal, setShowSlaInspectModal] = useState(false);
+  const [slaBannerDismissed, setSlaBannerDismissed] = useState(false);
   const [nowTick, setNowTick] = useState(() => Date.now());
   const [actionError, setActionError] = useState(null);
   const [isAccepting, setIsAccepting] = useState(false);
@@ -654,48 +657,48 @@ export const TicketDetailsPage = () => {
     ? 'Recorded'
     : 'Not Recorded';
 
+  const slaSnapshot = useMemo(() => getEffectiveSlaSnapshot(ticket), [ticket]);
+  const showSlaAlertBanner = Boolean(
+    ticket &&
+      !slaBannerDismissed &&
+      (slaSnapshot.isBreached || slaSnapshot.isApproaching)
+  );
+  const ticketAlertObj = showSlaAlertBanner
+    ? {
+        id: `${slaSnapshot.isBreached ? 'sla_breach' : 'sla_warning'}:${ticket.id}`,
+        alert_type: slaSnapshot.isBreached ? 'sla_breach' : 'sla_warning',
+        ticket_id: ticket.id,
+        ticket_number: ticket.ticket_number,
+        title: ticket.title,
+        severity: ticket.severity,
+        status: ticket.status,
+        project_id: ticket.project_id,
+        project_name: ticketProjectName,
+        project_key: ticket.project?.key,
+        assignee_name: ticket.assignee?.full_name || ticket.assignee?.email || null,
+        deadline: slaSnapshot.resolutionDeadline,
+        remaining_seconds: slaSnapshot.remainingSeconds,
+        overrun_seconds: slaSnapshot.overrunSeconds,
+        overrun_duration: ticket.sla_summary?.overrun_duration || ticket.overrun_duration,
+        elapsed_pct: slaSnapshot.elapsedPct,
+        message: slaSnapshot.isBreached
+          ? `Resolution timeline for ${ticket.ticket_number} exceeded its target deadline.`
+          : `${ticket.ticket_number} is approaching its resolution SLA deadline.`,
+        target_route: `/workspace/tickets/${ticket.id}`,
+        sla_summary: ticket.sla_summary,
+      }
+    : null;
+
   return (
     <div className="flex flex-col w-full min-h-screen bg-canvas-main pb-space-2xl">
-      {/* SLA Breach Ambient Warning Banner */}
-      {isBreached && (
-        <div className="relative overflow-hidden bg-gradient-to-r from-error/15 via-error/10 to-surface-container-high px-space-lg py-space-sm flex flex-wrap items-center justify-between gap-space-md shadow-sm border-b border-severity-blocker/20">
-          <div className="flex items-center gap-space-sm min-w-0">
-            <div className="w-8 h-8 rounded-lg bg-severity-blocker text-on-error flex items-center justify-center shrink-0 animate-pulse">
-              <span className="material-symbols-outlined text-lg">crisis_alert</span>
-            </div>
-            <div className="flex flex-col sm:flex-row sm:items-center gap-1 sm:gap-3">
-              <div className="flex items-center gap-1.5">
-                <span className="font-label-md text-label-md text-severity-blocker uppercase tracking-wider font-bold">
-                  SLA Target Breached
-                </span>
-                <span className="font-mono font-label-md text-label-md px-2 py-0.5 rounded-full bg-severity-blocker text-on-error font-bold">
-                  OVERDUE
-                </span>
-              </div>
-              <p className="font-body-sm text-body-sm text-text-secondary truncate">
-                Resolution timeline for incident exceeded target deadline.
-              </p>
-            </div>
-          </div>
-          <div className="flex items-center gap-space-xs shrink-0">
-            <Link
-              to="/workspace/sla"
-              className="h-8 px-3 rounded-lg bg-surface-card hover:bg-canvas-lavender text-text-primary font-label-sm text-label-sm shadow-sm transition-colors flex items-center gap-1.5"
-            >
-              <span>SLA Overview</span>
-              <span className="material-symbols-outlined text-xs">open_in_new</span>
-            </Link>
-            {acceptEnabled && (
-              <button
-                onClick={handleAcceptTicket}
-                disabled={isAccepting}
-                className="h-8 px-3 rounded-lg bg-surface-card hover:bg-canvas-lavender text-text-primary font-label-sm text-label-sm shadow-sm transition-colors flex items-center gap-1.5 disabled:opacity-60 disabled:cursor-not-allowed"
-              >
-                <span className="material-symbols-outlined text-sm text-severity-blocker">notifications_active</span>
-                <span>{isAccepting ? 'Accepting...' : 'Acknowledge & Accept'}</span>
-              </button>
-            )}
-          </div>
+      {/* SLA Warning / Breach Ambient Banner (Prompt 51) */}
+      {ticketAlertObj && (
+        <div className="px-space-lg pt-space-md max-w-7xl w-full mx-auto">
+          <SlaAlertBanner
+            alert={ticketAlertObj}
+            onInspect={() => setShowSlaInspectModal(true)}
+            onDismiss={slaSnapshot.isBreached ? undefined : () => setSlaBannerDismissed(true)}
+          />
         </div>
       )}
 
@@ -1090,15 +1093,7 @@ export const TicketDetailsPage = () => {
                 <span className="material-symbols-outlined text-base text-text-muted">schedule</span>
                 Created: {new Date(ticket.created_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
               </span>
-              {ticket.deadline && (
-                <>
-                  <span className="text-text-muted">•</span>
-                  <span className={`flex items-center gap-1 ${isBreached ? 'text-severity-blocker font-bold' : 'text-text-secondary'}`}>
-                    <span className="material-symbols-outlined text-base">warning</span>
-                    Target: {new Date(ticket.deadline).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
-                  </span>
-                </>
-              )}
+              <SlaTimerPill ticket={ticket} />
             </div>
           </div>
         </div>
@@ -1107,96 +1102,8 @@ export const TicketDetailsPage = () => {
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-space-lg items-start">
           {/* LEFT COLUMN: 8 Columns */}
           <div className="lg:col-span-8 space-y-space-lg">
-            {/* SLA Milestone Flow & KPI Section */}
-            <div className="bg-surface-card rounded-xl p-space-lg shadow-sm space-y-space-lg">
-              <div className="flex items-center justify-between border-b border-border-subtle pb-space-sm">
-                <div className="flex items-center gap-2">
-                  <span className="material-symbols-outlined text-primary text-xl">acute</span>
-                  <h2 className="font-headline-sm text-headline-sm text-text-primary">Incident SLA Tracking &amp; Milestones</h2>
-                </div>
-                <div className="flex items-center gap-3">
-                  <span className="font-label-sm text-label-sm text-text-muted uppercase tracking-wider hidden sm:inline">
-                    {ticket.deadline ? 'SLA Target Active' : 'No SLA Target'}
-                  </span>
-                  <Link
-                    to="/workspace/sla"
-                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-canvas-lavender hover:bg-primary-fixed text-primary font-label-sm text-xs font-semibold transition-colors"
-                  >
-                    <span>SLA Overview</span>
-                    <span className="material-symbols-outlined text-xs">arrow_forward</span>
-                  </Link>
-                </div>
-              </div>
-
-              {/* Horizontal Stepper Visualization */}
-              <div className="py-2">
-                <div className="grid grid-cols-1 sm:grid-cols-4 gap-3 relative">
-                  {/* Step 1: Created */}
-                  <div className="flex flex-col space-y-1.5 p-3 rounded-lg bg-canvas-lavender/80">
-                    <div className="flex items-center justify-between">
-                      <span className="w-6 h-6 rounded-full bg-status-resolved text-white flex items-center justify-center font-label-sm text-label-sm">
-                        <span className="material-symbols-outlined text-sm">check</span>
-                      </span>
-                      <span className="font-mono text-body-sm font-semibold text-text-primary">
-                        {new Date(ticket.created_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
-                      </span>
-                    </div>
-                    <p className="font-label-md text-label-md text-text-primary pt-1">Created</p>
-                    <p className="font-body-sm text-body-sm text-text-secondary">Incident ingested</p>
-                  </div>
-
-                  {/* Step 2: First Response Met */}
-                  <div className={`flex flex-col space-y-1.5 p-3 rounded-lg ${ticket.first_response_at ? 'bg-status-resolved/10' : 'bg-canvas-lavender/80'}`}>
-                    <div className="flex items-center justify-between">
-                      <span className={`w-6 h-6 rounded-full ${ticket.first_response_at ? 'bg-status-resolved' : 'bg-outline'} text-white flex items-center justify-center font-label-sm text-label-sm`}>
-                        <span className="material-symbols-outlined text-sm">{ticket.first_response_at ? 'task_alt' : 'hourglass_empty'}</span>
-                      </span>
-                      <span className={`font-mono text-body-sm font-semibold ${ticket.first_response_at ? 'text-status-resolved' : 'text-text-secondary'}`}>
-                        {ticket.first_response_at ? new Date(ticket.first_response_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : 'Pending'}
-                      </span>
-                    </div>
-                    <p className="font-label-md text-label-md text-text-primary pt-1">First Response</p>
-                    <p className={`font-body-sm text-body-sm font-medium ${ticket.first_response_at ? 'text-status-resolved' : 'text-text-secondary'}`}>
-                      {ticket.first_response_at ? 'Target Met' : 'Awaiting Triage'}
-                    </p>
-                  </div>
-
-                  {/* Step 3: Target Limit */}
-                  <div className="flex flex-col space-y-1.5 p-3 rounded-lg bg-canvas-lavender/80">
-                    <div className="flex items-center justify-between">
-                      <span className={`w-6 h-6 rounded-full ${isBreached ? 'bg-severity-blocker text-white' : 'bg-outline text-white'} flex items-center justify-center font-label-sm text-label-sm`}>
-                        <span className="material-symbols-outlined text-sm">{isBreached ? 'alarm_off' : 'schedule'}</span>
-                      </span>
-                      <span className="font-mono text-body-sm font-semibold text-text-primary">
-                        {ticket.deadline ? new Date(ticket.deadline).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : 'Not set'}
-                      </span>
-                    </div>
-                    <p className="font-label-md text-label-md text-text-primary pt-1">Resolution Target</p>
-                    <p className="font-body-sm text-body-sm text-text-secondary">
-                      {ticket.deadline ? new Date(ticket.deadline).toLocaleDateString([], { month: 'short', day: 'numeric', year: 'numeric' }) : 'No deadline set'}
-                    </p>
-                  </div>
-
-                  {/* Step 4: Resolution Status */}
-                  <div className={`flex flex-col space-y-1.5 p-3 rounded-lg ${ticket.status === 'resolved' || ticket.status === 'closed' ? 'bg-status-resolved/15' : isBreached ? 'bg-severity-blocker/15' : 'bg-canvas-lavender'}`}>
-                    <div className="flex items-center justify-between">
-                      <span className={`w-6 h-6 rounded-full ${ticket.status === 'resolved' ? 'bg-status-resolved text-white' : isBreached ? 'bg-severity-blocker text-white animate-pulse' : 'bg-outline text-white'} flex items-center justify-center font-label-sm text-label-sm`}>
-                        <span className="material-symbols-outlined text-sm">
-                          {ticket.status === 'resolved' ? 'done_all' : isBreached ? 'priority_high' : 'sync'}
-                        </span>
-                      </span>
-                      <span className={`font-mono text-body-sm font-bold ${isBreached ? 'text-severity-blocker' : 'text-text-primary'}`}>
-                        {statusInfo.label}
-                      </span>
-                    </div>
-                    <p className={`font-label-md text-label-md ${isBreached ? 'text-severity-blocker font-bold' : 'text-text-primary'} pt-1`}>
-                      {isBreached ? `Breached (+${ticket.overrun_duration || 'Overdue'})` : statusInfo.label}
-                    </p>
-                    <p className="font-body-sm text-body-sm text-text-secondary">Current lifecycle</p>
-                  </div>
-                </div>
-              </div>
-            </div>
+            {/* SLA Milestone Flow & Dual-Timer Bar (Prompt 49) */}
+            <SlaDetailBar ticket={ticket} />
 
             {/* Root Cause Analysis (RCA) Container */}
             <div className="bg-surface-card rounded-xl p-space-lg shadow-sm space-y-space-md">
@@ -1744,6 +1651,11 @@ export const TicketDetailsPage = () => {
           </div>
         </form>
       </Modal>
+      <SlaAlertDetailModal
+        alert={ticketAlertObj}
+        isOpen={showSlaInspectModal}
+        onClose={() => setShowSlaInspectModal(false)}
+      />
     </div>
   );
 };

@@ -304,6 +304,25 @@ export const projectsService = {
     const response = await apiClient.get(`/projects/${projectId}/activity`, { params });
     return response.data;
   },
+
+  /**
+   * Get project-level SLA policy (inherit workspace or project-specific override)
+   * @param {string} projectId
+   */
+  getProjectSlaPolicy: async (projectId) => {
+    const response = await apiClient.get(`/projects/${projectId}/sla-policy`);
+    return response.data;
+  },
+
+  /**
+   * Update project-level SLA policy (Owner / authorized Admin only)
+   * @param {string} projectId
+   * @param {Object} policyData
+   */
+  updateProjectSlaPolicy: async (projectId, policyData) => {
+    const response = await apiClient.put(`/projects/${projectId}/sla-policy`, policyData);
+    return response.data;
+  },
 };
 
 export default projectsService;

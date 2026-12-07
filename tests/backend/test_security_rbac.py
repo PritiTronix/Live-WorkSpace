@@ -1,6 +1,14 @@
+import uuid
+from datetime import datetime, timezone
+
 import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.pool import StaticPool
+
+from backend.app.database import Base, get_db
 from backend.app.main import create_application
+from backend.app.models import Membership, Organization, Project, ProjectMember, Task, Ticket, User
 from backend.app.core.security import (
     validate_password_strength,
     create_access_token,
@@ -14,9 +22,102 @@ from backend.app.dependencies import ROLE_HIERARCHY
 
 @pytest.fixture
 def client():
-    app = create_application()
-    with TestClient(app) as c:
+    """Isolated TestClient backed by an in-memory SQLite database (no production/shared Neon access)."""
+    import asyncio
+
+    engine = create_async_engine(
+        "sqlite+aiosqlite:///:memory:",
+        poolclass=StaticPool,
+        connect_args={"check_same_thread": False},
+        echo=False,
+    )
+    session_factory = async_sessionmaker(bind=engine, class_=AsyncSession, expire_on_commit=False)
+
+    org_id = f"org_sec_{uuid.uuid4().hex[:8]}"
+    user_id = f"usr_sec_{uuid.uuid4().hex[:8]}"
+    proj_id = f"proj_sec_{uuid.uuid4().hex[:8]}"
+    test_email = f"sec.owner.{uuid.uuid4().hex[:6]}@example.com"
+    test_password = "SecureTest#2026Pass"
+
+    async def _seed():
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        now = datetime.now(timezone.utc)
+        async with session_factory() as session:
+            session.add(Organization(id=org_id, name="Security Test Org", slug=f"sec-org-{org_id}", created_at=now))
+            session.add(
+                User(
+                    id=user_id,
+                    email=test_email,
+                    hashed_password=get_password_hash(test_password),
+                    full_name="Security Test Owner",
+                    role="owner",
+                    is_active=True,
+                    email_verified=True,
+                    organization_id=org_id,
+                    created_at=now,
+                )
+            )
+            session.add(
+                Membership(
+                    user_id=user_id,
+                    organization_id=org_id,
+                    role="owner",
+                    status="active",
+                )
+            )
+            session.add(
+                Project(
+                    id=proj_id,
+                    name="Security Probe Project",
+                    key="SEC",
+                    organization_id=org_id,
+                    visibility="organization",
+                    created_at=now,
+                )
+            )
+            session.add(ProjectMember(project_id=proj_id, user_id=user_id, role="owner"))
+            session.add(
+                Ticket(
+                    id=f"tkt_sec_{uuid.uuid4().hex[:8]}",
+                    ticket_number="SEC-101",
+                    title="Parameterized search baseline",
+                    severity="major",
+                    status="open",
+                    project_id=proj_id,
+                    reporter_id=user_id,
+                    created_at=now,
+                )
+            )
+            session.add(
+                Task(
+                    id=f"tsk_sec_{uuid.uuid4().hex[:8]}",
+                    task_number="SEC-1",
+                    title="SQLi safety baseline task",
+                    project_id=proj_id,
+                    organization_id=org_id,
+                    created_at=now,
+                )
+            )
+            await session.commit()
+
+    asyncio.run(_seed())
+
+    application = create_application()
+
+    async def override_get_db():
+        async with session_factory() as session:
+            yield session
+
+    application.dependency_overrides[get_db] = override_get_db
+
+    with TestClient(application) as c:
+        c.test_email = test_email
+        c.test_password = test_password
         yield c
+
+    application.dependency_overrides.clear()
+    asyncio.run(engine.dispose())
 
 
 def test_password_policy_enforcement():
@@ -88,17 +189,24 @@ def test_jwt_token_lifecycle():
 
 
 def test_jwt_refresh_endpoint(client):
-    """Verify refresh token rotation via API."""
-    # 1. Login with valid credentials to obtain access + refresh tokens
+    """Verify refresh token rotation via API using isolated fixture credentials."""
+    # 1. Login with valid isolated credentials to obtain access + refresh tokens
     login_res = client.post(
         "/api/v1/auth/login",
-        json={"email": "bhaveshburad729@gmail.com", "password": "bhavesh729"},
+        json={"email": client.test_email, "password": client.test_password},
     )
     assert login_res.status_code == 200
     data = login_res.json()
     assert "access_token" in data
     assert "refresh_token" in data
     refresh_token = data["refresh_token"]
+
+    # Wrong password must still fail with 401
+    bad_login = client.post(
+        "/api/v1/auth/login",
+        json={"email": client.test_email, "password": "WrongPassword!999"},
+    )
+    assert bad_login.status_code == 401
 
     # 2. Use refresh token to obtain a new access token
     refresh_res = client.post(
@@ -131,8 +239,9 @@ def test_sql_injection_resilience(client):
     """Verify endpoints resist SQL injection payloads and special characters."""
     login_res = client.post(
         "/api/v1/auth/login",
-        json={"email": "bhaveshburad729@gmail.com", "password": "bhavesh729"},
+        json={"email": client.test_email, "password": client.test_password},
     )
+    assert login_res.status_code == 200
     headers = {"Authorization": f"Bearer {login_res.json()['access_token']}"}
 
     malicious_searches = [
@@ -150,3 +259,8 @@ def test_sql_injection_resilience(client):
         assert "tickets" in data
         assert "projects" in data
         assert "tasks" in data
+
+    # Verify baseline parameterized search still finds real seeded data cleanly
+    ok_res = client.get("/api/v1/search", params={"q": "Parameterized"}, headers=headers)
+    assert ok_res.status_code == 200
+    assert any(t["ticket_number"] == "SEC-101" for t in ok_res.json()["tickets"])

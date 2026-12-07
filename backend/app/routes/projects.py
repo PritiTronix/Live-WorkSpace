@@ -1,6 +1,9 @@
+import json
 import re
+import uuid
 from typing import List, Optional, Dict, Any
 from datetime import datetime, timezone
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import select, or_, and_, desc, func, delete, case
 from sqlalchemy.orm import selectinload, joinedload, noload
@@ -8,6 +11,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from backend.app.database import get_db
 from backend.app.dependencies import get_current_active_user, get_current_user_id, require_roles
 from backend.app.core.websockets import ws_manager
+from backend.app.services.membership_auth import (
+    get_user_org_role_sync,
+    normalize_org_role,
+    resolve_user_membership_context,
+)
 from backend.app.services.project_auth import (
     accessible_project_filter,
     broadcast_project_ws,
@@ -18,10 +26,17 @@ from backend.app.services.project_auth import (
     is_project_accessible,
     is_restricted_project,
 )
+from backend.app.services.sla import (
+    _parse_sla_config_dict,
+    parse_and_validate_sla_thresholds,
+    resolve_effective_sla_policy,
+)
 from backend.app.models import (
+    AuditLog,
     Project,
     ProjectMember,
     ProjectInvitation,
+    ProjectSLAPolicy,
     Task,
     Ticket,
     User,
@@ -31,11 +46,14 @@ from backend.app.models import (
     ProjectActivity,
     ProjectMilestone,
     ProjectSprint,
+    WorkspaceSetting,
 )
 from backend.app.schemas import (
     ProjectCreate,
     ProjectUpdate,
     ProjectRead,
+    ProjectSLAPolicyRead,
+    ProjectSLAPolicyUpdate,
     ProjectMetrics,
     ProjectMemberCreate,
     ProjectMemberUpdate,
@@ -1210,3 +1228,317 @@ async def revoke_invitation(
     await db.delete(inv)
     await db.commit()
     return {"success": True, "message": f"Invitation revoked for {inv.email}", "id": invitation_id}
+
+
+def _policy_to_dict(policy) -> Dict[str, Any]:
+    return {
+        "configured": policy.configured,
+        "policy_source": policy.policy_source,
+        "working_schedule": policy.working_schedule,
+        "timezone": policy.timezone_name,
+        "holidays": policy.raw_holidays,
+        "pause_on_hold": policy.pause_on_hold,
+        "targets": policy.targets,
+        "thresholds": {
+            "warning_consumed_pct": policy.warning_consumed_pct,
+            "urgent_consumed_pct": policy.urgent_consumed_pct,
+            "breach_consumed_pct": 100,
+            "is_default": policy.warning_threshold_is_default,
+        },
+    }
+
+
+def _to_target_minutes(val: Any, unit: Any) -> Optional[int]:
+    try:
+        num = int(val)
+    except (TypeError, ValueError):
+        return None
+    if num <= 0:
+        return None
+    u = str(unit or "minutes").strip().lower()
+    if u == "hours":
+        return num * 60
+    if u == "days":
+        return num * 1440
+    return num
+
+
+@router.get("/{project_id}/sla-policy", response_model=ProjectSLAPolicyRead)
+async def get_project_sla_policy(
+    project_id: str,
+    current_user: User = Depends(get_current_active_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Retrieve effective and project-specific SLA configuration for an authorized project."""
+    auth_ctx = await resolve_user_membership_context(current_user, db=db)
+    if not auth_ctx.authorized or not auth_ctx.organization_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Active organization membership required.",
+        )
+
+    proj_res = await db.execute(
+        select(Project)
+        .execution_options(populate_existing=True)
+        .options(selectinload(Project.sla_policy))
+        .where(
+            or_(Project.id == project_id, Project.key == project_id),
+            Project.organization_id == auth_ctx.organization_id,
+        )
+    )
+    project = proj_res.scalars().first()
+    if not project or not await is_project_accessible(db, project, current_user, allow_org_admin=False):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found")
+
+    ws_res = await db.execute(
+        select(WorkspaceSetting).where(WorkspaceSetting.organization_id == auth_ctx.organization_id)
+    )
+    ws_setting = ws_res.scalars().first()
+
+    ws_policy = resolve_effective_sla_policy(
+        sla_config=ws_setting.sla_config if ws_setting else None,
+        workspace_setting=ws_setting,
+        project=project,
+        policy_source_override="workspace",
+    )
+    eff_policy = resolve_effective_sla_policy(
+        sla_config=None,
+        workspace_setting=ws_setting,
+        project=project,
+        project_sla_policy=project.sla_policy,
+    )
+    proj_cfg_dict = _parse_sla_config_dict(project.sla_policy.sla_config) if project.sla_policy else None
+    org_role = normalize_org_role(get_user_org_role_sync(current_user, auth_ctx.organization_id))
+    can_manage = org_role in ("owner", "admin")
+
+    return ProjectSLAPolicyRead(
+        project_id=project.id,
+        organization_id=project.organization_id,
+        sla_policy_mode=(project.sla_policy_mode or "inherit_workspace"),
+        effective_policy_source=eff_policy.policy_source,
+        has_custom_policy=bool(project.sla_policy is not None),
+        can_manage=can_manage,
+        project_policy=proj_cfg_dict,
+        workspace_policy=_policy_to_dict(ws_policy),
+        effective_policy=_policy_to_dict(eff_policy),
+        updated_at=project.sla_policy.updated_at if project.sla_policy else None,
+        updated_by_id=project.sla_policy.updated_by_id if project.sla_policy else None,
+    )
+
+
+@router.put("/{project_id}/sla-policy", response_model=ProjectSLAPolicyRead)
+@router.patch("/{project_id}/sla-policy", response_model=ProjectSLAPolicyRead)
+async def update_project_sla_policy(
+    project_id: str,
+    payload: ProjectSLAPolicyUpdate,
+    current_user: User = Depends(get_current_active_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Configure project SLA policy mode ('inherit_workspace' or 'project_specific').
+    Restricted strictly to Organization Owner and authorized Administrator within project scope.
+    Does not alter deadlines or policy snapshots of existing tickets.
+    """
+    auth_ctx = await resolve_user_membership_context(current_user, db=db)
+    if not auth_ctx.authorized or not auth_ctx.organization_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Active organization membership required.",
+        )
+
+    proj_res = await db.execute(
+        select(Project)
+        .execution_options(populate_existing=True)
+        .options(selectinload(Project.sla_policy))
+        .where(
+            or_(Project.id == project_id, Project.key == project_id),
+            Project.organization_id == auth_ctx.organization_id,
+        )
+    )
+    project = proj_res.scalars().first()
+    if not project or not await is_project_accessible(db, project, current_user, allow_org_admin=False):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found")
+
+    org_role = normalize_org_role(get_user_org_role_sync(current_user, auth_ctx.organization_id))
+    if org_role not in ("owner", "admin"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only Organization Owners and authorized Administrators can configure project SLA policies.",
+        )
+
+    mode = (payload.sla_policy_mode or "").strip().lower()
+    if mode not in ("inherit_workspace", "project_specific"):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="sla_policy_mode must be 'inherit_workspace' or 'project_specific'.",
+        )
+
+    ws_res = await db.execute(
+        select(WorkspaceSetting).where(WorkspaceSetting.organization_id == auth_ctx.organization_id)
+    )
+    ws_setting = ws_res.scalars().first()
+    now = datetime.now(timezone.utc)
+
+    if mode == "project_specific":
+        existing_cfg = _parse_sla_config_dict(project.sla_policy.sla_config) if project.sla_policy else {}
+        ws_fallback = _parse_sla_config_dict(ws_setting.sla_config if ws_setting else None)
+
+        tz_val = (
+            payload.timezone
+            or existing_cfg.get("timezone")
+            or ws_fallback.get("timezone")
+            or (ws_setting.timezone if ws_setting else None)
+            or "UTC"
+        )
+        tz_clean = str(tz_val).strip()
+        try:
+            ZoneInfo(tz_clean)
+        except (ZoneInfoNotFoundError, Exception):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=f"Invalid IANA timezone '{tz_clean}'.",
+            )
+
+        schedule_val = (
+            payload.working_schedule
+            or existing_cfg.get("working_schedule")
+            or ws_fallback.get("working_schedule")
+            or (ws_setting.working_schedule if ws_setting else None)
+            or "24x7 Continuous Tier-1 Operations"
+        )
+        pause_val = (
+            payload.pause_on_hold
+            if payload.pause_on_hold is not None
+            else (
+                existing_cfg["pause_on_hold"]
+                if "pause_on_hold" in existing_cfg
+                else (ws_setting.pause_on_hold if ws_setting else True)
+            )
+        )
+        holidays_val = (
+            payload.holidays
+            if payload.holidays is not None
+            else (existing_cfg.get("holidays") or ws_fallback.get("holidays") or [])
+        )
+        targets_raw = (
+            payload.targets
+            if payload.targets is not None
+            else (existing_cfg.get("targets") or ws_fallback.get("targets") or {})
+        )
+        if not isinstance(targets_raw, dict) or not targets_raw:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Project-specific SLA policy requires severity targets.",
+            )
+
+        normalized_targets: Dict[str, Any] = {}
+        for sev in ("blocker", "critical", "major", "minor"):
+            t_obj = targets_raw.get(sev)
+            if not isinstance(t_obj, dict):
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail=f"Missing SLA target configuration for severity '{sev}'.",
+                )
+            resp_m = _to_target_minutes(t_obj.get("response_value"), t_obj.get("response_unit")) or (
+                int(t_obj["response_minutes"]) if t_obj.get("response_minutes") else None
+            )
+            res_m = _to_target_minutes(t_obj.get("resolution_value"), t_obj.get("resolution_unit")) or (
+                int(t_obj["resolution_minutes"]) if t_obj.get("resolution_minutes") else None
+            )
+            if not resp_m or resp_m <= 0 or not res_m or res_m <= 0:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail=f"Response and resolution targets for '{sev}' must be positive.",
+                )
+            if resp_m > res_m:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail=f"'{sev}': Response target cannot exceed resolution target.",
+                )
+            normalized_targets[sev] = {
+                "response_value": t_obj.get("response_value", resp_m),
+                "response_unit": t_obj.get("response_unit", "minutes"),
+                "response_minutes": resp_m,
+                "resolution_value": t_obj.get("resolution_value", res_m),
+                "resolution_unit": t_obj.get("resolution_unit", "minutes"),
+                "resolution_minutes": res_m,
+            }
+
+        raw_thresh = payload.thresholds if payload.thresholds is not None else existing_cfg.get("thresholds")
+        try:
+            warn_c, urg_c, is_def_t = parse_and_validate_sla_thresholds(raw_thresh, strict=True)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=str(exc),
+            )
+
+        cfg_obj = {
+            "configured": True,
+            "policy_source": "project",
+            "timezone": tz_clean,
+            "working_schedule": str(schedule_val).strip(),
+            "pause_on_hold": bool(pause_val),
+            "holidays": holidays_val,
+            "targets": normalized_targets,
+            "thresholds": {
+                "warning_consumed_pct": warn_c,
+                "urgent_consumed_pct": urg_c,
+                "breach_consumed_pct": 100,
+                "is_default": is_def_t,
+            },
+        }
+        cfg_json = json.dumps(cfg_obj)
+        if project.sla_policy:
+            project.sla_policy.sla_config = cfg_json
+            project.sla_policy.updated_by_id = current_user.id
+            project.sla_policy.updated_at = now
+        else:
+            db.add(
+                ProjectSLAPolicy(
+                    id=f"psla_{uuid.uuid4().hex[:12]}",
+                    organization_id=project.organization_id,
+                    project_id=project.id,
+                    sla_config=cfg_json,
+                    updated_by_id=current_user.id,
+                    created_at=now,
+                    updated_at=now,
+                )
+            )
+    else:
+        # Validate optional thresholds even if provided in payload cleanly
+        if payload.thresholds is not None:
+            try:
+                parse_and_validate_sla_thresholds(payload.thresholds, strict=True)
+            except ValueError as exc:
+                raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc))
+
+    old_mode = project.sla_policy_mode or "inherit_workspace"
+    project.sla_policy_mode = mode
+    project.updated_at = now
+
+    db.add(
+        AuditLog(
+            id=f"aud_{uuid.uuid4().hex[:8]}",
+            organization_id=project.organization_id,
+            actor_id=current_user.id,
+            action="project_sla_policy_updated",
+            details=json.dumps({
+                "project_id": project.id,
+                "project_key": project.key,
+                "old_mode": old_mode,
+                "new_mode": mode,
+            }),
+            created_at=now,
+        )
+    )
+    await db.commit()
+    await db.refresh(project, ["sla_policy"])
+
+    await broadcast_project_ws(
+        db,
+        project,
+        project.organization_id,
+        payload={"event": "project_sla_policy_updated", "project_id": project.id, "sla_policy_mode": mode},
+    )
+    return await get_project_sla_policy(project.id, current_user=current_user, db=db)
