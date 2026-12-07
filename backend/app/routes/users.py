@@ -30,7 +30,11 @@ from backend.app.schemas import (
     OperationalVelocity, ActiveOperationalQueue, QueueItem, OrganizationSummary, UserMembershipRead
 )
 from backend.app.core.websockets import ws_manager
-from backend.app.services.membership_auth import resolve_user_membership_context, normalize_org_role
+from backend.app.services.membership_auth import (
+    get_loaded_memberships_sync,
+    normalize_org_role,
+    resolve_user_membership_context,
+)
 from backend.app.services.project_auth import get_accessible_project_ids
 from backend.app.utils.address_builder import (
     generate_avatar_signed_url,
@@ -880,8 +884,11 @@ async def list_team_members(
 ):
     """List team members strictly within the authenticated user's organization."""
     org_id = current_user.organization_id
-    if not org_id and getattr(current_user, "memberships", None):
-        active_m = next((m for m in current_user.memberships if getattr(m, "status", None) == "active"), None)
+    if not org_id:
+        active_m = next(
+            (m for m in get_loaded_memberships_sync(current_user) if getattr(m, "status", None) == "active"),
+            None,
+        )
         if active_m:
             org_id = getattr(active_m, "organization_id", None)
     if not org_id:

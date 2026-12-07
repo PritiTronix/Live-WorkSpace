@@ -22,6 +22,7 @@ from backend.app.database import get_db
 from backend.app.dependencies import get_current_active_user
 from backend.app.models import Notification, User, Membership, Ticket, Project, Task, Discussion, RCARecord
 from backend.app.core.websockets import ws_manager, authenticate_ws, revalidate_ws_membership
+from backend.app.services.membership_auth import get_loaded_memberships_sync
 from backend.app.services.project_auth import get_accessible_project_ids
 
 router = APIRouter()
@@ -119,8 +120,9 @@ async def broadcast_notification_events(ws_events: Sequence[Tuple[str, dict]]) -
 
 def _get_user_org_id(user: User) -> Optional[str]:
     """Safely resolve user's tenant organization ID with active membership fallback."""
-    if user.memberships:
-        active = [m for m in user.memberships if (getattr(m, "status", "active") or "").lower() == "active"]
+    memberships = get_loaded_memberships_sync(user)
+    if memberships:
+        active = [m for m in memberships if (getattr(m, "status", "active") or "").lower() == "active"]
         if user.organization_id and any(m.organization_id == user.organization_id for m in active):
             return user.organization_id
         if active:

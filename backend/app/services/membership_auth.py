@@ -84,14 +84,24 @@ def _map_non_active_status(raw_status: Optional[str]) -> tuple[str, str]:
     )
 
 
+def get_loaded_memberships_sync(user: Optional[User]) -> List[Membership]:
+    """Safely return loaded user Membership rows without triggering lazy or detached loads."""
+    if user is None:
+        return []
+    insp = sa_inspect(user)
+    if "memberships" not in insp.unloaded:
+        return list(user.memberships or [])
+    return []
+
+
 async def load_user_memberships(
     user: User,
     db: Optional[AsyncSession] = None,
 ) -> List[Membership]:
     """Return user's Membership rows using eager-loaded relation or DB query."""
-    insp = sa_inspect(user)
-    if "memberships" not in insp.unloaded:
-        return list(user.memberships or [])
+    loaded = get_loaded_memberships_sync(user)
+    if loaded or "memberships" not in sa_inspect(user).unloaded:
+        return loaded
     if db is None:
         return []
     res = await db.execute(
@@ -344,8 +354,7 @@ def get_authorized_org_ids_sync(user: User) -> Set[str]:
     When Membership rows are present, ONLY 'active' Membership organization IDs are included
     (never unconditionally adding stale user.organization_id).
     """
-    insp = sa_inspect(user)
-    memberships = list(user.memberships or []) if "memberships" not in insp.unloaded else []
+    memberships = get_loaded_memberships_sync(user)
     if memberships:
         return {
             m.organization_id
@@ -362,8 +371,7 @@ def get_user_org_role_sync(user: User, organization_id: str) -> str:
     Synchronously resolve user's effective canonical active role inside the target organization.
     Explicit non-active memberships or memberships in other orgs never fall back to User.role.
     """
-    insp = sa_inspect(user)
-    memberships = list(user.memberships or []) if "memberships" not in insp.unloaded else []
+    memberships = get_loaded_memberships_sync(user)
     if memberships:
         org_memberships = [m for m in memberships if m.organization_id == organization_id]
         if org_memberships:

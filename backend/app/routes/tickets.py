@@ -102,6 +102,7 @@ from backend.app.services.membership_auth import (
     get_authorized_org_ids_sync,
     get_user_org_role_sync,
     is_org_owner_sync,
+    load_user_memberships,
     normalize_org_role,
 )
 from backend.app.services.project_auth import (
@@ -1978,7 +1979,8 @@ async def _resolve_ticket_governance_context(
         }
 
     org_id = ticket.project.organization_id
-    org_memberships = [m for m in (user.memberships or []) if m.organization_id == org_id]
+    memberships = await load_user_memberships(user, db)
+    org_memberships = [m for m in memberships if m.organization_id == org_id]
     if org_memberships:
         in_org = any(m.status == "active" for m in org_memberships)
     else:

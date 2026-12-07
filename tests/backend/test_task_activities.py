@@ -9,7 +9,7 @@ from backend.app.main import app
 from backend.app.core.config import settings
 from backend.app.database import Base, get_db
 from backend.app.dependencies import get_current_active_user, get_current_user_id
-from backend.app.models import User, Organization, Task, TaskActivity, TaskComment, TaskAttachment, Ticket, Project
+from backend.app.models import User, Organization, Task, TaskActivity, TaskComment, TaskAttachment, Ticket, Project, ProjectMember
 
 # Direct non-pooled connection for test isolated schema
 async_direct_url = settings.DATABASE_URL.replace('-pooler', '')
@@ -91,6 +91,19 @@ async def test_task_activities_lifecycle():
             name="Alpha Project",
             key=prj_key,
             organization_id=org1_id,
+            lead_id=owner_user.id,
+        )
+        pm_owner = ProjectMember(
+            id=f"pm_o_{uuid.uuid4().hex[:6]}",
+            project_id=project1.id,
+            user_id=owner_user.id,
+            role="owner",
+        )
+        pm_member = ProjectMember(
+            id=f"pm_m_{uuid.uuid4().hex[:6]}",
+            project_id=project1.id,
+            user_id=member_user.id,
+            role="member",
         )
 
         ticket1 = Ticket(
@@ -107,7 +120,7 @@ async def test_task_activities_lifecycle():
         org2 = Organization(id=org2_id, name="Beta Org", slug=f"beta-{uuid.uuid4().hex[:6]}")
 
         async with session_factory() as s:
-            s.add_all([org1, org2, owner_user, member_user, foreign_user, project1, ticket1])
+            s.add_all([org1, org2, owner_user, member_user, foreign_user, project1, pm_owner, pm_member, ticket1])
             await s.commit()
 
         async def override_get_db():

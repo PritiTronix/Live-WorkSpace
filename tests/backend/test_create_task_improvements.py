@@ -9,7 +9,7 @@ from backend.app.main import app
 from backend.app.core.config import settings
 from backend.app.database import Base, get_db
 from backend.app.dependencies import get_current_active_user, get_current_user_id
-from backend.app.models import User, Organization, Task, TaskActivity, Ticket, TicketActivity, Project, Membership
+from backend.app.models import User, Organization, Task, TaskActivity, Ticket, TicketActivity, Project, ProjectMember, Membership
 
 # Direct non-pooled connection for test isolated schema
 async_direct_url = settings.DATABASE_URL.replace('-pooler', '')
@@ -163,10 +163,17 @@ async def test_create_task_improvements():
             reporter_id=foreign_user.id,
         )
 
+        pm_member = ProjectMember(
+            id=f"pm_{uuid.uuid4().hex[:6]}",
+            project_id=proj1.id,
+            user_id=user_member.id,
+            role="member",
+        )
+
         async with session_factory() as sess:
             sess.add_all([
                 org1, org2, user1, user_member, foreign_user, membership1,
-                proj1, proj2, proj_foreign, ticket1, ticket2, ticket_other_proj, ticket_foreign
+                proj1, proj2, proj_foreign, pm_member, ticket1, ticket2, ticket_other_proj, ticket_foreign
             ])
             await sess.commit()
 

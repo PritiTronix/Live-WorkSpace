@@ -9,20 +9,91 @@ Verifies:
 6. Unassigned tasks (assignee_id is None) are permitted.
 """
 import pytest
-from fastapi.testclient import TestClient
-from backend.app.main import create_application
+import httpx
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.pool import StaticPool
+
 from backend.app.core.security import create_access_token
+from backend.app.database import Base, get_db
+from backend.app.main import app
+from backend.app.models import Membership, Organization, User
 
 
 @pytest.fixture
-def client():
-    app = create_application()
-    with TestClient(app) as c:
-        yield c
+def anyio_backend():
+    return "asyncio"
 
 
-def test_assigner_and_assignee_workflow(client):
-    # Owner token
+@pytest.fixture(scope="function")
+async def isolated_client():
+    """Provide an isolated in-memory database seeded with owner, lead, and member accounts."""
+    engine = create_async_engine(
+        "sqlite+aiosqlite:///:memory:",
+        poolclass=StaticPool,
+        connect_args={"check_same_thread": False},
+        echo=False,
+    )
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+
+    session_factory = async_sessionmaker(bind=engine, class_=AsyncSession, expire_on_commit=False)
+
+    async with session_factory() as session:
+        org = Organization(id="org_01", name="Acme Workspace", slug="acme-workspace")
+        u_owner = User(
+            id="usr_01",
+            email="bhavesh@link-workspace.internal",
+            hashed_password="hash",
+            full_name="Bhavesh Owner",
+            role="owner",
+            organization_id="org_01",
+            is_active=True,
+        )
+        u_lead = User(
+            id="usr_02",
+            email="lead@link-workspace.internal",
+            hashed_password="hash",
+            full_name="Lead Assigner",
+            role="lead",
+            organization_id="org_01",
+            is_active=True,
+        )
+        u_member = User(
+            id="usr_03",
+            email="david@link-workspace.internal",
+            hashed_password="hash",
+            full_name="David Member",
+            role="member",
+            organization_id="org_01",
+            is_active=True,
+        )
+        session.add_all([
+            org,
+            u_owner,
+            u_lead,
+            u_member,
+            Membership(id="mem_01", user_id="usr_01", organization_id="org_01", role="owner", status="active"),
+            Membership(id="mem_02", user_id="usr_02", organization_id="org_01", role="lead", status="active"),
+            Membership(id="mem_03", user_id="usr_03", organization_id="org_01", role="member", status="active"),
+        ])
+        await session.commit()
+
+    async def override_get_db():
+        async with session_factory() as session:
+            yield session
+
+    app.dependency_overrides[get_db] = override_get_db
+    try:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            yield client
+    finally:
+        app.dependency_overrides.clear()
+        await engine.dispose()
+
+
+@pytest.mark.anyio
+async def test_assigner_and_assignee_workflow(isolated_client):
     owner_token = create_access_token(
         subject="usr_01",
         role="owner",
@@ -31,7 +102,6 @@ def test_assigner_and_assignee_workflow(client):
     )
     owner_headers = {"Authorization": f"Bearer {owner_token}"}
 
-    # Member token
     member_token = create_access_token(
         subject="usr_03",
         role="member",
@@ -49,7 +119,7 @@ def test_assigner_and_assignee_workflow(client):
         "priority": "high",
         "task_type": "feature",
     }
-    res = client.post("/api/v1/tasks", json=payload_full, headers=owner_headers)
+    res = await isolated_client.post("/api/v1/tasks", json=payload_full, headers=owner_headers)
     assert res.status_code == 201, res.text
     data = res.json()
     assert data["assignee_id"] == "usr_03"
@@ -65,7 +135,7 @@ def test_assigner_and_assignee_workflow(client):
         "title": "Task by Member with default assigner",
         "assignee_id": "usr_01",
     }
-    res_mem = client.post("/api/v1/tasks", json=payload_default_assigner, headers=member_headers)
+    res_mem = await isolated_client.post("/api/v1/tasks", json=payload_default_assigner, headers=member_headers)
     assert res_mem.status_code == 201, res_mem.text
     data_mem = res_mem.json()
     assert data_mem["assigner_id"] == "usr_03"
@@ -77,7 +147,7 @@ def test_assigner_and_assignee_workflow(client):
         "title": "Unauthorized assigner override",
         "assigner_id": "usr_01",
     }
-    res_forbidden = client.post("/api/v1/tasks", json=payload_forbidden, headers=member_headers)
+    res_forbidden = await isolated_client.post("/api/v1/tasks", json=payload_forbidden, headers=member_headers)
     assert res_forbidden.status_code == 403
 
     # 4. Invalid/non-org assignee -> 400 Bad Request
@@ -85,7 +155,7 @@ def test_assigner_and_assignee_workflow(client):
         "title": "Invalid Assignee Test",
         "assignee_id": "fake_user_id_999",
     }
-    res_invalid = client.post("/api/v1/tasks", json=payload_invalid_assignee, headers=owner_headers)
+    res_invalid = await isolated_client.post("/api/v1/tasks", json=payload_invalid_assignee, headers=owner_headers)
     assert res_invalid.status_code == 400
 
     # 5. Unassigned task (assignee_id is None)
@@ -93,6 +163,6 @@ def test_assigner_and_assignee_workflow(client):
         "title": "Unassigned Task Test",
         "assignee_id": None,
     }
-    res_unassigned = client.post("/api/v1/tasks", json=payload_unassigned, headers=owner_headers)
+    res_unassigned = await isolated_client.post("/api/v1/tasks", json=payload_unassigned, headers=owner_headers)
     assert res_unassigned.status_code == 201
     assert res_unassigned.json()["assignee"] is None

@@ -14,7 +14,11 @@ from sqlalchemy.orm import selectinload
 from sqlalchemy.ext.asyncio import AsyncSession
 from backend.app.core.config import settings
 from backend.app.core.websockets import ws_manager
-from backend.app.services.membership_auth import get_authorized_org_ids_sync, normalize_org_role
+from backend.app.services.membership_auth import (
+    get_authorized_org_ids_sync,
+    load_user_memberships,
+    normalize_org_role,
+)
 from backend.app.services.project_auth import (
     accessible_project_filter as central_accessible_project_filter,
     broadcast_project_ws,
@@ -1544,10 +1548,11 @@ async def delete_discussion_attachment(
         else current_user.organization_id
     )
 
+    user_memberships = await load_user_memberships(current_user, db)
     is_owner_or_admin = (
         current_user.role in ("owner", "admin") or
         is_org_owner(current_user, org_id) or
-        any(m.organization_id == org_id and m.role in ("owner", "admin") and m.status == "active" for m in (current_user.memberships or []))
+        any(m.organization_id == org_id and m.role in ("owner", "admin") and m.status == "active" for m in user_memberships)
     )
 
     if att.uploader_id != current_user.id and not is_owner_or_admin:

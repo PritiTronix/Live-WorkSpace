@@ -373,6 +373,7 @@ async def test_ticket_task_integration():
                 assert tnum1 in p_act.details
 
     finally:
+        app.dependency_overrides.clear()
         # Clean up isolated schema
         async with engine.begin() as db_conn:
             await db_conn.execute(text(f"DROP SCHEMA IF EXISTS {test_schema} CASCADE;"))
