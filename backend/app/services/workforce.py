@@ -59,6 +59,7 @@ from backend.app.enums import PresenceStatus, AccountState, OPEN_TICKET_STATUSES
 from backend.app.models import User, Membership, Project, Task, Ticket, UserInvitation
 from backend.app.core.websockets import ws_manager
 from backend.app.services.membership_auth import normalize_org_role
+from backend.app.utils.user_prefs import extract_user_bio
 
 # Baseline capacity assumption: 5 concurrent open items (tasks + tickets) per available member = 100% load
 PER_MEMBER_CAPACITY: int = 5
@@ -369,6 +370,7 @@ async def get_organization_workforce_data(
             "phone": u.phone,
             "slack_handle": u.slack_handle,
             "on_call_role": u.on_call_role,
+            "bio": extract_user_bio(u),
             "active_tasks_count": u_tasks,
             "active_tickets_count": u_tickets,
             "active_items_count": u_tasks + u_tickets,

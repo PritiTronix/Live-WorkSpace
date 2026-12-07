@@ -42,7 +42,7 @@ export const ProtectedRoute = ({ children }) => {
   // 1. Neutral loading state with no flash of the dashboard or onboarding
   if (isLoading) {
     return (
-      <div className="min-h-screen bg-[#F9F9FB] flex flex-col items-center justify-center p-6 text-center">
+      <div className="min-h-screen bg-canvas-main flex flex-col items-center justify-center p-6 text-center">
         <div className="w-10 h-10 border-3 border-indigo-600/20 border-t-indigo-600 rounded-full animate-spin mb-4" />
         <p className="font-body text-sm font-medium text-text-secondary animate-pulse">
           Verifying workspace authorization...
@@ -54,7 +54,7 @@ export const ProtectedRoute = ({ children }) => {
   // 2. Non-401 Error State: session preserved with Retry and Logout buttons
   if (error && !isAuthenticated) {
     return (
-      <div className="min-h-screen bg-[#F9F9FB] flex flex-col items-center justify-center p-6 text-center">
+      <div className="min-h-screen bg-canvas-main flex flex-col items-center justify-center p-6 text-center">
         <div className="w-12 h-12 rounded-xl bg-amber-50 border border-amber-200 flex items-center justify-center text-amber-600 mb-4 shadow-xs">
           <AlertTriangle className="w-6 h-6" />
         </div>
@@ -184,9 +184,10 @@ export const ProtectedRoute = ({ children }) => {
     );
   }
 
-  // 4B. organization_required true: workspace routes redirect to /onboarding or /onboarding/waiting
+  // 4B. organization_required true: workspace & profile completion routes redirect to /onboarding or /onboarding/waiting
+  const isProfileOnboarding = currentPath === '/onboarding/profile' || currentPath === '/onboarding/profile/';
   if (isOrgRequired) {
-    if (isWorkspace) {
+    if (isWorkspace || isProfileOnboarding) {
       const destination = hasPendingJoinRequest ? '/onboarding/waiting' : '/onboarding';
       return <Navigate to={destination} replace />;
     }
@@ -195,9 +196,10 @@ export const ProtectedRoute = ({ children }) => {
     }
   }
 
-  // 5. organization_required false: onboarding routes redirect to /workspace/dashboard
+  // 5. organization_required false: org onboarding routes redirect to /workspace/dashboard,
+  // while /onboarding/profile remains accessible for post-org profile completion without forcing existing users.
   if (!isOrgRequired) {
-    if (isOnboarding) {
+    if (isOnboarding && !isProfileOnboarding) {
       return <Navigate to="/workspace/dashboard" replace />;
     }
   }

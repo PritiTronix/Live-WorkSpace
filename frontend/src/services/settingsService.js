@@ -73,6 +73,16 @@ export const settingsService = {
     return response.data;
   },
 
+  getPersonalAppearance: async () => {
+    const response = await apiClient.get('/users/me/appearance');
+    return response.data;
+  },
+
+  updatePersonalAppearance: async (data) => {
+    const response = await apiClient.patch('/users/me/appearance', data);
+    return response.data;
+  },
+
   updateProfile: async (data) => {
     const response = await apiClient.patch('/users/me', data);
     return response.data;

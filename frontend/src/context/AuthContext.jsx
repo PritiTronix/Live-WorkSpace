@@ -197,10 +197,24 @@ export const AuthProvider = ({ children }) => {
       }
     };
 
+    const handleUserSync = (event) => {
+      const updated = event?.detail;
+      if (updated && isMountedRef.current) {
+        setAuthState((prev) => ({
+          ...prev,
+          user: prev.user ? { ...prev.user, ...updated } : updated,
+        }));
+      }
+    };
+
     window.addEventListener('workspace-access-revoked', handleWorkspaceRevoked);
+    window.addEventListener('user-profile-updated', handleUserSync);
+    window.addEventListener('auth-user-updated', handleUserSync);
     return () => {
       isMountedRef.current = false;
       window.removeEventListener('workspace-access-revoked', handleWorkspaceRevoked);
+      window.removeEventListener('user-profile-updated', handleUserSync);
+      window.removeEventListener('auth-user-updated', handleUserSync);
     };
   }, [refreshUser]);
 

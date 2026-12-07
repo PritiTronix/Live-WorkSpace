@@ -22,10 +22,11 @@ from backend.app.dependencies import get_current_active_user, get_current_user_i
 from backend.app.core.security import verify_password, get_password_hash
 from backend.app.models import (
     AuditLog, User, Ticket, Task, ProjectMember, Project, UserInvitation,
-    ProjectActivity, Organization, RCARecord, Membership
+    ProjectActivity, Organization, RCARecord, Membership, WorkspaceSetting
 )
 from backend.app.schemas import (
     UserRead, UserUpdateProfile, UserChangePassword, UserInviteRequest, UserUpdateRole,
+    UserAppearanceUpdate,
     OperationalVelocity, ActiveOperationalQueue, QueueItem, OrganizationSummary, UserMembershipRead
 )
 from backend.app.core.websockets import ws_manager
@@ -38,6 +39,13 @@ from backend.app.utils.address_builder import (
     generate_org_logo_signed_url,
 )
 from backend.app.utils.image_validation import validate_image_signature
+from backend.app.utils.user_prefs import (
+    extract_user_bio,
+    merge_user_bio,
+    extract_user_appearance,
+    merge_user_appearance,
+    resolve_effective_appearance,
+)
 from backend.app.services.workforce import (
     get_organization_workforce_data,
     compute_user_presence,
@@ -279,6 +287,8 @@ async def build_user_profile_response(user: User, db: AsyncSession) -> UserRead:
         timezone=user.timezone,
         last_active_at=user.last_active_at,
         on_call_role=user.on_call_role,
+        bio=extract_user_bio(user),
+        appearance_preferences=extract_user_appearance(user),
         organization_id=effective_org_id,
         organization_required=org_required,
         membership_status=auth_ctx.membership_status,
@@ -334,31 +344,34 @@ async def _process_user_profile_update(
     payload: UserUpdateProfile,
     db: AsyncSession
 ) -> UserRead:
+    fields_set = payload.model_fields_set
     if payload.full_name is not None:
         clean_name = payload.full_name.strip()
         if clean_name:
             current_user.full_name = clean_name
-    if payload.display_name is not None:
-        current_user.display_name = payload.display_name.strip() or None
-    if payload.title is not None:
-        current_user.title = payload.title.strip() or None
-    if payload.department is not None:
-        current_user.department = payload.department.strip() or None
-    if payload.phone is not None:
-        current_user.phone = payload.phone.strip() or None
-    if payload.slack_handle is not None:
-        current_user.slack_handle = payload.slack_handle.strip().lstrip("@") or None
-    if payload.avatar_url is not None:
-        clean_avatar = payload.avatar_url.strip()
+    if "display_name" in fields_set:
+        current_user.display_name = payload.display_name.strip() if payload.display_name else None
+    if "title" in fields_set:
+        current_user.title = payload.title.strip() if payload.title else None
+    if "department" in fields_set:
+        current_user.department = payload.department.strip() if payload.department else None
+    if "phone" in fields_set:
+        current_user.phone = payload.phone.strip() if payload.phone else None
+    if "slack_handle" in fields_set:
+        current_user.slack_handle = payload.slack_handle.strip().lstrip("@") if payload.slack_handle else None
+    if "avatar_url" in fields_set:
+        clean_avatar = payload.avatar_url.strip() if payload.avatar_url else ""
         if not clean_avatar:
             delete_user_avatar_file(current_user.id)
             current_user.avatar_url = None
         else:
             current_user.avatar_url = clean_avatar
-    if payload.timezone is not None:
-        current_user.timezone = payload.timezone.strip() or None
-    if payload.on_call_role is not None:
-        current_user.on_call_role = payload.on_call_role.strip() or None
+    if "timezone" in fields_set:
+        current_user.timezone = payload.timezone.strip() if payload.timezone else None
+    if "on_call_role" in fields_set:
+        current_user.on_call_role = payload.on_call_role.strip() if payload.on_call_role else None
+    if "bio" in fields_set:
+        merge_user_bio(current_user, payload.bio)
 
     await db.commit()
     await db.refresh(current_user)
@@ -394,9 +407,12 @@ async def upload_user_avatar_by_id(
     return await _process_avatar_upload(current_user, file, db)
 
 
+MAX_AVATAR_BYTES = 5 * 1024 * 1024
+
+
 async def _process_avatar_upload(current_user: User, file: UploadFile, db: AsyncSession) -> UserRead:
-    content = await file.read()
-    if len(content) > 5 * 1024 * 1024:
+    content = await file.read(MAX_AVATAR_BYTES + 1)
+    if len(content) > MAX_AVATAR_BYTES:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="File size exceeds maximum allowed 5MB limit."
@@ -549,6 +565,77 @@ async def get_user_avatar_file(
             "Cache-Control": "private, max-age=3600"
         }
     )
+
+
+async def _resolve_user_appearance_payload(user: User, db: AsyncSession) -> Dict[str, Any]:
+    """Return resolved personal appearance preferences, falling back to active org default only if unset."""
+    ws_appearance_config = None
+    if user.organization_id:
+        res = await db.execute(
+            select(WorkspaceSetting.appearance_config).where(
+                WorkspaceSetting.organization_id == user.organization_id
+            )
+        )
+        ws_appearance_config = res.scalar_one_or_none()
+    return resolve_effective_appearance(user, ws_appearance_config)
+
+
+@router.get("/me/appearance")
+async def get_my_appearance_preferences(
+    current_user: User = Depends(get_current_active_user),
+    db: AsyncSession = Depends(get_db),
+) -> Dict[str, Any]:
+    """Retrieve personal appearance preferences for the authenticated user."""
+    return await _resolve_user_appearance_payload(current_user, db)
+
+
+@router.patch("/me/appearance")
+async def update_my_appearance_preferences(
+    payload: UserAppearanceUpdate,
+    current_user: User = Depends(get_current_active_user),
+    db: AsyncSession = Depends(get_db),
+) -> Dict[str, Any]:
+    """Persist personal appearance preferences for the authenticated user only."""
+    patch = payload.model_dump(exclude_unset=True)
+    updated = merge_user_appearance(current_user, patch)
+    await db.commit()
+    await db.refresh(current_user)
+    return {**updated, "source": "personal"}
+
+
+@router.get("/{user_id}/appearance")
+async def get_user_appearance_by_id(
+    user_id: str,
+    current_user: User = Depends(get_current_active_user),
+    db: AsyncSession = Depends(get_db),
+) -> Dict[str, Any]:
+    """Retrieve appearance preferences for own user ID only."""
+    if user_id != current_user.id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You are not authorized to view another user's personal appearance preferences.",
+        )
+    return await _resolve_user_appearance_payload(current_user, db)
+
+
+@router.patch("/{user_id}/appearance")
+async def update_user_appearance_by_id(
+    user_id: str,
+    payload: UserAppearanceUpdate,
+    current_user: User = Depends(get_current_active_user),
+    db: AsyncSession = Depends(get_db),
+) -> Dict[str, Any]:
+    """Persist appearance preferences for own user ID only."""
+    if user_id != current_user.id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You are not authorized to modify another user's personal appearance preferences.",
+        )
+    patch = payload.model_dump(exclude_unset=True)
+    updated = merge_user_appearance(current_user, patch)
+    await db.commit()
+    await db.refresh(current_user)
+    return {**updated, "source": "personal"}
 
 
 @router.post("/change-password")
@@ -1178,6 +1265,7 @@ async def get_user_member_detail(
         "last_active": user.last_active_at.isoformat() if user.last_active_at else None,
         "last_active_at": user.last_active_at.isoformat() if user.last_active_at else None,
         "on_call_role": user.on_call_role,
+        "bio": extract_user_bio(user),
         "workload_percentage": workload_val,
         "workload": {
             "percentage": workload_val,

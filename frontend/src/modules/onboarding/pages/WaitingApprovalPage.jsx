@@ -46,11 +46,13 @@ export const WaitingApprovalPage = () => {
         return;
       }
 
-      // If approved -> force fresh session check -> dashboard
+      // If approved -> force fresh session check -> profile completion (for new users) or dashboard
       if (targetReq.status === 'approved') {
         const refreshedUser = await refreshUser({ force: true });
         if (refreshedUser && !refreshedUser.organization_required) {
-          navigate('/workspace/dashboard', { replace: true });
+          const destination =
+            refreshedUser.onboarding_completed === false ? '/onboarding/profile' : '/workspace/dashboard';
+          navigate(destination, { replace: true });
         } else {
           navigate('/workspace/dashboard', { replace: true });
         }

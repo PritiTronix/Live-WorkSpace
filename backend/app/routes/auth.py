@@ -20,6 +20,7 @@ from backend.app.schemas import (
 )
 from backend.app.services.membership_auth import resolve_user_membership_context
 from backend.app.utils.address_builder import generate_org_logo_signed_url
+from backend.app.utils.user_prefs import extract_user_bio, extract_user_appearance
 from sqlalchemy import inspect as sa_inspect
 from sqlalchemy.orm import selectinload, joinedload 
 from backend.app.middleware.query_counter import get_current_query_count
@@ -117,6 +118,8 @@ async def build_user_auth_response(user: User, db: AsyncSession) -> UserRead:
         timezone=user.timezone,
         last_active_at=user.last_active_at,
         on_call_role=user.on_call_role,
+        bio=extract_user_bio(user),
+        appearance_preferences=extract_user_appearance(user),
         organization_id=effective_org_id,
         organization_required=org_required,
         membership_status=auth_ctx.membership_status,

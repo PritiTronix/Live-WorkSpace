@@ -1,13 +1,14 @@
 import html
 import re
 from datetime import datetime
-from typing import Optional, List, Dict, Any
+from typing import Optional, List, Dict, Any, Literal
 from pydantic import (
     BaseModel, EmailStr, ConfigDict, Field,
     field_validator, model_validator, ValidationInfo, field_serializer
 )
 from backend.app.core.security import validate_password_strength
 from backend.app.utils.address_builder import build_public_url
+from backend.app.utils.user_prefs import extract_user_bio, extract_user_appearance
 
 
 class BaseSchema(BaseModel):
@@ -31,6 +32,7 @@ class UserBase(BaseSchema):
     timezone: Optional[str] = None
     last_active_at: Optional[datetime] = None
     on_call_role: Optional[str] = None
+    bio: Optional[str] = None
     presence: Optional[str] = "offline"
     account_state: Optional[str] = "active"
     is_available: Optional[bool] = True
@@ -158,6 +160,7 @@ class UserRead(UserBase):
     access_revoked_reason: Optional[str] = None
     memberships: List[UserMembershipRead] = []
     created_at: datetime
+    appearance_preferences: Optional[Dict[str, Any]] = None
     operational_velocity: Optional[OperationalVelocity] = None
     active_queue: Optional[ActiveOperationalQueue] = None
     organization_summary: Optional[OrganizationSummary] = Field(default=None, serialization_alias="organization")
@@ -169,6 +172,8 @@ class UserRead(UserBase):
             raw_dict = {}
             for col in data.__table__.columns.keys():
                 raw_dict[col] = getattr(data, col, None)
+            raw_dict["bio"] = extract_user_bio(data)
+            raw_dict["appearance_preferences"] = extract_user_appearance(data)
             raw_dict["organization_required"] = getattr(data, "organization_required", False)
             raw_dict["membership_status"] = getattr(data, "membership_status", None)
             raw_dict["access_revoked_reason"] = getattr(data, "access_revoked_reason", None)
@@ -217,6 +222,7 @@ class UserUpdateProfile(BaseSchema):
     on_call_role: Optional[str] = None
     phone: Optional[str] = None
     slack_handle: Optional[str] = None
+    bio: Optional[str] = None
 
     @field_validator("full_name")
     @classmethod
@@ -241,6 +247,18 @@ class UserUpdateProfile(BaseSchema):
             raise ValueError("Phone number must be in valid E.164 format (e.g. +14155552671)")
         return v_clean
 
+    @field_validator("bio")
+    @classmethod
+    def validate_bio(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return None
+        v_clean = v.strip()
+        if not v_clean:
+            return None
+        if len(v_clean) > 500:
+            raise ValueError("Bio cannot exceed 500 characters")
+        return v_clean
+
     @field_validator("display_name", "title", "department", "avatar_url", "timezone", "on_call_role", "slack_handle")
     @classmethod
     def empty_str_to_none(cls, v: Optional[str]) -> Optional[str]:
@@ -248,6 +266,14 @@ class UserUpdateProfile(BaseSchema):
             return None
         v_clean = v.strip()
         return v_clean if v_clean else None
+
+
+class UserAppearanceUpdate(BaseSchema):
+    theme: Optional[Literal["light", "dark", "system"]] = None
+    sidebar_mode: Optional[Literal["expanded", "collapsed"]] = None
+    density: Optional[Literal["comfortable", "compact"]] = None
+    high_contrast: Optional[bool] = None
+    compact_tables: Optional[bool] = None
 
 
 class UserChangePassword(BaseSchema):

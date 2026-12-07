@@ -27,6 +27,7 @@ import {
 import { apiClient } from '../../../services/api';
 import EditProfileModal from '../components/EditProfileModal';
 import ChangePasswordModal from '../components/ChangePasswordModal';
+import { calculateProfileCompletion } from '../../../utils/profileCompletion';
 
 export const UserProfilePage = () => {
   const navigate = useNavigate();
@@ -105,6 +106,7 @@ export const UserProfilePage = () => {
   const opVelocity = user?.operational_velocity;
   const activeQueue = user?.active_queue;
   const orgInfo = user?.organization;
+  const profileCompletion = calculateProfileCompletion(user);
 
   const severityColor = (sev) => {
     const s = (sev || '').toLowerCase();
@@ -218,6 +220,11 @@ export const UserProfilePage = () => {
                   <p className="text-sm text-[#5C5C70] dark:text-[#a0a0b8] flex items-center gap-1.5 font-medium">
                     <Server className="w-4 h-4 text-[#9C9CA9]" />
                     <span>{user.department}</span>
+                  </p>
+                )}
+                {user?.bio && (
+                  <p className="text-sm text-[#5C5C70] dark:text-[#bab8d6] max-w-2xl leading-relaxed">
+                    {user.bio}
                   </p>
                 )}
                 <div className="flex flex-wrap items-center gap-x-5 gap-y-1.5 pt-1 text-[#9C9CA9] text-xs">
@@ -471,6 +478,43 @@ export const UserProfilePage = () => {
 
           {/* Column 2: Account, Security & Work Environment (5 Cols) */}
           <div className="lg:col-span-5 flex flex-col space-y-6">
+            {/* Real Calculated Profile Completion Card */}
+            <div className="bg-white dark:bg-[#1a1b32] rounded-2xl p-6 border border-[#E5E5EF] dark:border-[#2e2f41] shadow-xs space-y-3">
+              <div className="flex items-center justify-between">
+                <div>
+                  <h3 className="text-base font-bold text-[#141529] dark:text-white">
+                    Profile Completeness
+                  </h3>
+                  <p className="text-xs text-[#9C9CA9]">
+                    {profileCompletion.completedCount} of {profileCompletion.totalCount} fields completed
+                  </p>
+                </div>
+                <span className="text-xl font-extrabold text-[#6040F0] dark:text-[#a796ff] tabular-nums">
+                  {profileCompletion.percentage}%
+                </span>
+              </div>
+              <div className="w-full h-2 rounded-full bg-[#E5E5EF] dark:bg-[#242542] overflow-hidden">
+                <div
+                  className="h-2 rounded-full bg-[#6040F0] transition-all duration-300"
+                  style={{ width: `${profileCompletion.percentage}%` }}
+                />
+              </div>
+              {profileCompletion.missingFields.length > 0 && (
+                <div className="flex items-center justify-between gap-2 pt-1">
+                  <span className="text-xs text-[#5C5C70] dark:text-[#a0a0b8] truncate">
+                    Missing: {profileCompletion.missingFields.map((f) => f.label).join(', ')}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setIsEditModalOpen(true)}
+                    className="text-xs font-bold text-[#6040F0] dark:text-[#a796ff] hover:underline shrink-0 cursor-pointer"
+                  >
+                    Complete
+                  </button>
+                </div>
+              )}
+            </div>
+
             {/* Authentication & Security Information - Strictly Real Data */}
             <div className="bg-white dark:bg-[#1a1b32] rounded-2xl p-6 border border-[#E5E5EF] dark:border-[#2e2f41] shadow-xs">
               <div className="flex items-center justify-between pb-4 border-b border-[#E5E5EF] dark:border-[#2e2f41]">

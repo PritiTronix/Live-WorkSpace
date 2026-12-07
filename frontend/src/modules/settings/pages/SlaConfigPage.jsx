@@ -30,11 +30,17 @@ import {
   Trash2,
   Plus,
   X,
-  AlertCircle
+  AlertCircle,
+  Sun,
+  Moon,
+  Laptop,
+  RotateCcw
 } from 'lucide-react';
 import { settingsService } from '../../../services/settingsService';
 import { authService, connectNotificationsWebSocket, getApiErrorMessage } from '../../../services/api';
 import AuthContext from '../../../context/AuthContext';
+import { useTheme } from '../../../context/ThemeContext';
+import { normalizeAppearancePreferences } from '../../../utils/themeResolution';
 import WorkspaceSettingsSection from '../components/WorkspaceSettingsSection';
 import { RolesPermissionsSection } from '../../roles-permissions';
 import { MemberManagementSection } from '../../members';
@@ -261,16 +267,31 @@ export const SlaConfigPage = ({ initialTab = 'sla' }) => {
   });
   const [notifSaving, setNotifSaving] = useState(false);
 
-  // Appearance state
-  const [appearanceForm, setAppearanceForm] = useState({
-    theme: 'dark',
-    accent_color: '#6040F0',
-    density: 'comfortable',
-    sidebar_mode: 'expanded',
-    high_contrast: false,
-    compact_tables: false
-  });
-  const [appearanceSaving, setAppearanceSaving] = useState(false);
+  // Appearance state (persisted per-user via ThemeContext; workspace defaults preserved for Owner/Admin)
+  const {
+    savedAppearance,
+    appearanceSource,
+    resolvedTheme,
+    systemPrefersDark,
+    saving: themeSaving,
+    previewAppearance,
+    resetPreview,
+    savePersonalAppearance,
+  } = useTheme();
+  const [appearanceForm, setAppearanceForm] = useState(() =>
+    normalizeAppearancePreferences(savedAppearance)
+  );
+  const [workspaceAppearanceSaving, setWorkspaceAppearanceSaving] = useState(false);
+
+  useEffect(() => {
+    setAppearanceForm(normalizeAppearancePreferences(savedAppearance));
+  }, [savedAppearance]);
+
+  useEffect(() => {
+    return () => {
+      resetPreview();
+    };
+  }, [resetPreview]);
 
   const [loading, setLoading] = useState(true);
   const [toastMessage, setToastMessage] = useState(null);
@@ -400,10 +421,10 @@ export const SlaConfigPage = ({ initialTab = 'sla' }) => {
     const fetchData = async () => {
       try {
         setLoading(true);
-        const [slaData, notifData, appData] = await Promise.allSettled([
+        const [slaData, notifData, personalAppData] = await Promise.allSettled([
           settingsService.getSlaConfig(),
           settingsService.getNotificationPreferences(),
-          settingsService.getAppearance()
+          settingsService.getPersonalAppearance()
         ]);
 
         if (slaData.status === 'fulfilled' && slaData.value) {
@@ -434,8 +455,8 @@ export const SlaConfigPage = ({ initialTab = 'sla' }) => {
         if (notifData.status === 'fulfilled' && notifData.value) {
           setNotifForm((prev) => ({ ...prev, ...notifData.value }));
         }
-        if (appData.status === 'fulfilled' && appData.value) {
-          setAppearanceForm((prev) => ({ ...prev, ...appData.value }));
+        if (personalAppData.status === 'fulfilled' && personalAppData.value) {
+          setAppearanceForm(normalizeAppearancePreferences(personalAppData.value));
         }
       } catch (err) {
         console.error('Failed to load settings:', err);
@@ -815,18 +836,46 @@ export const SlaConfigPage = ({ initialTab = 'sla' }) => {
     }
   };
 
-  // Save Appearance
+  const updateAppearanceDraft = (updater) => {
+    setAppearanceForm((prev) => {
+      const next = normalizeAppearancePreferences(
+        typeof updater === 'function' ? updater(prev) : { ...prev, ...updater }
+      );
+      previewAppearance(next);
+      return next;
+    });
+  };
+
+  // Save Personal Appearance (available to all authenticated users including Viewer)
   const handleSaveAppearance = async () => {
     try {
-      setAppearanceSaving(true);
-      await settingsService.updateAppearance(appearanceForm);
-      triggerToast('Appearance settings successfully saved.');
+      const persisted = await savePersonalAppearance(appearanceForm);
+      setAppearanceForm(normalizeAppearancePreferences(persisted));
+      triggerToast('Personal appearance preferences saved.');
     } catch (err) {
-      console.error('Error saving appearance:', err);
-      triggerToast('Failed to save appearance.');
-    } finally {
-      setAppearanceSaving(false);
+      console.error('Error saving personal appearance:', err);
+      triggerToast(getApiErrorMessage(err, 'Failed to save appearance preferences.'));
     }
+  };
+
+  // Save Workspace Default Appearance (Owner / Admin only)
+  const handleSaveWorkspaceAppearanceDefault = async () => {
+    if (!canEdit) return;
+    try {
+      setWorkspaceAppearanceSaving(true);
+      await settingsService.updateAppearance(appearanceForm);
+      triggerToast('Workspace default appearance saved for new members.');
+    } catch (err) {
+      console.error('Error saving workspace appearance:', err);
+      triggerToast(getApiErrorMessage(err, 'Failed to save workspace default appearance.'));
+    } finally {
+      setWorkspaceAppearanceSaving(false);
+    }
+  };
+
+  const handleResetAppearancePreview = () => {
+    resetPreview();
+    setAppearanceForm(normalizeAppearancePreferences(savedAppearance));
   };
 
   const toggleNotifCheckbox = (rowKey, channel) => {
@@ -2086,109 +2135,209 @@ export const SlaConfigPage = ({ initialTab = 'sla' }) => {
           </div>
         </section>
 
-        {/* SECTION 3: Appearance Settings */}
+        {/* SECTION 3: Appearance Settings (Prompt 78) */}
         <section
-          className={`bg-white dark:bg-[#1a1b32] rounded-2xl p-6 lg:p-8 border border-[#E5E5EF] dark:border-[#2e2f41] shadow-xs flex flex-col space-y-6 ${
+          className={`bg-surface-card rounded-2xl p-6 lg:p-8 border border-border-subtle shadow-xs flex flex-col space-y-6 ${
             activeTab !== 'appearance' && activeTab !== 'all' ? 'hidden' : ''
           }`}
           id="appearance-section"
         >
           <div className="flex flex-col md:flex-row md:items-start justify-between gap-4">
             <div className="max-w-3xl">
-              <h2 className="text-xl font-bold text-[#141529] dark:text-white tracking-tight">
-                Interface Customization &amp; Visual Theme
-              </h2>
-              <p className="text-sm text-[#5C5C70] dark:text-[#a0a0b8] mt-1">
-                Customize operational color tones, contrast thresholds, and screen layout density.
+              <div className="flex flex-wrap items-center gap-2.5">
+                <h2 className="text-xl font-bold text-text-primary tracking-tight">
+                  Interface Customization &amp; Visual Theme
+                </h2>
+                <span className="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-canvas-lavender text-primary border border-border-subtle">
+                  {appearanceSource === 'personal' ? 'Personal Preference' : 'Default'}
+                </span>
+              </div>
+              <p className="text-sm text-text-secondary mt-1">
+                Customize your personal Light, Dark, or System theme and sidebar layout. Changes apply only to your account and do not affect other team members or workspace branding.
               </p>
+            </div>
+            <div className="flex items-center gap-2 px-3 py-1.5 rounded-xl bg-canvas-main border border-border-subtle text-xs font-semibold text-text-secondary shrink-0">
+              {resolvedTheme === 'dark' ? (
+                <Moon className="w-3.5 h-3.5 text-primary" />
+              ) : (
+                <Sun className="w-3.5 h-3.5 text-[#F8A040]" />
+              )}
+              <span>
+                Active: <strong className="text-text-primary capitalize">{resolvedTheme}</strong>
+                {appearanceForm.theme === 'system' ? ' (Following OS)' : ''}
+              </span>
             </div>
           </div>
 
           <div className="space-y-6">
             {/* Theme Mode */}
-            <div className="bg-[#F9F9FB] dark:bg-[#141529] rounded-xl p-5 border border-[#E5E5EF] dark:border-[#2e2f41] flex flex-col space-y-4">
-              <div className="flex items-center justify-between">
+            <div className="bg-canvas-main rounded-xl p-5 border border-border-subtle flex flex-col space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
-                  <h3 className="text-base font-bold text-[#141529] dark:text-white">Color Theme</h3>
-                  <p className="text-xs text-[#5C5C70] dark:text-[#a0a0b8]">Select UI appearance mode</p>
+                  <h3 className="text-base font-bold text-text-primary">Color Theme</h3>
+                  <p className="text-xs text-text-secondary">
+                    Choose Light, Dark, or follow your operating system theme automatically
+                  </p>
                 </div>
+                {appearanceForm.theme === 'system' && (
+                  <span className="text-xs font-semibold text-primary bg-canvas-lavender px-2.5 py-1 rounded-lg border border-border-subtle">
+                    OS currently reports: {systemPrefersDark ? 'Dark' : 'Light'}
+                  </span>
+                )}
               </div>
 
               <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
                 <button
                   type="button"
-                  onClick={() => setAppearanceForm((p) => ({ ...p, theme: 'dark' }))}
-                  className={`p-4 rounded-xl border text-left transition-all cursor-pointer ${
-                    appearanceForm.theme === 'dark'
-                      ? 'bg-[#1a1b32] border-[#6040F0] text-white ring-2 ring-[#6040F0]/20'
-                      : 'bg-white dark:bg-[#1a1b32] border-[#E5E5EF] dark:border-[#2e2f41] text-[#5C5C70]'
-                  }`}
-                >
-                  <span className="text-sm font-bold block mb-1">Dark Mode</span>
-                  <span className="text-xs text-[#9C9CA9]">High contrast, reduced glare</span>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => setAppearanceForm((p) => ({ ...p, theme: 'light' }))}
+                  onClick={() => updateAppearanceDraft({ theme: 'light' })}
                   className={`p-4 rounded-xl border text-left transition-all cursor-pointer ${
                     appearanceForm.theme === 'light'
-                      ? 'bg-white border-[#6040F0] text-[#141529] ring-2 ring-[#6040F0]/20'
-                      : 'bg-white dark:bg-[#1a1b32] border-[#E5E5EF] dark:border-[#2e2f41] text-[#5C5C70]'
+                      ? 'bg-surface-card border-btn-primary text-text-primary ring-2 ring-[#6040F0]/25'
+                      : 'bg-surface-card border-border-subtle text-text-secondary hover:border-primary/40'
                   }`}
                 >
-                  <span className="text-sm font-bold block mb-1">Light Mode</span>
-                  <span className="text-xs text-[#9C9CA9]">Crisp daytime visibility</span>
+                  <div className="flex items-center justify-between mb-2">
+                    <div className="w-8 h-8 rounded-lg bg-[#F9F9FB] border border-[#E5E5EF] flex items-center justify-center text-[#F8A040]">
+                      <Sun className="w-4 h-4" />
+                    </div>
+                    {appearanceForm.theme === 'light' && (
+                      <Check className="w-4 h-4 text-primary" />
+                    )}
+                  </div>
+                  <span className="text-sm font-bold text-text-primary block mb-0.5">Light Mode</span>
+                  <span className="text-xs text-text-muted">Crisp daytime visibility</span>
                 </button>
 
                 <button
                   type="button"
-                  onClick={() => setAppearanceForm((p) => ({ ...p, theme: 'system' }))}
+                  onClick={() => updateAppearanceDraft({ theme: 'dark' })}
                   className={`p-4 rounded-xl border text-left transition-all cursor-pointer ${
-                    appearanceForm.theme === 'system'
-                      ? 'bg-[#eeecff] dark:bg-[#2e2f41] border-[#6040F0] text-[#6040F0] ring-2 ring-[#6040F0]/20'
-                      : 'bg-white dark:bg-[#1a1b32] border-[#E5E5EF] dark:border-[#2e2f41] text-[#5C5C70]'
+                    appearanceForm.theme === 'dark'
+                      ? 'bg-surface-card border-btn-primary text-text-primary ring-2 ring-[#6040F0]/25'
+                      : 'bg-surface-card border-border-subtle text-text-secondary hover:border-primary/40'
                   }`}
                 >
-                  <span className="text-sm font-bold block mb-1">System Default</span>
-                  <span className="text-xs text-[#9C9CA9]">Follow OS settings</span>
+                  <div className="flex items-center justify-between mb-2">
+                    <div className="w-8 h-8 rounded-lg bg-[#141529] border border-[#2e2f41] flex items-center justify-center text-[#a796ff]">
+                      <Moon className="w-4 h-4" />
+                    </div>
+                    {appearanceForm.theme === 'dark' && (
+                      <Check className="w-4 h-4 text-primary" />
+                    )}
+                  </div>
+                  <span className="text-sm font-bold text-text-primary block mb-0.5">Dark Mode</span>
+                  <span className="text-xs text-text-muted">High contrast, reduced glare</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => updateAppearanceDraft({ theme: 'system' })}
+                  className={`p-4 rounded-xl border text-left transition-all cursor-pointer ${
+                    appearanceForm.theme === 'system'
+                      ? 'bg-surface-card border-btn-primary text-text-primary ring-2 ring-[#6040F0]/25'
+                      : 'bg-surface-card border-border-subtle text-text-secondary hover:border-primary/40'
+                  }`}
+                >
+                  <div className="flex items-center justify-between mb-2">
+                    <div className="w-8 h-8 rounded-lg bg-canvas-lavender border border-border-subtle flex items-center justify-center text-primary">
+                      <Laptop className="w-4 h-4" />
+                    </div>
+                    {appearanceForm.theme === 'system' && (
+                      <Check className="w-4 h-4 text-primary" />
+                    )}
+                  </div>
+                  <span className="text-sm font-bold text-text-primary block mb-0.5">System Default</span>
+                  <span className="text-xs text-text-muted">Sync automatically with OS</span>
                 </button>
               </div>
             </div>
 
-            {/* Sidebar & Density Settings */}
-            <div className="bg-[#F9F9FB] dark:bg-[#141529] rounded-xl p-5 border border-[#E5E5EF] dark:border-[#2e2f41] space-y-4">
-              <h3 className="text-base font-bold text-[#141529] dark:text-white">Layout Density</h3>
+            {/* Sidebar Display Preferences */}
+            <div className="bg-canvas-main rounded-xl p-5 border border-border-subtle space-y-4">
+              <div>
+                <h3 className="text-base font-bold text-text-primary">Sidebar Display</h3>
+                <p className="text-xs text-text-secondary">
+                  Choose the default desktop sidebar navigation width across the workspace
+                </p>
+              </div>
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                <label className="bg-white dark:bg-[#1a1b32] rounded-xl p-4 flex items-center justify-between cursor-pointer border border-[#E5E5EF] dark:border-[#2e2f41]">
+                <label
+                  className={`bg-surface-card rounded-xl p-4 flex items-center justify-between cursor-pointer border transition-all ${
+                    appearanceForm.sidebar_mode === 'expanded'
+                      ? 'border-btn-primary ring-2 ring-[#6040F0]/20'
+                      : 'border-border-subtle hover:border-primary/40'
+                  }`}
+                >
                   <div>
-                    <span className="text-sm font-bold text-[#141529] dark:text-white block">
+                    <span className="text-sm font-bold text-text-primary block">
                       Expanded Sidebar
                     </span>
-                    <span className="text-xs text-[#9C9CA9]">Full labels, sub-menus visible</span>
+                    <span className="text-xs text-text-muted">Full labels, sub-menus visible</span>
                   </div>
                   <input
                     type="radio"
                     name="sidebar_mode"
                     checked={appearanceForm.sidebar_mode === 'expanded'}
-                    onChange={() => setAppearanceForm((p) => ({ ...p, sidebar_mode: 'expanded' }))}
+                    onChange={() => updateAppearanceDraft({ sidebar_mode: 'expanded' })}
                     className="accent-[#6040F0]"
                   />
                 </label>
 
-                <label className="bg-white dark:bg-[#1a1b32] rounded-xl p-4 flex items-center justify-between cursor-pointer border border-[#E5E5EF] dark:border-[#2e2f41]">
+                <label
+                  className={`bg-surface-card rounded-xl p-4 flex items-center justify-between cursor-pointer border transition-all ${
+                    appearanceForm.sidebar_mode === 'collapsed'
+                      ? 'border-btn-primary ring-2 ring-[#6040F0]/20'
+                      : 'border-border-subtle hover:border-primary/40'
+                  }`}
+                >
                   <div>
-                    <span className="text-sm font-bold text-[#141529] dark:text-white block">
+                    <span className="text-sm font-bold text-text-primary block">
                       Collapsed Sidebar
                     </span>
-                    <span className="text-xs text-[#9C9CA9]">Icons only mode</span>
+                    <span className="text-xs text-text-muted">Compact icon-only navigation rail</span>
                   </div>
                   <input
                     type="radio"
                     name="sidebar_mode"
                     checked={appearanceForm.sidebar_mode === 'collapsed'}
-                    onChange={() => setAppearanceForm((p) => ({ ...p, sidebar_mode: 'collapsed' }))}
+                    onChange={() => updateAppearanceDraft({ sidebar_mode: 'collapsed' })}
                     className="accent-[#6040F0]"
+                  />
+                </label>
+              </div>
+            </div>
+
+            {/* Accessibility & Table Density */}
+            <div className="bg-canvas-main rounded-xl p-5 border border-border-subtle space-y-4">
+              <h3 className="text-base font-bold text-text-primary">Readability &amp; Density</h3>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                <label className="bg-surface-card rounded-xl p-4 flex items-center justify-between cursor-pointer border border-border-subtle">
+                  <div>
+                    <span className="text-sm font-bold text-text-primary block">
+                      High Contrast Borders
+                    </span>
+                    <span className="text-xs text-text-muted">Increase contrast on dividers and cards</span>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={Boolean(appearanceForm.high_contrast)}
+                    onChange={(e) => updateAppearanceDraft({ high_contrast: e.target.checked })}
+                    className="w-4 h-4 rounded accent-[#6040F0]"
+                  />
+                </label>
+
+                <label className="bg-surface-card rounded-xl p-4 flex items-center justify-between cursor-pointer border border-border-subtle">
+                  <div>
+                    <span className="text-sm font-bold text-text-primary block">
+                      Compact Tables
+                    </span>
+                    <span className="text-xs text-text-muted">Tighter row padding in data tables</span>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={Boolean(appearanceForm.compact_tables)}
+                    onChange={(e) => updateAppearanceDraft({ compact_tables: e.target.checked })}
+                    className="w-4 h-4 rounded accent-[#6040F0]"
                   />
                 </label>
               </div>
@@ -2196,25 +2345,47 @@ export const SlaConfigPage = ({ initialTab = 'sla' }) => {
           </div>
 
           {/* Section 3 Dedicated Save */}
-          <div className="flex items-center justify-between pt-4 border-t border-[#E5E5EF] dark:border-[#2e2f41]">
-            {!canEdit ? (
-              <span className="text-xs text-[#9C9CA9]">
-                Read-only view. Only Organization Owners and Administrators can modify workspace appearance settings.
-              </span>
-            ) : (
-              <span />
-            )}
-            {canEdit && (
+          <div className="flex flex-wrap items-center justify-between gap-3 pt-4 border-t border-border-subtle">
+            <div className="flex flex-wrap items-center gap-2">
+              {JSON.stringify(appearanceForm) !== JSON.stringify(normalizeAppearancePreferences(savedAppearance)) && (
+                <button
+                  type="button"
+                  onClick={handleResetAppearancePreview}
+                  className="px-3.5 py-2 rounded-lg border border-border-subtle bg-surface-card hover:bg-canvas-lavender text-text-secondary hover:text-text-primary text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  <span>Reset Preview</span>
+                </button>
+              )}
+              {!canEdit && (
+                <span className="text-xs text-text-muted">
+                  Personal appearance preferences apply to your account only.
+                </span>
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2.5 ml-auto">
+              {canEdit && (
+                <button
+                  type="button"
+                  onClick={handleSaveWorkspaceAppearanceDefault}
+                  disabled={workspaceAppearanceSaving || themeSaving}
+                  className="px-4 py-2 bg-surface-card hover:bg-canvas-lavender disabled:opacity-50 text-text-primary border border-border-subtle rounded-lg text-xs font-bold shadow-xs transition-all flex items-center gap-1.5 cursor-pointer"
+                >
+                  <ShieldCheck className="w-3.5 h-3.5 text-primary" />
+                  <span>{workspaceAppearanceSaving ? 'Saving Default...' : 'Set as Workspace Default'}</span>
+                </button>
+              )}
               <button
                 type="button"
                 onClick={handleSaveAppearance}
-                disabled={appearanceSaving}
+                disabled={themeSaving}
                 className="px-6 py-2 bg-[#6040F0] hover:bg-[#5639D8] disabled:opacity-50 text-white rounded-lg text-sm font-bold shadow-sm transition-all flex items-center gap-2 cursor-pointer"
               >
                 <Save className="w-4 h-4" />
-                <span>{appearanceSaving ? 'Saving...' : 'Save Appearance'}</span>
+                <span>{themeSaving ? 'Saving...' : 'Save Appearance'}</span>
               </button>
-            )}
+            </div>
           </div>
         </section>
       </div>

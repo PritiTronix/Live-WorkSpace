@@ -157,9 +157,11 @@ export const CreateOrgPage = () => {
       // Force authoritative fresh session check: clears in-flight promise and cached user
       const refreshedUser = await refreshUser({ force: true });
 
-      // Only navigate to dashboard when the refreshed user has organization_required false
+      // Only navigate when the refreshed user has organization_required false
       if (refreshedUser && !refreshedUser.organization_required) {
-        navigate('/workspace/dashboard', { replace: true });
+        const destination =
+          refreshedUser.onboarding_completed === false ? '/onboarding/profile' : '/workspace/dashboard';
+        navigate(destination, { replace: true });
       } else {
         setErrorState({
           type: 'server_error',

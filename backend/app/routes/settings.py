@@ -165,9 +165,10 @@ async def _get_or_create_setting(org_id: str, db: AsyncSession) -> WorkspaceSett
                 "sla_breached": {"email": True, "in_app": True, "slack": True},
             }),
             appearance_config=json.dumps({
-                "theme": "dark",
+                "theme": "light",
                 "accent_color": "#6040F0",
                 "density": "comfortable",
+                "sidebar_mode": "expanded",
                 "high_contrast": False,
                 "compact_tables": False,
             }),

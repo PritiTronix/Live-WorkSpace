@@ -258,6 +258,11 @@ export const MemberDetailDrawer = ({ isOpen, onClose, userId, memberData, onMemb
                   {formatLastActive(member?.last_active_at || member?.last_active)}
                 </span>
               </div>
+              {member?.bio && (
+                <p className="text-xs text-[#5C5C70] dark:text-[#bab8d6] mt-1.5 line-clamp-3">
+                  {member.bio}
+                </p>
+              )}
             </div>
           </div>
 

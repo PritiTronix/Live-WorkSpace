@@ -16,6 +16,8 @@ import KeyboardShortcutsModal from '../components/modals/KeyboardShortcutsModal'
 import ErrorBoundary from '../components/common/ErrorBoundary';
 import { isSidebarItemActive } from '../utils/navigation';
 import { lockScroll, unlockScroll } from '../utils/scrollLock';
+import { useTheme } from '../context/ThemeContext';
+import { resolveSidebarCollapsed } from '../utils/themeResolution';
 
 /**
  * DashboardLayout
@@ -29,15 +31,15 @@ import { lockScroll, unlockScroll } from '../utils/scrollLock';
 export const DashboardLayout = () => {
   const location = useLocation();
   const navigate = useNavigate();
+  const { appearance } = useTheme();
+  const preferredSidebarMode = appearance?.sidebar_mode || 'expanded';
 
   // Detect active project context from URL when inside a project workspace
   const projectPathMatch = location.pathname.match(/\/workspace\/projects\/([^/]+)/);
   const currentProjectId = projectPathMatch ? projectPathMatch[1] : undefined;
   const [isSidebarCollapsed, setIsSidebarCollapsed] = useState(() => {
-    if (typeof window !== 'undefined') {
-      return window.innerWidth >= 768 && window.innerWidth < 1180;
-    }
-    return false;
+    const vw = typeof window !== 'undefined' ? window.innerWidth : 1280;
+    return resolveSidebarCollapsed(preferredSidebarMode, vw);
   });
   const [isMobileSidebarOpen, setIsMobileSidebarOpen] = useState(false);
   const [isSearchOpen, setIsSearchOpen] = useState(false);
@@ -66,6 +68,12 @@ export const DashboardLayout = () => {
   const badgeRequestSeqRef = useRef(0);
   const badgeAbortRef = useRef(null);
 
+  // Sync global persisted sidebar display preference
+  useEffect(() => {
+    const vw = typeof window !== 'undefined' ? window.innerWidth : 1280;
+    setIsSidebarCollapsed(resolveSidebarCollapsed(preferredSidebarMode, vw));
+  }, [preferredSidebarMode]);
+
   // Responsive Breakpoint Handler: automatically adapt sidebar on tablet vs desktop
   useEffect(() => {
     let lastWidth = window.innerWidth;
@@ -75,9 +83,9 @@ export const DashboardLayout = () => {
       if (currentWidth >= 768 && currentWidth < 1180 && lastWidth >= 1180) {
         setIsSidebarCollapsed(true);
       }
-      // Crossing from tablet into desktop -> expand sidebar
+      // Crossing from tablet into desktop -> restore persisted sidebar preference
       else if (currentWidth >= 1180 && lastWidth < 1180) {
-        setIsSidebarCollapsed(false);
+        setIsSidebarCollapsed(preferredSidebarMode === 'collapsed');
       }
       // Close mobile drawer if resized to tablet/desktop
       if (currentWidth >= 768) {
@@ -88,7 +96,7 @@ export const DashboardLayout = () => {
 
     window.addEventListener('resize', handleResize);
     return () => window.removeEventListener('resize', handleResize);
-  }, []);
+  }, [preferredSidebarMode]);
 
   // Fetch workspace and live badges without overwriting valid values on transient errors
   const refreshBadges = async () => {
