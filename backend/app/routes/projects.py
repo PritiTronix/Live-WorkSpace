@@ -23,6 +23,7 @@ from backend.app.services.project_auth import (
     get_accessible_project_or_404,
     get_restricted_project_authorized_user_ids,
     has_project_role_or_org_role,
+    is_effective_project_viewer,
     is_project_accessible,
     is_restricted_project,
 )
@@ -60,9 +61,16 @@ from backend.app.schemas import (
     ProjectMemberRead,
     ProjectInvitationRead,
     ProjectOverviewSummary,
+    ProjectSprintRead,
+    ProjectMilestoneCreate,
+    ProjectMilestoneUpdate,
+    ProjectMilestoneRead,
+    ProjectTimelineResponse,
+    TimelineTaskRead,
     TaskRead,
     TicketRead,
     ProjectActivityRead,
+    UserRead,
 )
 
 router = APIRouter()
@@ -678,6 +686,288 @@ async def get_overview_activity(
 ):
     project = await _get_scoped_project(project_id, current_user.organization_id, db, current_user=current_user)
     return await fetch_recent_activity(project.id, db)
+
+
+def _compute_milestone_status(m: ProjectMilestone, now: datetime) -> str:
+    raw_status = (m.status or "planned").strip().lower()
+    pct = int(m.progress_pct or 0)
+    if pct >= 100 or raw_status == "completed":
+        return "completed"
+    due = m.due_date
+    if due is not None:
+        due_utc = due if due.tzinfo is not None else due.replace(tzinfo=timezone.utc)
+        if due_utc < now and raw_status in ("planned", "on_track", "in_progress"):
+            return "overdue"
+    return raw_status
+
+
+@router.get("/{project_id}/timeline", response_model=ProjectTimelineResponse)
+async def get_project_timeline(
+    project_id: str,
+    current_user: User = Depends(get_current_active_user),
+    db: AsyncSession = Depends(get_db)
+):
+    """
+    Authorized project timeline feed combining persisted sprints, milestones, tasks, and tickets.
+    Strictly enforces organization isolation and restricted-project access.
+    """
+    project = await _get_scoped_project(project_id, current_user.organization_id, db, current_user=current_user)
+    metrics = await calculate_project_metrics(project.id, db, current_user.organization_id)
+    proj_read = ProjectRead.model_validate(project)
+    proj_read.metrics = metrics
+    can_write = not await is_effective_project_viewer(db, project, current_user)
+    now = datetime.now(timezone.utc)
+
+    sprints_res = await db.execute(
+        select(ProjectSprint)
+        .where(ProjectSprint.project_id == project.id)
+        .order_by(ProjectSprint.start_date.asc().nulls_last(), ProjectSprint.created_at.asc())
+    )
+    sprints_out = []
+    for sp in sprints_res.scalars().all():
+        target_pts = int(sp.target_points or 0)
+        comp_pts = int(sp.completed_points or 0)
+        pct = round((comp_pts / target_pts) * 100) if target_pts > 0 else (100 if (sp.status or "").lower() == "completed" else 0)
+        sprints_out.append(
+            ProjectSprintRead(
+                id=sp.id,
+                project_id=sp.project_id,
+                name=sp.name,
+                status=sp.status or "active",
+                start_date=sp.start_date,
+                end_date=sp.end_date,
+                target_points=target_pts,
+                completed_points=comp_pts,
+                progress_pct=max(0, min(100, pct)),
+                created_at=sp.created_at,
+            )
+        )
+
+    ms_res = await db.execute(
+        select(ProjectMilestone)
+        .options(selectinload(ProjectMilestone.owner))
+        .where(ProjectMilestone.project_id == project.id)
+        .order_by(ProjectMilestone.due_date.asc().nulls_last(), ProjectMilestone.created_at.asc())
+    )
+    milestones_out = []
+    for m in ms_res.scalars().all():
+        milestones_out.append(
+            ProjectMilestoneRead(
+                id=m.id,
+                project_id=m.project_id,
+                title=m.title,
+                description=m.description,
+                status=_compute_milestone_status(m, now),
+                progress_pct=max(0, min(100, int(m.progress_pct or 0))),
+                due_date=m.due_date,
+                owner_id=m.owner_id,
+                owner=UserRead.model_validate(m.owner) if m.owner else None,
+                created_at=m.created_at,
+            )
+        )
+
+    tasks_res = await db.execute(
+        select(Task)
+        .options(
+            selectinload(Task.assignee),
+            selectinload(Task.reporter),
+            selectinload(Task.tickets),
+        )
+        .where(Task.project_id == project.id, Task.organization_id == current_user.organization_id)
+        .order_by(Task.due_date.asc().nulls_last(), Task.created_at.asc())
+    )
+    tasks_out = []
+    for t in tasks_res.scalars().all():
+        tkt_list = getattr(t, "tickets", None) or []
+        open_tkts = sum(1 for tk in tkt_list if (getattr(tk, "status", None) or "").lower() not in ("closed", "resolved"))
+        tasks_out.append(
+            TimelineTaskRead(
+                id=t.id,
+                task_number=t.task_number,
+                title=t.title,
+                description=t.description,
+                status=(t.status or "todo").lower().replace("to_do", "todo"),
+                priority=(t.priority or "medium").lower(),
+                task_type=(getattr(t, "task_type", None) or "feature").lower(),
+                story_points=t.story_points,
+                due_date=t.due_date,
+                project_id=t.project_id,
+                assignee_id=t.assignee_id,
+                reporter_id=t.reporter_id,
+                created_at=t.created_at,
+                updated_at=t.updated_at,
+                assignee=UserRead.model_validate(t.assignee) if t.assignee else None,
+                reporter=UserRead.model_validate(t.reporter) if t.reporter else None,
+                tickets_count=len(tkt_list),
+                open_tickets_count=open_tkts,
+            )
+        )
+
+    tickets_res = await db.execute(
+        select(Ticket)
+        .options(
+            selectinload(Ticket.assignee),
+            selectinload(Ticket.reporter),
+            noload(Ticket.comments),
+            noload(Ticket.attachments),
+            noload(Ticket.activities),
+            noload(Ticket.handoffs),
+        )
+        .where(Ticket.project_id == project.id)
+        .order_by(Ticket.deadline.asc().nulls_last(), Ticket.created_at.asc())
+    )
+    tickets_out = [TicketRead.model_validate(tk) for tk in tickets_res.scalars().all()]
+
+    return ProjectTimelineResponse(
+        project=proj_read,
+        can_write=can_write,
+        sprints=sprints_out,
+        milestones=milestones_out,
+        tasks=tasks_out,
+        tickets=tickets_out,
+    )
+
+
+ALLOWED_MILESTONE_STATUSES = {"planned", "on_track", "at_risk", "completed", "overdue"}
+
+
+@router.post("/{project_id}/milestones", response_model=ProjectMilestoneRead, status_code=status.HTTP_201_CREATED)
+async def create_project_milestone(
+    project_id: str,
+    milestone_in: ProjectMilestoneCreate,
+    current_user: User = Depends(get_current_active_user),
+    db: AsyncSession = Depends(get_db)
+):
+    """Create a persisted project milestone. Restricted to authorized non-viewer project writers."""
+    project = await _get_scoped_project(project_id, current_user.organization_id, db, current_user=current_user)
+    await ensure_project_write_access(db, project, current_user, action_label="create project milestones")
+
+    owner_id = milestone_in.owner_id
+    if owner_id:
+        owner_res = await db.execute(
+            select(User).where(User.id == owner_id, User.organization_id == project.organization_id)
+        )
+        if not owner_res.scalars().first():
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Milestone owner must belong to the project organization.")
+
+    ms_status = (milestone_in.status or "planned").strip().lower()
+    if ms_status not in ALLOWED_MILESTONE_STATUSES:
+        ms_status = "planned"
+
+    now = datetime.now(timezone.utc)
+    ms = ProjectMilestone(
+        project_id=project.id,
+        title=milestone_in.title.strip(),
+        description=milestone_in.description.strip() if milestone_in.description else None,
+        status=ms_status,
+        progress_pct=100 if ms_status == "completed" else max(0, min(100, int(milestone_in.progress_pct or 0))),
+        due_date=milestone_in.due_date,
+        owner_id=owner_id or current_user.id,
+        created_at=now,
+    )
+    db.add(ms)
+    await db.flush()
+
+    db.add(
+        ProjectActivity(
+            project_id=project.id,
+            actor_id=current_user.id,
+            action="milestone_created",
+            category="tasks",
+            target_type="milestone",
+            target_id=ms.id,
+            target_title=ms.title,
+            details=f"Created milestone '{ms.title}'",
+            created_at=now,
+        )
+    )
+    await db.commit()
+
+    res = await db.execute(
+        select(ProjectMilestone).options(selectinload(ProjectMilestone.owner)).where(ProjectMilestone.id == ms.id)
+    )
+    created = res.scalars().first()
+    return ProjectMilestoneRead(
+        id=created.id,
+        project_id=created.project_id,
+        title=created.title,
+        description=created.description,
+        status=_compute_milestone_status(created, now),
+        progress_pct=created.progress_pct or 0,
+        due_date=created.due_date,
+        owner_id=created.owner_id,
+        owner=UserRead.model_validate(created.owner) if created.owner else None,
+        created_at=created.created_at,
+    )
+
+
+@router.patch("/{project_id}/milestones/{milestone_id}", response_model=ProjectMilestoneRead)
+async def update_project_milestone(
+    project_id: str,
+    milestone_id: str,
+    milestone_in: ProjectMilestoneUpdate,
+    current_user: User = Depends(get_current_active_user),
+    db: AsyncSession = Depends(get_db)
+):
+    """Update a persisted project milestone. Restricted to authorized non-viewer project writers."""
+    project = await _get_scoped_project(project_id, current_user.organization_id, db, current_user=current_user)
+    await ensure_project_write_access(db, project, current_user, action_label="update project milestones")
+
+    res = await db.execute(
+        select(ProjectMilestone)
+        .options(selectinload(ProjectMilestone.owner))
+        .where(ProjectMilestone.id == milestone_id, ProjectMilestone.project_id == project.id)
+    )
+    ms = res.scalars().first()
+    if not ms:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Milestone not found")
+
+    if milestone_in.title is not None:
+        cleaned = milestone_in.title.strip()
+        if not cleaned:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Milestone title cannot be empty")
+        ms.title = cleaned
+    if milestone_in.description is not None:
+        ms.description = milestone_in.description.strip() or None
+    if milestone_in.due_date is not None:
+        ms.due_date = milestone_in.due_date
+    if milestone_in.progress_pct is not None:
+        ms.progress_pct = max(0, min(100, int(milestone_in.progress_pct)))
+    if milestone_in.status is not None:
+        cleaned_status = milestone_in.status.strip().lower()
+        if cleaned_status in ALLOWED_MILESTONE_STATUSES:
+            ms.status = cleaned_status
+            if cleaned_status == "completed" and milestone_in.progress_pct is None:
+                ms.progress_pct = 100
+    if milestone_in.owner_id is not None:
+        if milestone_in.owner_id == "":
+            ms.owner_id = None
+        else:
+            owner_res = await db.execute(
+                select(User).where(User.id == milestone_in.owner_id, User.organization_id == project.organization_id)
+            )
+            if not owner_res.scalars().first():
+                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Milestone owner must belong to the project organization.")
+            ms.owner_id = milestone_in.owner_id
+
+    now = datetime.now(timezone.utc)
+    await db.commit()
+    res_out = await db.execute(
+        select(ProjectMilestone).options(selectinload(ProjectMilestone.owner)).where(ProjectMilestone.id == ms.id)
+    )
+    updated = res_out.scalars().first()
+    return ProjectMilestoneRead(
+        id=updated.id,
+        project_id=updated.project_id,
+        title=updated.title,
+        description=updated.description,
+        status=_compute_milestone_status(updated, now),
+        progress_pct=updated.progress_pct or 0,
+        due_date=updated.due_date,
+        owner_id=updated.owner_id,
+        owner=UserRead.model_validate(updated.owner) if updated.owner else None,
+        created_at=updated.created_at,
+    )
 
 
 @router.patch("/{project_id}", response_model=ProjectRead)

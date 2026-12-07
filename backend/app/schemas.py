@@ -1201,6 +1201,108 @@ class ProjectFileRead(ProjectFileBase):
     uploader_id: str
     created_at: datetime
     uploader: Optional[UserRead] = None
+    project: Optional[TicketProjectSummary] = None
+    is_external_link: bool = False
+
+    @model_validator(mode="after")
+    def compute_source_kind(self):
+        url = (self.file_url or "").strip().lower()
+        is_internal = (
+            not url
+            or "/api/v1/files/" in url
+            or url.startswith("/uploads/")
+            or "/uploads/" in url
+        )
+        self.is_external_link = (url.startswith("http://") or url.startswith("https://")) and not is_internal
+        return self
+
+
+class ProjectFileUpdate(BaseSchema):
+    is_pinned: Optional[bool] = None
+    linked_task_number: Optional[str] = None
+
+
+# --- Project Timeline, Sprint & Milestone Schemas ---
+class ProjectSprintRead(BaseSchema):
+    id: str
+    project_id: str
+    name: str
+    status: str = "active"
+    start_date: Optional[datetime] = None
+    end_date: Optional[datetime] = None
+    target_points: int = 0
+    completed_points: int = 0
+    progress_pct: int = 0
+    created_at: datetime
+
+
+class ProjectMilestoneCreate(BaseSchema):
+    title: str
+    description: Optional[str] = None
+    status: Optional[str] = "planned"
+    progress_pct: Optional[int] = Field(default=0, ge=0, le=100)
+    due_date: Optional[datetime] = None
+    owner_id: Optional[str] = None
+
+    @field_validator("title")
+    @classmethod
+    def validate_milestone_title(cls, v: str) -> str:
+        cleaned = (v or "").strip()
+        if not cleaned:
+            raise ValueError("Milestone title cannot be empty")
+        return cleaned
+
+
+class ProjectMilestoneUpdate(BaseSchema):
+    title: Optional[str] = None
+    description: Optional[str] = None
+    status: Optional[str] = None
+    progress_pct: Optional[int] = Field(default=None, ge=0, le=100)
+    due_date: Optional[datetime] = None
+    owner_id: Optional[str] = None
+
+
+class ProjectMilestoneRead(BaseSchema):
+    id: str
+    project_id: str
+    title: str
+    description: Optional[str] = None
+    status: str = "planned"
+    progress_pct: int = 0
+    due_date: Optional[datetime] = None
+    owner_id: Optional[str] = None
+    owner: Optional[UserRead] = None
+    created_at: datetime
+
+
+class TimelineTaskRead(BaseSchema):
+    id: str
+    task_number: str
+    title: str
+    description: Optional[str] = None
+    status: str = "todo"
+    priority: str = "medium"
+    task_type: str = "feature"
+    story_points: Optional[int] = None
+    due_date: Optional[datetime] = None
+    project_id: Optional[str] = None
+    assignee_id: Optional[str] = None
+    reporter_id: Optional[str] = None
+    created_at: datetime
+    updated_at: Optional[datetime] = None
+    assignee: Optional[UserRead] = None
+    reporter: Optional[UserRead] = None
+    tickets_count: int = 0
+    open_tickets_count: int = 0
+
+
+class ProjectTimelineResponse(BaseSchema):
+    project: ProjectRead
+    can_write: bool = False
+    sprints: List[ProjectSprintRead] = Field(default_factory=list)
+    milestones: List[ProjectMilestoneRead] = Field(default_factory=list)
+    tasks: List[TimelineTaskRead] = Field(default_factory=list)
+    tickets: List[TicketRead] = Field(default_factory=list)
 
 
 # --- Project Activity Schemas ---

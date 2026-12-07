@@ -165,9 +165,9 @@ export const CentralFilesPage = () => {
         ) : (
           <>
             <div className="flex flex-col gap-2 rounded-xl p-6 bg-surface-card border border-border-subtle shadow-sm">
-              <p className="text-text-secondary text-sm font-medium">Total Storage</p>
+              <p className="text-text-secondary text-sm font-medium">Total Storage Used</p>
               <p className="text-text-primary text-2xl font-bold tracking-tight">
-                {stats?.total_storage_formatted || (stats?.total_bytes ? formatBytes(stats.total_bytes) + ' / 50 GB' : '0.0 GB / 50 GB')}
+                {stats?.total_storage_formatted || formatBytes(stats?.total_bytes ?? files.reduce((sum, f) => sum + (f.size_bytes || 0), 0))}
               </p>
             </div>
             <div className="flex flex-col gap-2 rounded-xl p-6 bg-surface-card border border-border-subtle shadow-sm">

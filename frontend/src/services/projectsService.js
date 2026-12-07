@@ -179,6 +179,36 @@ export const projectsService = {
   },
 
   /**
+   * Screen 42: Get aggregated project timeline (sprints, milestones, tasks, tickets)
+   * @param {string} projectId
+   */
+  getProjectTimeline: async (projectId) => {
+    const response = await apiClient.get(`/projects/${projectId}/timeline`);
+    return response.data;
+  },
+
+  /**
+   * Create a persisted project milestone
+   * @param {string} projectId
+   * @param {Object} milestoneData
+   */
+  createProjectMilestone: async (projectId, milestoneData) => {
+    const response = await apiClient.post(`/projects/${projectId}/milestones`, milestoneData);
+    return response.data;
+  },
+
+  /**
+   * Update a persisted project milestone
+   * @param {string} projectId
+   * @param {string} milestoneId
+   * @param {Object} milestoneData
+   */
+  updateProjectMilestone: async (projectId, milestoneId, milestoneData) => {
+    const response = await apiClient.patch(`/projects/${projectId}/milestones/${milestoneId}`, milestoneData);
+    return response.data;
+  },
+
+  /**
    * Screen 41: Get tasks for project Kanban board
    * @param {string} projectId
    * @param {Object} params - { status, priority, assigned_to_id }

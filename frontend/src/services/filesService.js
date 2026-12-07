@@ -7,16 +7,51 @@ export const filesService = {
     return response.data;
   },
 
-  getStats: async () => {
-    const response = await apiClient.get('/files/stats');
+  getStats: async (params = {}) => {
+    const response = await apiClient.get('/files/stats', { params });
     return response.data;
   },
 
-  uploadFile: async (formData) => {
+  uploadFile: async (formData, onUploadProgress = null) => {
     const response = await apiClient.post('/files/upload', formData, {
       headers: {
         'Content-Type': 'multipart/form-data',
       },
+      onUploadProgress: onUploadProgress
+        ? (evt) => {
+            if (evt.total) {
+              const pct = Math.min(100, Math.round((evt.loaded * 100) / evt.total));
+              onUploadProgress(pct, evt);
+            }
+          }
+        : undefined,
+    });
+    return response.data;
+  },
+
+  registerExternalLink: async (projectId, payload) => {
+    const response = await apiClient.post('/files', payload, {
+      params: { project_id: projectId },
+    });
+    return response.data;
+  },
+
+  updateFile: async (fileId, payload) => {
+    const response = await apiClient.patch(`/files/${fileId}`, payload);
+    return response.data;
+  },
+
+  fetchPreviewBlob: async (fileId) => {
+    const response = await apiClient.get(`/files/${fileId}/preview`, {
+      responseType: 'blob',
+    });
+    return response.data;
+  },
+
+  fetchPreviewText: async (fileId) => {
+    const response = await apiClient.get(`/files/${fileId}/preview`, {
+      responseType: 'text',
+      transformResponse: [(data) => data],
     });
     return response.data;
   },
