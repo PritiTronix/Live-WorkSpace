@@ -619,12 +619,27 @@ class TicketProjectSummary(BaseSchema):
 class TicketRCASummary(BaseSchema):
     id: str
     title: str
+    severity: Optional[str] = None
     status: str
+    incident_date: Optional[datetime] = None
+    five_whys: List[str] = Field(default_factory=list)
     root_cause: str
     immediate_mitigation: str
     preventative_actions: List[str] = Field(default_factory=list)
     impact_summary: Optional[str] = None
+    timeline: Optional[str] = None
+    current_version: int = 0
+    author_id: Optional[str] = None
+    author_name: Optional[str] = None
+    submitted_at: Optional[datetime] = None
+    reviewed_by_id: Optional[str] = None
+    reviewed_by_name: Optional[str] = None
+    reviewed_at: Optional[datetime] = None
+    review_feedback: Optional[str] = None
+    approved_by_id: Optional[str] = None
+    approved_by_name: Optional[str] = None
     approved_at: Optional[datetime] = None
+    created_at: Optional[datetime] = None
     updated_at: Optional[datetime] = None
 
 

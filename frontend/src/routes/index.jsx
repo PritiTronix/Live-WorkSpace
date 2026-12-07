@@ -45,7 +45,7 @@ import {
   WaitingApprovalPage,
 } from '../modules/onboarding';
 import { LogoutModal } from '../modules/auth/components/LogoutModal';
-import { RcaManagementPage } from '../modules/rca';
+import { RcaManagementPage, RcaDetailPage } from '../modules/rca';
 import { ModalCatalogPage, StatesCatalogPage } from '../modules/design-system';
 import CompleteProfilePage from '../modules/users/CompleteProfilePage';
 import ProtectedRoute from './ProtectedRoute';
@@ -201,6 +201,7 @@ export const AppRoutes = () => {
 
         {/* RCA Governance */}
         <Route path="rca" element={<RcaManagementPage />} />
+        <Route path="rca/:rcaId" element={<RcaDetailPage />} />
         <Route path="rca/*" element={<RcaManagementPage />} />
 
         {/* Team Discussions Hub (Screens 11 & 12 / Prompts 61-63) */}

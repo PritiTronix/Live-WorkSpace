@@ -567,6 +567,13 @@ class RCARecord(Base):
     immediate_mitigation: Mapped[str] = mapped_column(Text, nullable=False)
     preventative_actions: Mapped[Optional[str]] = mapped_column(Text, nullable=True, default="[]")
     impact_summary: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    timeline: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    current_version: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default=text("0"))
+    submitted_by_id: Mapped[Optional[str]] = mapped_column(String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    submitted_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    reviewed_by_id: Mapped[Optional[str]] = mapped_column(String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    reviewed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    review_feedback: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     status: Mapped[str] = mapped_column(String(50), default="draft")  # draft, under_review, approved, closed
     approved_by_id: Mapped[Optional[str]] = mapped_column(String(36), ForeignKey("users.id"), nullable=True)
     approved_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
@@ -575,7 +582,51 @@ class RCARecord(Base):
 
     ticket: Mapped["Ticket"] = relationship("Ticket")
     author: Mapped["User"] = relationship("User", foreign_keys=[author_id])
+    submitted_by: Mapped[Optional["User"]] = relationship("User", foreign_keys=[submitted_by_id])
+    reviewed_by: Mapped[Optional["User"]] = relationship("User", foreign_keys=[reviewed_by_id])
     approved_by: Mapped[Optional["User"]] = relationship("User", foreign_keys=[approved_by_id])
+    versions: Mapped[list["RCAVersion"]] = relationship(
+        "RCAVersion",
+        back_populates="rca",
+        cascade="all, delete-orphan",
+        order_by="desc(RCAVersion.version_number)",
+    )
+
+
+class RCAVersion(Base):
+    __tablename__ = "rca_versions"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=generate_uuid)
+    rca_id: Mapped[str] = mapped_column(String(36), ForeignKey("rca_records.id", ondelete="CASCADE"), nullable=False, index=True)
+    organization_id: Mapped[str] = mapped_column(String(36), ForeignKey("organizations.id", ondelete="CASCADE"), nullable=False, index=True)
+    version_number: Mapped[int] = mapped_column(Integer, nullable=False)
+    title: Mapped[str] = mapped_column(String(255), nullable=False)
+    severity: Mapped[str] = mapped_column(String(50), nullable=False, default="critical")
+    incident_date: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    impact_summary: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    five_whys: Mapped[Optional[str]] = mapped_column(Text, nullable=True, default="[]")
+    root_cause: Mapped[str] = mapped_column(Text, nullable=False)
+    immediate_mitigation: Mapped[str] = mapped_column(Text, nullable=False)
+    preventative_actions: Mapped[Optional[str]] = mapped_column(Text, nullable=True, default="[]")
+    timeline: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    author_id: Mapped[str] = mapped_column(String(36), ForeignKey("users.id"), nullable=False)
+    submitted_by_id: Mapped[str] = mapped_column(String(36), ForeignKey("users.id"), nullable=False)
+    submitted_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
+    review_status: Mapped[str] = mapped_column(String(50), nullable=False, default="under_review", server_default=text("'under_review'"))
+    reviewed_by_id: Mapped[Optional[str]] = mapped_column(String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    reviewed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    review_feedback: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
+
+    __table_args__ = (
+        UniqueConstraint("rca_id", "version_number", name="uq_rca_versions_rca_version"),
+        Index("ix_rca_versions_rca_version_desc", "rca_id", "version_number"),
+    )
+
+    rca: Mapped["RCARecord"] = relationship("RCARecord", back_populates="versions")
+    author: Mapped["User"] = relationship("User", foreign_keys=[author_id])
+    submitted_by: Mapped["User"] = relationship("User", foreign_keys=[submitted_by_id])
+    reviewed_by: Mapped[Optional["User"]] = relationship("User", foreign_keys=[reviewed_by_id])
 
 
 class SupportRequest(Base):

@@ -1112,7 +1112,13 @@ async def get_ticket_details(
     await _enrich_and_notify_overdue_ack(db, [ticket], current_user.organization_id)
 
     rca_res = await db.execute(
-        select(RCARecord).where(
+        select(RCARecord)
+        .options(
+            selectinload(RCARecord.author),
+            selectinload(RCARecord.approved_by),
+            selectinload(RCARecord.reviewed_by),
+        )
+        .where(
             RCARecord.ticket_id == ticket.id,
             RCARecord.organization_id == current_user.organization_id,
         )
@@ -1120,6 +1126,14 @@ async def get_ticket_details(
     rca_rec = rca_res.scalars().first()
     ticket_read = TicketRead.model_validate(ticket)
     if rca_rec:
+        five_whys: List[str] = []
+        try:
+            parsed_whys = json.loads(rca_rec.five_whys or "[]")
+            if isinstance(parsed_whys, list):
+                five_whys = [str(item) for item in parsed_whys if item]
+        except Exception:
+            five_whys = []
+
         preventative: List[str] = []
         try:
             parsed_prev = json.loads(rca_rec.preventative_actions or "[]")
@@ -1130,12 +1144,39 @@ async def get_ticket_details(
         ticket_read.rca_record = TicketRCASummary(
             id=rca_rec.id,
             title=rca_rec.title,
+            severity=rca_rec.severity,
             status=rca_rec.status,
+            incident_date=rca_rec.incident_date,
+            five_whys=five_whys,
             root_cause=rca_rec.root_cause,
             immediate_mitigation=rca_rec.immediate_mitigation,
             preventative_actions=preventative,
             impact_summary=rca_rec.impact_summary,
+            timeline=rca_rec.timeline,
+            current_version=rca_rec.current_version or 0,
+            author_id=rca_rec.author_id,
+            author_name=(
+                (rca_rec.author.display_name or rca_rec.author.full_name or rca_rec.author.email)
+                if rca_rec.author
+                else None
+            ),
+            submitted_at=rca_rec.submitted_at,
+            reviewed_by_id=rca_rec.reviewed_by_id,
+            reviewed_by_name=(
+                (rca_rec.reviewed_by.display_name or rca_rec.reviewed_by.full_name or rca_rec.reviewed_by.email)
+                if rca_rec.reviewed_by
+                else None
+            ),
+            reviewed_at=rca_rec.reviewed_at,
+            review_feedback=rca_rec.review_feedback,
+            approved_by_id=rca_rec.approved_by_id,
+            approved_by_name=(
+                (rca_rec.approved_by.display_name or rca_rec.approved_by.full_name or rca_rec.approved_by.email)
+                if rca_rec.approved_by
+                else None
+            ),
             approved_at=rca_rec.approved_at,
+            created_at=rca_rec.created_at,
             updated_at=rca_rec.updated_at,
         )
     ticket_read.can_verify_close = await can_verify_close_ticket(db, current_user, ticket)

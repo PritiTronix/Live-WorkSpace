@@ -21,6 +21,8 @@ import { CloseTicketModal } from '../components/CloseTicketModal';
 import { ReopenTicketModal } from '../components/ReopenTicketModal';
 import { RelatedTaskCard } from '../components/RelatedTaskCard';
 import { Modal } from '../../../components/common/Modal';
+import { RcaFormModal } from '../../rca/components/RcaFormModal';
+import { canUserEditRca, getRcaStatusMeta } from '../../rca/utils/rcaPermissions';
 
 const formatAwaitingDuration = (totalSeconds) => {
   const secs = Math.max(0, Math.floor(Number(totalSeconds) || 0));
@@ -53,6 +55,8 @@ export const TicketDetailsPage = () => {
   const [isCloseModalOpen, setIsCloseModalOpen] = useState(false);
   const [isVerifyCloseModalOpen, setIsVerifyCloseModalOpen] = useState(false);
   const [isReopenModalOpen, setIsReopenModalOpen] = useState(false);
+  const [isRcaModalOpen, setIsRcaModalOpen] = useState(false);
+  const [editingTicketRca, setEditingTicketRca] = useState(null);
   const [isDeclineModalOpen, setIsDeclineModalOpen] = useState(false);
   const [declineReason, setDeclineReason] = useState('');
   const [declineSubmitting, setDeclineSubmitting] = useState(false);
@@ -1196,7 +1200,7 @@ export const TicketDetailsPage = () => {
 
             {/* Root Cause Analysis (RCA) Container */}
             <div className="bg-surface-card rounded-xl p-space-lg shadow-sm space-y-space-md">
-              <div className="flex items-center justify-between">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
                   <span className="w-7 h-7 rounded-lg bg-primary-container text-on-primary-container flex items-center justify-center">
                     <span className="material-symbols-outlined text-base">clinical_notes</span>
@@ -1206,48 +1210,135 @@ export const TicketDetailsPage = () => {
                     <span className="font-body-sm text-body-sm text-text-muted">Distinct from informal triage chatter</span>
                   </div>
                 </div>
-                <span
-                  className={`px-2 py-0.5 rounded-full font-label-sm text-label-sm font-semibold ${
-                    hasRcaData
-                      ? 'bg-status-on-hold/15 text-status-on-hold'
-                      : 'bg-canvas-lavender text-text-secondary'
-                  }`}
-                >
-                  {rcaStatusLabel}
-                </span>
+                <div className="flex items-center gap-2">
+                  {Number(rcaRecord?.current_version || 0) > 0 && (
+                    <span className="px-2 py-0.5 rounded-md bg-surface-container text-primary font-mono text-xs font-bold">
+                      v{rcaRecord.current_version}
+                    </span>
+                  )}
+                  <span
+                    className={`px-2.5 py-0.5 rounded-full font-label-sm text-label-sm font-semibold ${
+                      rcaRecord
+                        ? getRcaStatusMeta(rcaRecord.status).badgeClass
+                        : hasRcaData
+                        ? 'bg-status-on-hold/15 text-status-on-hold'
+                        : 'bg-canvas-lavender text-text-secondary'
+                    }`}
+                  >
+                    {rcaStatusLabel}
+                  </span>
+                  {rcaRecord?.id && (
+                    <Link
+                      to={`/workspace/rca/${rcaRecord.id}`}
+                      className="px-3 py-1 rounded-lg bg-surface-container hover:bg-surface-container-high text-primary font-label-sm text-label-sm font-semibold transition-colors"
+                    >
+                      View Full RCA →
+                    </Link>
+                  )}
+                </div>
               </div>
               {hasRcaData ? (
                 <div className="p-space-md rounded-xl bg-canvas-lavender/60 space-y-3 font-body-sm text-body-sm text-text-primary">
+                  {rcaRecord?.title && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-border-subtle/70">
+                      <span className="font-label-md text-label-md text-text-primary font-bold">
+                        {rcaRecord.title}
+                      </span>
+                      <div className="flex items-center gap-3 text-xs text-text-muted">
+                        {rcaRecord.author_name && <span>Author: {rcaRecord.author_name}</span>}
+                        {rcaRecord.approved_by_name && (
+                          <span className="text-status-resolved font-medium">
+                            Approved by {rcaRecord.approved_by_name}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  )}
                   <div>
-                    <span className="font-label-md text-label-md text-text-primary font-bold">Trigger Event:</span>
-                    <p className="text-text-secondary mt-0.5">
+                    <span className="font-label-md text-label-md text-text-primary font-bold">Root Cause / Trigger:</span>
+                    <p className="text-text-secondary mt-0.5 whitespace-pre-wrap">
                       {rcaTrigger || 'Not recorded'}
                     </p>
                   </div>
                   <div>
-                    <span className="font-label-md text-label-md text-text-primary font-bold">Mitigation in Flight:</span>
-                    <p className="text-text-secondary mt-0.5">
+                    <span className="font-label-md text-label-md text-text-primary font-bold">Immediate Mitigation:</span>
+                    <p className="text-text-secondary mt-0.5 whitespace-pre-wrap">
                       {rcaMitigation || 'Not recorded'}
                     </p>
                   </div>
                   <div>
-                    <span className="font-label-md text-label-md text-text-primary font-bold">Action Item Tracking:</span>
-                    <p className="text-text-secondary mt-0.5">
+                    <span className="font-label-md text-label-md text-text-primary font-bold">Preventive Actions:</span>
+                    <p className="text-text-secondary mt-0.5 whitespace-pre-wrap">
                       {rcaActionItems || 'Not recorded'}
                     </p>
                   </div>
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-border-subtle/70">
+                    <span className="text-xs text-text-muted">
+                      {Array.isArray(rcaRecord?.five_whys) && rcaRecord.five_whys.length > 0
+                        ? `${rcaRecord.five_whys.length} Five Whys steps recorded`
+                        : 'No Five Whys steps recorded yet'}
+                    </span>
+                    <div className="flex items-center gap-2">
+                      {rcaRecord &&
+                        canUserEditRca(currentUser, rcaRecord, ticket.project) && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setEditingTicketRca({
+                                ...rcaRecord,
+                                ticket_id: ticket.id,
+                                ticket_number: ticket.ticket_number,
+                                ticket_title: ticket.title,
+                                project_name: ticketProjectName,
+                                project_key: ticket.project?.key,
+                              });
+                              setIsRcaModalOpen(true);
+                            }}
+                            className="px-3 py-1.5 rounded-lg border border-border-subtle bg-surface-card hover:bg-canvas-lavender text-text-primary font-label-sm text-label-sm font-semibold"
+                          >
+                            Edit Draft RCA
+                          </button>
+                        )}
+                      {!rcaRecord && !isTicketViewer && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditingTicketRca(null);
+                            setIsRcaModalOpen(true);
+                          }}
+                          className="px-3 py-1.5 rounded-lg bg-btn-primary text-on-primary font-label-sm text-label-sm font-semibold hover:bg-primary-hover"
+                        >
+                          Create Formal RCA
+                        </button>
+                      )}
+                    </div>
+                  </div>
                 </div>
               ) : (
-                <div className="p-space-md rounded-xl bg-canvas-lavender/60 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 font-body-sm text-body-sm">
+                <div className="p-space-md rounded-xl bg-canvas-lavender/60 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 font-body-sm text-body-sm">
                   <p className="text-text-secondary">
                     No formal Root Cause Analysis (RCA) has been recorded for this ticket yet.
                   </p>
-                  <Link
-                    to="/workspace/rca"
-                    className="font-label-md text-label-md text-primary font-semibold hover:underline shrink-0"
-                  >
-                    Open RCA Workspace →
-                  </Link>
+                  <div className="flex items-center gap-3 shrink-0">
+                    {!isTicketViewer && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEditingTicketRca(null);
+                          setIsRcaModalOpen(true);
+                        }}
+                        className="px-3.5 py-1.5 rounded-lg bg-btn-primary hover:bg-primary-hover text-on-primary font-label-sm text-label-sm font-semibold transition-colors"
+                      >
+                        Create Formal RCA
+                      </button>
+                    )}
+                    <Link
+                      to="/workspace/rca"
+                      className="font-label-md text-label-md text-primary font-semibold hover:underline shrink-0"
+                    >
+                      Open RCA Workspace →
+                    </Link>
+                  </div>
                 </div>
               )}
             </div>
@@ -1540,6 +1631,36 @@ export const TicketDetailsPage = () => {
         }}
         onError={(msg) => {
           setActionError(msg);
+          fetchTicket();
+        }}
+      />
+
+      {/* Formal RCA Create / Edit Modal */}
+      <RcaFormModal
+        isOpen={isRcaModalOpen}
+        onClose={() => {
+          setIsRcaModalOpen(false);
+          setEditingTicketRca(null);
+        }}
+        existingRca={editingTicketRca}
+        preselectedTicket={
+          editingTicketRca
+            ? null
+            : {
+                id: ticket.id,
+                ticket_number: ticket.ticket_number,
+                title: ticket.title,
+                severity: ticket.severity,
+                created_at: ticket.created_at,
+                project_id: ticketProjectId,
+                project_name: ticketProjectName,
+                project_key: ticket.project?.key,
+                rca_trigger: ticket.rca_trigger,
+                rca_mitigation: ticket.rca_mitigation,
+                rca_action_items: ticket.rca_action_items,
+              }
+        }
+        onSuccess={() => {
           fetchTicket();
         }}
       />

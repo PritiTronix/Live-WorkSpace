@@ -20,7 +20,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.app.database import get_db
 from backend.app.dependencies import get_current_active_user
-from backend.app.models import Notification, User, Membership, Ticket, Project, Task, Discussion
+from backend.app.models import Notification, User, Membership, Ticket, Project, Task, Discussion, RCARecord
 from backend.app.core.websockets import ws_manager, authenticate_ws, revalidate_ws_membership
 from backend.app.services.project_auth import get_accessible_project_ids
 
@@ -36,6 +36,10 @@ INBOX_NOTIFICATION_TYPES = (
     "comment",
     "discussion_reply",
     "discussion_mention",
+    "rca_submitted",
+    "rca_approved",
+    "rca_returned",
+    "rca_closed",
 )
 
 
@@ -129,16 +133,18 @@ _ROUTE_TICKET_RE = re.compile(r"/tickets/([^/?#]+)")
 _ROUTE_TASK_RE = re.compile(r"/tasks/([^/?#]+)")
 _ROUTE_DISC_RE = re.compile(r"/discussions/([^/?#]+)")
 _ROUTE_PROJECT_RE = re.compile(r"/projects/([^/?#]+)")
+_ROUTE_RCA_RE = re.compile(r"/rca/([^/?#]+)")
 _TICKET_NUM_RE = re.compile(r"\b(TKT-\d+)\b", re.IGNORECASE)
 _TASK_NUM_RE = re.compile(r"\b(TSK-\d+)\b", re.IGNORECASE)
 
 
-def _extract_notification_entity_refs(n: Notification) -> Tuple[Set[str], Set[str], Set[str], Set[str]]:
-    """Extract referenced ticket, task, discussion, and project identifiers from a notification."""
+def _extract_notification_entity_refs(n: Notification) -> Tuple[Set[str], Set[str], Set[str], Set[str], Set[str]]:
+    """Extract referenced ticket, task, discussion, project, and RCA identifiers from a notification."""
     ticket_refs: Set[str] = set()
     task_refs: Set[str] = set()
     disc_refs: Set[str] = set()
     project_refs: Set[str] = set()
+    rca_refs: Set[str] = set()
 
     ttype = (n.target_type or "").strip().lower()
     tid = (n.target_id or "").strip()
@@ -151,6 +157,8 @@ def _extract_notification_entity_refs(n: Notification) -> Tuple[Set[str], Set[st
             disc_refs.add(tid)
         elif ttype == "project":
             project_refs.add(tid)
+        elif ttype == "rca":
+            rca_refs.add(tid)
 
     route = (n.target_route or "").strip()
     if route:
@@ -166,6 +174,8 @@ def _extract_notification_entity_refs(n: Notification) -> Tuple[Set[str], Set[st
             ("discussion", disc_refs),
             ("project_id", project_refs),
             ("project", project_refs),
+            ("rca_id", rca_refs),
+            ("rca", rca_refs),
         ):
             for val in qs.get(qk, []):
                 if val and val.strip():
@@ -179,6 +189,8 @@ def _extract_notification_entity_refs(n: Notification) -> Tuple[Set[str], Set[st
             disc_refs.add(m.group(1))
         for m in _ROUTE_PROJECT_RE.finditer(path):
             project_refs.add(m.group(1))
+        for m in _ROUTE_RCA_RE.finditer(path):
+            rca_refs.add(m.group(1))
 
     text_blob = f"{n.title or ''} {n.body or ''}"
     for m in _TICKET_NUM_RE.finditer(text_blob):
@@ -186,7 +198,7 @@ def _extract_notification_entity_refs(n: Notification) -> Tuple[Set[str], Set[st
     for m in _TASK_NUM_RE.finditer(text_blob):
         task_refs.add(m.group(1).upper())
 
-    return ticket_refs, task_refs, disc_refs, project_refs
+    return ticket_refs, task_refs, disc_refs, project_refs, rca_refs
 
 
 async def _filter_accessible_notifications(
@@ -197,7 +209,7 @@ async def _filter_accessible_notifications(
     accessible_project_ids: Optional[Set[str]] = None,
 ) -> Tuple[List[Notification], Set[str]]:
     """
-    Exclude any notification whose referenced project, ticket, task, or discussion
+    Exclude any notification whose referenced project, ticket, task, discussion, or RCA
     belongs to a restricted (or foreign-org) project the user cannot access.
     """
     if not notifications or not user_org_id:
@@ -212,7 +224,8 @@ async def _filter_accessible_notifications(
     all_task_refs: Set[str] = set()
     all_disc_refs: Set[str] = set()
     all_project_refs: Set[str] = set()
-    per_notif_refs: Dict[str, Tuple[Set[str], Set[str], Set[str], Set[str]]] = {}
+    all_rca_refs: Set[str] = set()
+    per_notif_refs: Dict[str, Tuple[Set[str], Set[str], Set[str], Set[str], Set[str]]] = {}
 
     for n in notifications:
         refs = _extract_notification_entity_refs(n)
@@ -221,6 +234,7 @@ async def _filter_accessible_notifications(
         all_task_refs.update(refs[1])
         all_disc_refs.update(refs[2])
         all_project_refs.update(refs[3])
+        all_rca_refs.update(refs[4])
 
     ticket_project_map: Dict[str, Tuple[str, str]] = {}
     if all_ticket_refs:
@@ -268,9 +282,21 @@ async def _filter_accessible_notifications(
         for pid, porg in p_res.all():
             project_org_map[pid] = porg
 
+    rca_project_map: Dict[str, Tuple[str, str]] = {}
+    if all_rca_refs:
+        r_res = await db.execute(
+            select(RCARecord.id, Ticket.project_id, Project.organization_id)
+            .join(Ticket, RCARecord.ticket_id == Ticket.id)
+            .join(Project, Ticket.project_id == Project.id)
+            .where(RCARecord.id.in_(all_rca_refs))
+        )
+        for rid, pid, porg in r_res.all():
+            if rid:
+                rca_project_map[rid] = (pid, porg)
+
     visible: List[Notification] = []
     for n in notifications:
-        t_refs, tk_refs, d_refs, p_refs = per_notif_refs[n.id]
+        t_refs, tk_refs, d_refs, p_refs, r_refs = per_notif_refs[n.id]
         blocked = False
 
         for ref in t_refs:
@@ -307,6 +333,16 @@ async def _filter_accessible_notifications(
             porg = project_org_map.get(ref)
             if porg is not None:
                 if porg != user_org_id or ref not in accessible_project_ids:
+                    blocked = True
+                    break
+        if blocked:
+            continue
+
+        for ref in r_refs:
+            info = rca_project_map.get(ref)
+            if info:
+                pid, porg = info
+                if porg != user_org_id or pid not in accessible_project_ids:
                     blocked = True
                     break
         if blocked:
