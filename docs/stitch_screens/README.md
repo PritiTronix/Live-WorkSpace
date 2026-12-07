@@ -1,6 +1,10 @@
-# Live Workspace ? Google Stitch Screen Directory & Asset Vault
+# Live Workspace — Google Stitch Screen Directory & Asset Vault
 
-> **Stitch Workspace Project ID:** `1059683276834498772` / `15420643849176616123`
+> **Authoritative Stitch Project:** `Remix of Duplicate of Live Workspace SaaS Design System` (`4257352372154122372`)
+> **Stitch MCP Resource Formats:**
+> - `list_screens`: `projectId = "4257352372154122372"`
+> - `get_screen`: `name = "projects/4257352372154122372/screens/{screen_id}"`
+> - Do not use upstream project IDs retained in nested `screenshot.name` or `htmlCode.name` fields; use `projects/4257352372154122372/files/{file_id}` from `downloadUrl` when downloading assets.
 > **Web Console:** [Google Stitch](https://stitch.withgoogle.com)
 
 This directory organizes all **74 screens and design assets** directly extracted from the official Stitch project into domain modules. Every module contains reference specifications, HTML templates, and high-resolution screenshots for pixel-matching.

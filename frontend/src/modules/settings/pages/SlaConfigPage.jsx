@@ -862,7 +862,7 @@ export const SlaConfigPage = ({ initialTab = 'sla' }) => {
       triggerToast('Personal appearance preferences saved.');
     } catch (err) {
       console.error('Error saving personal appearance:', err);
-      triggerToast(getApiErrorMessage(err, 'Failed to save appearance preferences.'));
+      triggerToast(getApiErrorMessage(err, 'Failed to save appearance preferences.'), 'error');
     }
   };
 
@@ -875,7 +875,7 @@ export const SlaConfigPage = ({ initialTab = 'sla' }) => {
       triggerToast('Workspace default appearance saved for new members.');
     } catch (err) {
       console.error('Error saving workspace appearance:', err);
-      triggerToast(getApiErrorMessage(err, 'Failed to save workspace default appearance.'));
+      triggerToast(getApiErrorMessage(err, 'Failed to save workspace default appearance.'), 'error');
     } finally {
       setWorkspaceAppearanceSaving(false);
     }
@@ -2204,13 +2204,21 @@ export const SlaConfigPage = ({ initialTab = 'sla' }) => {
                       : 'bg-surface-card border-border-subtle text-text-secondary hover:border-primary/40'
                   }`}
                 >
-                  <div className="flex items-center justify-between mb-2">
-                    <div className="w-8 h-8 rounded-lg bg-[#F9F9FB] border border-[#E5E5EF] flex items-center justify-center text-[#F8A040]">
-                      <Sun className="w-4 h-4" />
+                  <div className="relative h-20 rounded-lg bg-[#F5F4FC] border border-[#E5E5EF] p-2.5 mb-3 overflow-hidden" aria-hidden="true">
+                    <div className="flex items-center justify-between mb-2">
+                      <div className="h-2 w-12 rounded-full bg-[#6040F0]" />
+                      {appearanceForm.theme === 'light' ? (
+                        <span className="w-5 h-5 rounded-full bg-[#6040F0] text-white flex items-center justify-center shadow-xs">
+                          <Check className="w-3 h-3" />
+                        </span>
+                      ) : (
+                        <Sun className="w-3.5 h-3.5 text-[#F8A040]" />
+                      )}
                     </div>
-                    {appearanceForm.theme === 'light' && (
-                      <Check className="w-4 h-4 text-primary" />
-                    )}
+                    <div className="space-y-1.5">
+                      <div className="h-2.5 w-full rounded bg-white border border-[#E5E5EF]" />
+                      <div className="h-2.5 w-3/4 rounded bg-white border border-[#E5E5EF]" />
+                    </div>
                   </div>
                   <span className="text-sm font-bold text-text-primary block mb-0.5">Light Mode</span>
                   <span className="text-xs text-text-muted">Crisp daytime visibility</span>
@@ -2225,13 +2233,21 @@ export const SlaConfigPage = ({ initialTab = 'sla' }) => {
                       : 'bg-surface-card border-border-subtle text-text-secondary hover:border-primary/40'
                   }`}
                 >
-                  <div className="flex items-center justify-between mb-2">
-                    <div className="w-8 h-8 rounded-lg bg-[#141529] border border-[#2e2f41] flex items-center justify-center text-[#a796ff]">
-                      <Moon className="w-4 h-4" />
+                  <div className="relative h-20 rounded-lg bg-[#111223] border border-[#31334F] p-2.5 mb-3 overflow-hidden" aria-hidden="true">
+                    <div className="flex items-center justify-between mb-2">
+                      <div className="h-2 w-12 rounded-full bg-[#9D88FF]" />
+                      {appearanceForm.theme === 'dark' ? (
+                        <span className="w-5 h-5 rounded-full bg-[#6040F0] text-white flex items-center justify-center shadow-xs">
+                          <Check className="w-3 h-3" />
+                        </span>
+                      ) : (
+                        <Moon className="w-3.5 h-3.5 text-[#a796ff]" />
+                      )}
                     </div>
-                    {appearanceForm.theme === 'dark' && (
-                      <Check className="w-4 h-4 text-primary" />
-                    )}
+                    <div className="space-y-1.5">
+                      <div className="h-2.5 w-full rounded bg-[#1A1B32] border border-[#31334F]" />
+                      <div className="h-2.5 w-3/4 rounded bg-[#1A1B32] border border-[#31334F]" />
+                    </div>
                   </div>
                   <span className="text-sm font-bold text-text-primary block mb-0.5">Dark Mode</span>
                   <span className="text-xs text-text-muted">High contrast, reduced glare</span>
@@ -2246,13 +2262,27 @@ export const SlaConfigPage = ({ initialTab = 'sla' }) => {
                       : 'bg-surface-card border-border-subtle text-text-secondary hover:border-primary/40'
                   }`}
                 >
-                  <div className="flex items-center justify-between mb-2">
-                    <div className="w-8 h-8 rounded-lg bg-canvas-lavender border border-border-subtle flex items-center justify-center text-primary">
-                      <Laptop className="w-4 h-4" />
+                  <div className="relative h-20 rounded-lg border border-border-subtle mb-3 overflow-hidden flex" aria-hidden="true">
+                    <div className="w-1/2 bg-[#F5F4FC] p-2.5">
+                      <div className="h-2 w-8 rounded-full bg-[#6040F0] mb-2" />
+                      <div className="h-2.5 w-full rounded bg-white border border-[#E5E5EF] mb-1.5" />
+                      <div className="h-2.5 w-3/4 rounded bg-white border border-[#E5E5EF]" />
                     </div>
-                    {appearanceForm.theme === 'system' && (
-                      <Check className="w-4 h-4 text-primary" />
-                    )}
+                    <div className="w-1/2 bg-[#111223] p-2.5 flex flex-col justify-between">
+                      <div className="flex justify-end">
+                        {appearanceForm.theme === 'system' ? (
+                          <span className="w-5 h-5 rounded-full bg-[#6040F0] text-white flex items-center justify-center shadow-xs">
+                            <Check className="w-3 h-3" />
+                          </span>
+                        ) : (
+                          <Laptop className="w-3.5 h-3.5 text-[#a796ff]" />
+                        )}
+                      </div>
+                      <div className="space-y-1.5">
+                        <div className="h-2.5 w-full rounded bg-[#1A1B32] border border-[#31334F]" />
+                        <div className="h-2.5 w-3/4 rounded bg-[#1A1B32] border border-[#31334F]" />
+                      </div>
+                    </div>
                   </div>
                   <span className="text-sm font-bold text-text-primary block mb-0.5">System Default</span>
                   <span className="text-xs text-text-muted">Sync automatically with OS</span>

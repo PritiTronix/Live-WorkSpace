@@ -249,7 +249,7 @@ export const StatesCatalogPage = () => {
             />
 
             {/* Role Matrix Reference */}
-            <div className="p-6 rounded-2xl bg-white border border-border-subtle shadow-sm">
+            <div className="p-6 rounded-2xl bg-surface-card border border-border-subtle shadow-sm">
               <h3 className="font-headline text-headline-sm text-text-primary mb-2">
                 Workspace Role & Privilege Hierarchy
               </h3>

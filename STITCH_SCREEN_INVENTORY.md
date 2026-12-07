@@ -1,6 +1,10 @@
 # Live Workspace — Stitch Screen Inventory & Architecture Mapping
 
-> Discovered and audited directly via connected Stitch MCP (`projects/15420643849176616123`).
+> **Authoritative Stitch Project:** `Remix of Duplicate of Live Workspace SaaS Design System` (`projects/4257352372154122372`)
+> **Stitch MCP Resource Formats:**
+> - `list_screens`: `projectId = "4257352372154122372"`
+> - `get_screen`: `name = "projects/4257352372154122372/screens/{screen_id}"`
+> - Do not use upstream project IDs retained in nested `screenshot.name` or `htmlCode.name` fields; use `projects/4257352372154122372/files/{file_id}` from `downloadUrl` when downloading assets.
 > **Total Production Screens Discovered**: 72 Screens
 
 | # | Stitch Screen ID | Screen Title | Module | React Component / File | Application Route | Shared Components | Status |

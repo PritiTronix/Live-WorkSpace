@@ -3,6 +3,7 @@ import {
   Inbox,
   SearchX,
   FilterX,
+  CheckCircle2,
   Plus,
 } from 'lucide-react';
 import { shouldRenderEmptyAction } from '../../../utils/emptyStateResolver';
@@ -16,7 +17,7 @@ const VARIANT_DEFAULTS = {
   },
   search: {
     icon: SearchX,
-    iconBg: 'bg-canvas-lavender text-text-secondary border border-border-subtle',
+    iconBg: 'bg-[#F8A040]/10 text-[#F8A040] border border-[#F8A040]/20',
     title: 'No matching results',
     description: 'Try adjusting your search keywords or clearing active filters.',
   },
@@ -25,6 +26,12 @@ const VARIANT_DEFAULTS = {
     iconBg: 'bg-canvas-lavender text-text-secondary border border-border-subtle',
     title: 'No items match current filters',
     description: 'Adjust or reset your selected filters to view matching items.',
+  },
+  success: {
+    icon: CheckCircle2,
+    iconBg: 'bg-[#28C078]/10 text-[#28C078] border border-[#28C078]/20',
+    title: 'All caught up',
+    description: 'There are no open items requiring your attention.',
   },
 };
 
@@ -62,8 +69,8 @@ export const EmptyState = ({
     >
       <div
         className={`${
-          compact ? 'w-11 h-11 rounded-xl mb-3.5' : 'w-14 h-14 rounded-2xl mb-4'
-        } flex items-center justify-center ${preset.iconBg}`}
+          compact ? 'w-11 h-11 mb-3.5' : 'w-14 h-14 mb-4'
+        } rounded-full flex items-center justify-center ${preset.iconBg}`}
         aria-hidden="true"
       >
         {typeof Icon === 'string' ? (
