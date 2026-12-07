@@ -17,6 +17,7 @@ import {
 import { apiClient, getApiErrorMessage } from '../../services/api';
 import { settingsService } from '../../services/settingsService';
 import { useAuth } from '../../context/AuthContext';
+import { useToast } from '../../context/ToastContext';
 import Avatar from '../../components/common/Avatar';
 import { resolveApiUrl } from '../../utils/apiUrl';
 import { calculateProfileCompletion } from '../../utils/profileCompletion';
@@ -34,6 +35,7 @@ const MAX_BIO_LENGTH = 500;
 export const CompleteProfilePage = () => {
   const navigate = useNavigate();
   const { user: authUser, refreshUser } = useAuth();
+  const toast = useToast();
   const [loading, setLoading] = useState(false);
   const [fetching, setFetching] = useState(true);
   const [error, setError] = useState(null);
@@ -257,6 +259,7 @@ export const CompleteProfilePage = () => {
       await refreshUser({ force: true, silent: true });
 
       setSuccess(true);
+      toast.success('Profile updated successfully.');
       setTimeout(() => {
         navigate('/workspace/dashboard', { replace: true });
       }, 900);
@@ -268,8 +271,11 @@ export const CompleteProfilePage = () => {
           mapped[field] = issue.msg || 'Invalid field value.';
         });
         setFieldErrors(mapped);
+        toast.error('Please review the highlighted profile fields.');
       } else {
-        setError(getApiErrorMessage(err, 'Failed to update profile. Please try again.'));
+        const msg = getApiErrorMessage(err, 'Failed to update profile. Please try again.');
+        setError(msg);
+        toast.error(msg);
       }
     } finally {
       setLoading(false);

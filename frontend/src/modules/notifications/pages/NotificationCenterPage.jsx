@@ -12,6 +12,7 @@ import { useLocation } from 'react-router-dom';
 import NotificationItem from '../components/NotificationItem';
 import NotificationDetailModal from '../components/NotificationDetailModal';
 import useNotifications from '../hooks/useNotifications';
+import { EmptyState, ErrorState } from '../../design-system';
 
 const NOTIF_FILTERS = [
   { id: 'all', label: 'All' },
@@ -122,44 +123,40 @@ export const NotificationCenterPage = () => {
         )}
 
         {error && !loading && (
-          <div className="flex flex-col items-center justify-center py-16 gap-4 text-center px-4">
-            <span className="material-symbols-outlined text-[48px] text-severity-blocker">error_outline</span>
-            <div>
-              <p className="font-label-md text-label-md text-text-primary">Failed to load notifications</p>
-              <p className="font-body-sm text-body-sm text-text-secondary mt-1">
-                There was a problem loading your notification stream. Please try again.
-              </p>
-            </div>
-            <button
-              onClick={() => fetchNotifications()}
-              type="button"
-              className="flex items-center gap-1.5 px-4 py-2 rounded-lg bg-primary text-on-primary font-label-md text-label-md hover:bg-primary/90 transition-colors"
-            >
-              <span className="material-symbols-outlined text-[18px]">refresh</span>
-              <span>Retry</span>
-            </button>
+          <div className="p-6">
+            <ErrorState
+              variant="500"
+              title="Failed to load notifications"
+              description="There was a problem loading your notification stream. Please try again."
+              onRetry={() => fetchNotifications()}
+            />
           </div>
         )}
 
         {!loading && !error && filtered.length === 0 && (
-          <div className="flex flex-col items-center justify-center py-20 gap-4 text-text-muted">
-            <span className="material-symbols-outlined text-[48px]">
-              {isInbox ? 'inbox' : 'notifications_none'}
-            </span>
-            <div className="text-center">
-              <p className="font-label-md text-label-md text-text-primary">
-                {isInbox
+          <div className="p-6">
+            <EmptyState
+              variant={activeFilter !== 'all' ? 'filtered' : 'default'}
+              icon={isInbox ? 'inbox' : 'notifications_none'}
+              title={
+                isInbox
                   ? activeFilter === 'unread' ? 'No unread actionable items' : 'Your inbox is clear'
-                  : activeFilter === 'unread' ? 'No unread notifications' : 'Nothing here'}
-              </p>
-              <p className="font-body-sm text-body-sm text-text-secondary mt-1">
-                {isInbox
+                  : activeFilter === 'unread' ? 'No unread notifications' : 'No notifications yet'
+              }
+              description={
+                isInbox
                   ? "You're up to date on all assigned tasks, mentions, and comments."
                   : activeFilter === 'unread'
                     ? "You've read all your notifications."
-                    : 'No notifications match this filter.'}
-              </p>
-            </div>
+                    : 'No notifications match this filter.'
+              }
+              secondaryAction={
+                activeFilter !== 'all'
+                  ? { label: 'Show All', onClick: () => setActiveFilter('all') }
+                  : null
+              }
+              className="border-0 shadow-none"
+            />
           </div>
         )}
 

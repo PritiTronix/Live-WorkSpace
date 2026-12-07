@@ -1,38 +1,32 @@
 import React, { useState } from 'react';
-import { Sparkles, AlertTriangle, ShieldAlert, CheckCircle2, RefreshCw } from 'lucide-react';
+import { Sparkles, AlertTriangle, ShieldAlert, RefreshCw, Inbox, Bell } from 'lucide-react';
 import { Skeleton, SkeletonText, SkeletonAvatar, SkeletonCard, SkeletonTable } from '../components/Skeleton';
 import ErrorState from '../components/ErrorState';
 import RbacState from '../components/RbacState';
+import EmptyState from '../components/EmptyState';
+import { useToast } from '../../../context/ToastContext';
 
 /**
- * Screen 25: Live Workspace - Skeleton Loading, Error & RBAC States
- * Stitch ID: 9401addd63864bb5a08ec0426ea34e5a
+ * Screen 25: Live Workspace - Skeleton Loading, Error, RBAC, Toast & Empty States
+ * Stitch IDs: 9401addd63864bb5a08ec0426ea34e5a, e8611f6808af4890a920b8aa8d52ec7d, 68c12e0b86f0447487fc9cc0c4ae5440
  * Route: /design-system/states or /workspace/design-system/states
  */
 export const StatesCatalogPage = () => {
-  const [activeTab, setActiveTab] = useState('skeletons'); // 'skeletons' | 'errors' | 'rbac'
+  const [activeTab, setActiveTab] = useState('skeletons'); // 'skeletons' | 'errors' | 'rbac' | 'empty'
   const [showLoadedState, setShowLoadedState] = useState(false);
   const [isRetrying, setIsRetrying] = useState(false);
-  const [feedback, setFeedback] = useState(null);
+  const toast = useToast();
 
   const handleSimulateRetry = () => {
     setIsRetrying(true);
     setTimeout(() => {
       setIsRetrying(false);
-      setFeedback('Reconnection verified. Service responding normally.');
-      setTimeout(() => setFeedback(null), 3000);
+      toast.success('Reconnection verified. Service responding normally.');
     }, 1200);
   };
 
   return (
     <div className="min-h-screen bg-canvas-main p-4 sm:p-6 lg:p-10">
-      {/* Toast Feedback */}
-      {feedback && (
-        <div className="fixed bottom-6 right-6 z-50 px-4 py-3 rounded-xl bg-text-primary text-white font-label-md text-label-md shadow-2xl flex items-center gap-2 animate-in fade-in duration-200">
-          <CheckCircle2 className="w-4 h-4 text-emerald-400" />
-          <span>{feedback}</span>
-        </div>
-      )}
 
       {/* Header Banner */}
       <div className="max-w-7xl mx-auto mb-8">
@@ -89,6 +83,18 @@ export const StatesCatalogPage = () => {
             >
               <ShieldAlert className="w-4 h-4" />
               <span>3. RBAC & Access</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('empty')}
+              className={`px-4 py-2 min-h-[40px] rounded-lg font-label-md text-label-md transition-all flex items-center gap-2 whitespace-nowrap ${
+                activeTab === 'empty'
+                  ? 'bg-btn-primary text-white shadow-sm'
+                  : 'text-text-secondary hover:text-text-primary'
+              }`}
+            >
+              <Inbox className="w-4 h-4" />
+              <span>4. Empty & Toasts</span>
             </button>
           </div>
         </div>
@@ -238,7 +244,7 @@ export const StatesCatalogPage = () => {
               currentRole="Platform Engineer (Member)"
               resourceName="Kafka Production Cluster & Incident RCA Escalation Engine"
               onRequestAccess={(justification) => {
-                setFeedback(`Elevation requested: "${justification.slice(0, 35)}..."`);
+                toast.info(`Elevation requested: "${justification.slice(0, 35)}..."`);
               }}
             />
 
@@ -268,6 +274,50 @@ export const StatesCatalogPage = () => {
                   </div>
                 ))}
               </div>
+            </div>
+          </div>
+        )}
+
+        {/* TAB 4: EMPTY STATES & TOASTS (Prompts 84 & 85) */}
+        {activeTab === 'empty' && (
+          <div className="space-y-8 animate-in fade-in duration-200">
+            <div className="p-5 rounded-2xl bg-surface-card border border-border-subtle shadow-sm flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h3 className="font-headline text-headline-sm text-text-primary flex items-center gap-2">
+                  <Bell className="w-4 h-4 text-primary" />
+                  <span>Toast Notification Variants (Prompt 84)</span>
+                </h3>
+                <p className="font-body text-body-sm text-text-secondary mt-0.5">
+                  Accessible, deduplicated, auto-dismissing notifications with pause-on-hover and action support.
+                </p>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                <button type="button" onClick={() => toast.success('Workspace configuration saved.')} className="px-3 py-1.5 rounded-lg bg-[#28C078] text-white text-xs font-bold cursor-pointer">Success</button>
+                <button type="button" onClick={() => toast.error('Unable to reach server. Please retry.')} className="px-3 py-1.5 rounded-lg bg-[#F55354] text-white text-xs font-bold cursor-pointer">Error</button>
+                <button type="button" onClick={() => toast.warning('Unsaved changes were discarded.')} className="px-3 py-1.5 rounded-lg bg-[#F8A040] text-white text-xs font-bold cursor-pointer">Warning</button>
+                <button type="button" onClick={() => toast.info('System theme synced with OS preference.')} className="px-3 py-1.5 rounded-lg bg-[#3888F8] text-white text-xs font-bold cursor-pointer">Info</button>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
+              <EmptyState
+                variant="default"
+                title="No Projects Created"
+                description="Create your first engineering workspace project to start tracking tasks and tickets."
+                action={{ label: 'Create Project', onClick: () => toast.info('Create Project triggered') }}
+              />
+              <EmptyState
+                variant="search"
+                title="No Matching Results"
+                description="No records matched your current search query."
+                secondaryAction={{ label: 'Clear Search', onClick: () => toast.info('Search cleared') }}
+              />
+              <EmptyState
+                variant="filtered"
+                title="No Filtered Matches"
+                description="Try clearing active status or severity filters."
+                secondaryAction={{ label: 'Reset Filters', onClick: () => toast.info('Filters reset') }}
+              />
             </div>
           </div>
         )}

@@ -32,7 +32,7 @@ export const RbacState = ({
   return (
     <>
       <div
-        className={`flex flex-col items-center justify-center p-8 sm:p-12 text-center bg-white rounded-2xl border border-border-subtle shadow-sm ${className}`}
+        className={`flex flex-col items-center justify-center p-8 sm:p-12 text-center bg-surface-card rounded-2xl border border-border-subtle shadow-sm ${className}`}
       >
         <div className="w-16 h-16 rounded-2xl bg-amber-50 border border-amber-200 text-amber-600 flex items-center justify-center mb-5">
           <ShieldAlert className="w-8 h-8" />
@@ -88,7 +88,7 @@ export const RbacState = ({
           </button>
           <a
             href="mailto:admin@tronix365.cloud?subject=Access%20Request"
-            className="px-4 py-2.5 rounded-lg border border-border-subtle bg-white hover:bg-canvas-lavender text-text-primary font-label-md text-label-md transition-all"
+            className="px-4 py-2.5 rounded-lg border border-border-subtle bg-surface-card hover:bg-canvas-lavender text-text-primary font-label-md text-label-md transition-all"
           >
             Contact Organization Admin
           </a>

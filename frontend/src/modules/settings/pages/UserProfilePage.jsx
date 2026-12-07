@@ -28,6 +28,7 @@ import { apiClient } from '../../../services/api';
 import EditProfileModal from '../components/EditProfileModal';
 import ChangePasswordModal from '../components/ChangePasswordModal';
 import { calculateProfileCompletion } from '../../../utils/profileCompletion';
+import { useToast } from '../../../context/ToastContext';
 
 export const UserProfilePage = () => {
   const navigate = useNavigate();
@@ -37,7 +38,7 @@ export const UserProfilePage = () => {
   // Modals state
   const [isEditModalOpen, setIsEditModalOpen] = useState(false);
   const [isPasswordModalOpen, setIsPasswordModalOpen] = useState(false);
-  const [toastMessage, setToastMessage] = useState(null);
+  const toast = useToast();
 
   const fetchProfile = async () => {
     try {
@@ -46,6 +47,7 @@ export const UserProfilePage = () => {
       setUser(res.data);
     } catch (err) {
       console.error('Failed to load user profile:', err);
+      toast.apiError(err, 'Failed to load user profile.');
     } finally {
       setLoading(false);
     }
@@ -66,11 +68,8 @@ export const UserProfilePage = () => {
     return () => window.removeEventListener('user-profile-updated', handleProfileUpdated);
   }, []);
 
-  const triggerToast = (msg) => {
-    setToastMessage(msg);
-    setTimeout(() => {
-      setToastMessage(null);
-    }, 3500);
+  const triggerToast = (msg, variant = 'success') => {
+    toast.showToast({ variant, message: msg });
   };
 
   // Compute real current quarter label
@@ -673,14 +672,6 @@ export const UserProfilePage = () => {
         onClose={() => setIsPasswordModalOpen(false)}
         onSuccess={(msg) => triggerToast(msg)}
       />
-
-      {/* Toast Notification */}
-      {toastMessage && (
-        <div className="fixed bottom-6 right-6 z-50 bg-[#141529] text-white px-4 py-3 rounded-xl shadow-xl flex items-center gap-3 border border-[#2e2f41] animate-in fade-in slide-in-from-bottom-5">
-          <CheckCircle2 className="w-5 h-5 text-[#28C078]" />
-          <span className="text-sm font-medium">{toastMessage}</span>
-        </div>
-      )}
     </div>
   );
 };

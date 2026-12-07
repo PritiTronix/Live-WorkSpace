@@ -3,6 +3,7 @@ import { Link, useNavigate, useLocation } from 'react-router-dom';
 import { Lock, Mail, Eye, EyeOff, AlertCircle, ArrowRight, Zap, Ticket, Users, ShieldCheck, BarChart3 } from 'lucide-react';
 import { authService } from '../../../services/api';
 import { useAuth } from '../../../context/AuthContext';
+import { useToast } from '../../../context/ToastContext';
 import AuthBrandShowcase from '../components/AuthBrandShowcase';
 import SocialAuthButtons from '../components/SocialAuthButtons';
 import AppLogo from '../components/AppLogo';
@@ -22,6 +23,7 @@ export const LoginPage = () => {
   const navigate = useNavigate();
   const location = useLocation();
   const { refreshUser } = useAuth();
+  const toast = useToast();
 
   // Form states - starting strictly EMPTY with no demo or prefilled values
   const [email, setEmail] = useState('');
@@ -62,6 +64,7 @@ export const LoginPage = () => {
         password: password,
       });
       const refreshedUser = await refreshUser({ force: true });
+      toast.success('Signed in successfully.');
       if (refreshedUser && !refreshedUser.organization_required) {
         const destination = location.state?.from?.pathname || '/workspace/dashboard';
         navigate(destination, { replace: true });
@@ -70,11 +73,9 @@ export const LoginPage = () => {
       }
     } catch (err) {
       // Security requirement: Error messages stay generic and never reveal whether an account exists
-      if (!err.response) {
-        setErrorMessage(AUTH_TEXT.networkError);
-      } else {
-        setErrorMessage(AUTH_TEXT.genericError);
-      }
+      const errMsg = !err.response ? AUTH_TEXT.networkError : AUTH_TEXT.genericError;
+      setErrorMessage(errMsg);
+      toast.error(errMsg, { dedupeKey: 'auth-login-error' });
     } finally {
       setIsLoading(false);
     }

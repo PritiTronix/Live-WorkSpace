@@ -14,7 +14,10 @@ import { authService } from '../../../services/api';
 import { projectsService } from '../../../services/projectsService';
 import { createTicketsWebSocket } from '../../../services/ticketsService';
 import ErrorState from '../../design-system/components/ErrorState';
+import EmptyState from '../../design-system/components/EmptyState';
 import { SkeletonCard } from '../../design-system/components/Skeleton';
+import { useToast } from '../../../context/ToastContext';
+import { resolveCollectionViewState, COLLECTION_STATES } from '../../../utils/emptyStateResolver';
 import RcaFormModal from '../components/RcaFormModal';
 import { rcaService } from '../services/rcaService';
 import {
@@ -52,6 +55,7 @@ function formatShortDate(value) {
 export const RcaManagementPage = () => {
   const navigate = useNavigate();
   const authContext = useContext(AuthContext);
+  const toast = useToast();
   const [currentUser, setCurrentUser] = useState(
     () => authContext?.user || authService.getCurrentUserSync()
   );
@@ -173,13 +177,15 @@ export const RcaManagementPage = () => {
     try {
       await actionFn(rca.id, { expected_version: rca.current_version ?? 0 });
       await loadRcas();
+      toast.success('RCA record updated.');
     } catch (err) {
       const detail = err?.response?.data?.detail;
-      setActionError(
+      const msg =
         (typeof detail === 'object' && detail?.message) ||
-          (typeof detail === 'string' && detail) ||
-          'Unable to complete RCA action.'
-      );
+        (typeof detail === 'string' && detail) ||
+        'Unable to complete RCA action.';
+      setActionError(msg);
+      toast.error(msg);
     } finally {
       setActionBusyId(null);
     }
@@ -367,46 +373,54 @@ export const RcaManagementPage = () => {
           onRetry={loadRcas}
         />
       ) : rcas.length === 0 ? (
-        hasActiveFilters ? (
-          <ErrorState
-            variant="empty-search"
-            title="No Matching RCA Records"
-            description="No authorized RCA records match your current search or filter criteria."
-            actionText="Clear Filters"
-            onAction={() => {
-              setSearchQuery('');
-              setDebouncedSearch('');
-              setStatusFilter('all');
-              setSeverityFilter('all');
-              setProjectFilter('all');
-              setPage(1);
-            }}
-          />
-        ) : (
-          <div className="bg-surface-card rounded-2xl p-12 border border-border-subtle text-center flex flex-col items-center">
-            <div className="w-16 h-16 rounded-2xl bg-canvas-lavender flex items-center justify-center text-primary mb-4">
-              <span className="material-symbols-outlined text-[32px]">verified</span>
-            </div>
-            <h3 className="font-headline-md text-headline-md text-text-primary">
-              No RCA records found
-            </h3>
-            <p className="font-body-sm text-body-sm text-text-secondary max-w-md mt-1">
-              No formal Root Cause Analysis documents have been created for your accessible projects yet.
-            </p>
-            {canCreateAnyRca && (
-              <button
-                type="button"
-                onClick={() => {
+        (() => {
+          const rcaViewState = resolveCollectionViewState({
+            loading,
+            error: loadError,
+            items: rcas,
+            searchQuery: debouncedSearch,
+            hasActiveFilters: statusFilter !== 'all' || severityFilter !== 'all' || projectFilter !== 'all',
+          });
+          const isSearch = rcaViewState === COLLECTION_STATES.EMPTY_SEARCH;
+          const isFiltered = rcaViewState === COLLECTION_STATES.EMPTY_FILTERED;
+          return (
+            <EmptyState
+              variant={isSearch ? 'search' : isFiltered ? 'filtered' : 'default'}
+              icon="verified"
+              title={
+                isSearch || isFiltered ? 'No Matching RCA Records' : 'No RCA records yet'
+              }
+              description={
+                isSearch || isFiltered
+                  ? 'No authorized RCA records match your current search or filter criteria.'
+                  : 'No formal Root Cause Analysis documents have been created for your accessible projects yet.'
+              }
+              canPerformAction={canCreateAnyRca && !isSearch && !isFiltered}
+              action={{
+                label: 'Create New RCA',
+                onClick: () => {
                   setEditingRca(null);
                   setIsFormOpen(true);
-                }}
-                className="mt-4 px-4 py-2 rounded-xl bg-btn-primary text-on-primary font-label-md text-label-md font-semibold hover:bg-primary-hover"
-              >
-                Create New RCA
-              </button>
-            )}
-          </div>
-        )
+                },
+              }}
+              secondaryAction={
+                isSearch || isFiltered
+                  ? {
+                      label: 'Clear Filters',
+                      onClick: () => {
+                        setSearchQuery('');
+                        setDebouncedSearch('');
+                        setStatusFilter('all');
+                        setSeverityFilter('all');
+                        setProjectFilter('all');
+                        setPage(1);
+                      },
+                    }
+                  : null
+              }
+            />
+          );
+        })()
       ) : (
         <div className="space-y-4">
           {rcas.map((rca) => {

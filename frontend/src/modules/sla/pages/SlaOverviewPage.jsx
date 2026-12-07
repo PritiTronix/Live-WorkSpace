@@ -14,6 +14,7 @@ import { useSlaAlerts } from '../hooks/useSlaAlerts';
 import { formatDurationSeconds, formatTimestampInTz } from '../utils/slaHelpers';
 import { SEVERITY_CONFIG, STATUS_CONFIG } from '../../tickets/constants/ticketConstants';
 import ErrorState from '../../design-system/components/ErrorState';
+import EmptyState from '../../design-system/components/EmptyState';
 
 const DATE_RANGE_OPTIONS = [
   { value: '7d', label: 'Last 7 Days' },
@@ -933,14 +934,15 @@ export const SlaOverviewPage = () => {
             </div>
 
             {tickets.length === 0 ? (
-              <div className="p-12 text-center flex flex-col items-center justify-center">
-                <span className="material-symbols-outlined text-4xl text-text-muted mb-2">timer_off</span>
-                <h3 className="font-headline-sm text-headline-sm text-text-primary">
-                  No Tickets Match Active Filters
-                </h3>
-                <p className="font-body-sm text-body-sm text-text-secondary mt-1 max-w-md">
-                  Adjust your project, date window, severity, or SLA state filter to inspect tracked tickets.
-                </p>
+              <div className="p-4">
+                <EmptyState
+                  variant="filtered"
+                  icon="timer_off"
+                  title="No Tickets Match Active Filters"
+                  description="Adjust your project, date window, severity, or SLA state filter to inspect tracked tickets."
+                  compact
+                  className="border-0 shadow-none"
+                />
               </div>
             ) : (
               <>

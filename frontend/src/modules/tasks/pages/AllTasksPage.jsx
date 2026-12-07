@@ -4,6 +4,10 @@ import useTasks from '../hooks/useTasks';
 import TaskRow from '../components/TaskRow';
 import TaskDetailDrawer from '../components/TaskDetailDrawer';
 import CreateTaskModal from '../components/CreateTaskModal';
+import { EmptyState, ErrorState } from '../../design-system';
+import { resolveCollectionViewState, COLLECTION_STATES } from '../../../utils/emptyStateResolver';
+import { useToast } from '../../../context/ToastContext';
+import { useAuth } from '../../../context/AuthContext';
 import {
   TASK_STATUS_OPTIONS,
   TASK_STATUS_LABEL,
@@ -25,13 +29,19 @@ export const AllTasksPage = () => {
   const urlSearch = searchParams.get('search') || '';
   const [drawerTab, setDrawerTab] = useState('discussion');
 
+  const { user: currentUser } = useAuth();
+  const toast = useToast();
+  const canCreateTask = (currentUser?.role || '').toLowerCase() !== 'viewer';
+
   const {
     tasks,
     total,
     loading,
+    error,
     filters,
     selectedTask,
     setSelectedTask,
+    fetchTasks,
     createTask,
     updateTask,
     changeStatus,
@@ -100,15 +110,17 @@ export const AllTasksPage = () => {
           </p>
         </div>
 
-        {/* Action Button */}
-        <button
-          type="button"
-          onClick={() => setIsCreateModalOpen(true)}
-          className="h-10 px-4 rounded-xl bg-btn-primary hover:bg-primary-hover text-on-primary font-label-md text-label-md flex items-center justify-center gap-2 shadow-[0_2px_8px_rgba(104,72,232,0.25)] transition-all active:scale-95"
-        >
-          <span className="material-symbols-outlined text-[18px]">add</span>
-          <span>Create Task</span>
-        </button>
+        {/* Action Button (Permission-Gated) */}
+        {canCreateTask && (
+          <button
+            type="button"
+            onClick={() => setIsCreateModalOpen(true)}
+            className="h-10 px-4 rounded-xl bg-btn-primary hover:bg-primary-hover text-on-primary font-label-md text-label-md flex items-center justify-center gap-2 shadow-[0_2px_8px_rgba(104,72,232,0.25)] transition-all active:scale-95"
+          >
+            <span className="material-symbols-outlined text-[18px]">add</span>
+            <span>Create Task</span>
+          </button>
+        )}
       </div>
 
       {/* Filter and Search Bar */}
@@ -211,33 +223,71 @@ export const AllTasksPage = () => {
           </div>
         )}
 
-        {/* Empty State */}
-        {!loading && tasks.length === 0 && (
-          <div className="flex flex-col items-center justify-center py-20 px-6 text-center">
-            <div className="w-16 h-16 rounded-2xl bg-canvas-lavender text-primary flex items-center justify-center mb-4 shadow-xs">
-              <span className="material-symbols-outlined text-[32px]">task_alt</span>
-            </div>
-            <h3 className="font-headline-sm text-headline-sm text-text-primary">
-              {hasActiveFilters ? 'No matching tasks' : 'No tasks created yet'}
-            </h3>
-            <p className="font-body-sm text-body-sm text-text-secondary max-w-sm mt-1">
-              {hasActiveFilters
-                ? 'Try adjusting your filters or search keywords to find what you are looking for.'
-                : 'Get started by creating your first task to track work items across your team.'}
-            </p>
-            <button
-              type="button"
-              onClick={() => setIsCreateModalOpen(true)}
-              className="mt-5 h-10 px-4 rounded-xl bg-btn-primary hover:bg-primary-hover text-on-primary font-label-md text-label-md flex items-center gap-1.5 shadow-sm transition-all"
-            >
-              <span className="material-symbols-outlined text-[18px]">add</span>
-              <span>Create First Task</span>
-            </button>
+        {/* Error State (Never show Empty State when request failed) */}
+        {!loading && error && (
+          <div className="p-6">
+            <ErrorState
+              variant="500"
+              title="Unable to Load Tasks"
+              description={error?.response?.data?.detail || error?.message || 'Failed to fetch tasks.'}
+              onRetry={() => fetchTasks?.()}
+            />
           </div>
         )}
 
+        {/* Empty State */}
+        {(() => {
+          const taskViewState = resolveCollectionViewState({
+            loading,
+            error,
+            items: tasks,
+            searchQuery: filters.search,
+            hasActiveFilters: Boolean(filters.status || filters.priority || filters.task_type),
+          });
+          if (
+            taskViewState !== COLLECTION_STATES.EMPTY_SEARCH &&
+            taskViewState !== COLLECTION_STATES.EMPTY_FILTERED &&
+            taskViewState !== COLLECTION_STATES.EMPTY_DATA
+          ) {
+            return null;
+          }
+          const isSearch = taskViewState === COLLECTION_STATES.EMPTY_SEARCH;
+          const isFiltered = taskViewState === COLLECTION_STATES.EMPTY_FILTERED;
+          return (
+            <div className="p-6">
+              <EmptyState
+                variant={isSearch ? 'search' : isFiltered ? 'filtered' : 'default'}
+                icon="task_alt"
+                title={
+                  isSearch
+                    ? 'No matching tasks'
+                    : isFiltered
+                    ? 'No tasks match active filters'
+                    : 'No tasks created yet'
+                }
+                description={
+                  isSearch || isFiltered
+                    ? 'Try adjusting your filters or search keywords to find what you are looking for.'
+                    : 'Get started by creating your first task to track work items across your team.'
+                }
+                canPerformAction={canCreateTask}
+                action={{
+                  label: 'Create First Task',
+                  onClick: () => setIsCreateModalOpen(true),
+                }}
+                secondaryAction={
+                  isSearch || isFiltered
+                    ? { label: 'Reset Filters', onClick: () => resetFilters?.() }
+                    : null
+                }
+                className="border-0 shadow-none"
+              />
+            </div>
+          );
+        })()}
+
         {/* Tasks List */}
-        {!loading && tasks.length > 0 && (
+        {!loading && !error && tasks.length > 0 && (
           <div className="divide-y divide-border-subtle">
             {tasks.map((task) => (
               <TaskRow

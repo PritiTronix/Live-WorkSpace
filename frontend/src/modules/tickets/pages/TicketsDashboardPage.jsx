@@ -8,6 +8,9 @@ import TicketActionModals from '../components/TicketActionModals';
 import TicketQuickActions from '../components/TicketQuickActions';
 import { STATUS_CONFIG, SEVERITY_CONFIG } from '../constants/ticketConstants';
 import ErrorState from '../../design-system/components/ErrorState';
+import EmptyState from '../../design-system/components/EmptyState';
+import { useToast } from '../../../context/ToastContext';
+import { resolveCollectionViewState, COLLECTION_STATES } from '../../../utils/emptyStateResolver';
 import Avatar from '../../../components/common/Avatar';
 import { taskService } from '../../tasks/services/taskService';
 import ticketsService from '../../../services/ticketsService';
@@ -661,11 +664,67 @@ export const TicketsDashboardPage = () => {
             />
           </div>
         ) : displayedTickets.length === 0 ? (
-          <div className="p-space-2xl text-center">
-            <span className="material-symbols-outlined text-5xl text-text-muted mb-2">confirmation_number</span>
-            <h3 className="font-headline-sm text-headline-sm text-text-primary">No tickets found</h3>
-            <p className="font-body-sm text-text-secondary mt-1">Adjust filters or create a new ticket.</p>
-          </div>
+          (() => {
+            const ticketViewState = resolveCollectionViewState({
+              loading: displayedLoading,
+              error: displayedError,
+              items: displayedTickets,
+              searchQuery,
+              hasActiveFilters:
+                statusFilter !== 'all' ||
+                severityFilter !== 'all' ||
+                slaFilter !== 'all' ||
+                ackFilter !== 'all' ||
+                assigneeFilter !== 'all' ||
+                taskIdFilter !== 'all',
+            });
+            const isSearch = ticketViewState === COLLECTION_STATES.EMPTY_SEARCH;
+            const isFiltered = ticketViewState === COLLECTION_STATES.EMPTY_FILTERED;
+            const userRole = (currentUser?.role || '').toLowerCase();
+            const canCreateTicket = userRole !== 'viewer';
+            return (
+              <div className="p-4">
+                <EmptyState
+                  variant={isSearch ? 'search' : isFiltered ? 'filtered' : 'default'}
+                  icon="confirmation_number"
+                  title={
+                    isSearch
+                      ? 'No Tickets Match Your Search'
+                      : isFiltered
+                      ? 'No Tickets Match Active Filters'
+                      : 'No Tickets Created Yet'
+                  }
+                  description={
+                    isSearch || isFiltered
+                      ? 'Adjust your search query or clear active status, severity, and SLA filters.'
+                      : 'Create a ticket to begin triage, SLA tracking, and incident resolution.'
+                  }
+                  canPerformAction={canCreateTicket}
+                  action={{
+                    label: 'New Ticket',
+                    onClick: () => setIsCreateModalOpen(true),
+                  }}
+                  secondaryAction={
+                    isSearch || isFiltered
+                      ? {
+                          label: 'Clear Filters',
+                          onClick: () => {
+                            setSearchQuery('');
+                            setStatusFilter('all');
+                            setSeverityFilter('all');
+                            setSlaFilter('all');
+                            setAckFilter('all');
+                            setAssigneeFilter('all');
+                            setTaskIdFilter('all');
+                          },
+                        }
+                      : null
+                  }
+                  className="border-0 shadow-none"
+                />
+              </div>
+            );
+          })()
         ) : (
           <div className="overflow-x-auto">
             <table className="w-full min-w-[700px] text-left font-body-sm text-body-sm">

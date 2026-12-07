@@ -4,6 +4,8 @@ import { dashboardService, connectDashboardWebSocket, safeCloseWebSocket, authSe
 import { useClock } from '../../../utils/greeting';
 import { pluralize } from '../../../utils/pluralize';
 import WelcomeModal from '../components/WelcomeModal';
+import EmptyState from '../../design-system/components/EmptyState';
+import { useToast } from '../../../context/ToastContext';
 import {
   TASK_STATUS_FILTER,
   TICKET_STATUS_FILTER,
@@ -560,7 +562,7 @@ export const DashboardOverviewPage = () => {
     return (
       <span
         className={`tracking-tight text-3xl font-extrabold leading-tight font-['Plus_Jakarta_Sans'] ${
-          isAlert ? 'text-severity-blocker' : 'text-[#110e1b]'
+          isAlert ? 'text-severity-blocker' : 'text-text-primary'
         }`}
       >
         {val}
@@ -1365,7 +1367,13 @@ export const DashboardOverviewPage = () => {
                   </Link>
                 ))
               ) : (
-                <p className="text-xs text-text-muted py-4 text-center">No active projects found.</p>
+                <EmptyState
+                  compact
+                  icon="folder_open"
+                  title="No active projects"
+                  description="Active workspace projects will appear here once created."
+                  className="border-0 shadow-none"
+                />
               )}
             </div>
           </div>
@@ -1638,7 +1646,13 @@ export const DashboardOverviewPage = () => {
                 </div>
               ))
             ) : (
-              <p className="text-xs text-text-muted py-4">No recent activity recorded.</p>
+              <EmptyState
+                compact
+                icon="history"
+                title="No recent activity"
+                description="Workspace updates and incident transitions will appear here."
+                className="border-0 shadow-none"
+              />
             )}
           </div>
         </div>

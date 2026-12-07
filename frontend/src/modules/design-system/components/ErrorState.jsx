@@ -64,7 +64,7 @@ export const ErrorState = ({
 
   return (
     <div
-      className={`flex flex-col items-center justify-center p-8 sm:p-12 text-center bg-white rounded-2xl border border-border-subtle shadow-sm ${className}`}
+      className={`flex flex-col items-center justify-center p-8 sm:p-12 text-center bg-surface-card rounded-2xl border border-border-subtle shadow-sm ${className}`}
     >
       <div className={`w-14 h-14 rounded-2xl flex items-center justify-center mb-5 ${activeConfig.iconBg}`}>
         <Icon className="w-7 h-7" />
@@ -83,7 +83,7 @@ export const ErrorState = ({
           <button
             type="button"
             onClick={() => navigate(-1)}
-            className="px-4 py-2.5 rounded-lg border border-border-subtle bg-white hover:bg-canvas-lavender text-text-primary font-label-md text-label-md transition-all flex items-center gap-2"
+            className="px-4 py-2.5 rounded-lg border border-border-subtle bg-surface-card hover:bg-canvas-lavender text-text-primary font-label-md text-label-md transition-all flex items-center gap-2"
           >
             <ArrowLeft className="w-4 h-4" />
             <span>Go Back</span>

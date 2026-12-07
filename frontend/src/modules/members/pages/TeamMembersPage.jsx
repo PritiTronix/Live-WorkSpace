@@ -31,6 +31,9 @@ import RoleEditorModal from '../components/RoleEditorModal';
 import JoinCodeCard from '../components/JoinCodeCard';
 import JoinRequestsTable from '../components/JoinRequestsTable';
 import Avatar from '../../../components/common/Avatar';
+import { useToast } from '../../../context/ToastContext';
+import { EmptyState, ErrorState } from '../../design-system';
+import { resolveCollectionViewState } from '../../../utils/emptyStateResolver';
 import {
   CANONICAL_ORG_ROLES,
   canEditMemberRole,
@@ -83,13 +86,10 @@ export const TeamMembersPage = () => {
   const [selectedMemberData, setSelectedMemberData] = useState(null);
   const [isDrawerOpen, setIsDrawerOpen] = useState(false);
   const [roleEditorMember, setRoleEditorMember] = useState(null);
-  const [toastMessage, setToastMessage] = useState(null);
+  const toast = useToast();
 
-  const triggerToast = (msg) => {
-    setToastMessage(msg);
-    setTimeout(() => {
-      setToastMessage(null);
-    }, 3500);
+  const triggerToast = (msg, variant = 'success') => {
+    toast.showToast({ variant, message: msg });
   };
 
   // Helper to update URL search parameters while keeping navigation clean
@@ -929,27 +929,57 @@ export const TeamMembersPage = () => {
               </div>
             </div>
 
-            {/* Empty State when filters yield 0 results */}
-            {filteredMembers.length === 0 && !loading && (
-              <div className="bg-white dark:bg-[#1a1b32] rounded-xl p-12 border border-[#E5E5EF] dark:border-[#2e2f41] text-center flex flex-col items-center justify-center space-y-3">
-                <Users className="w-10 h-10 text-[#9C9CA9]" />
-                <h3 className="text-base font-bold text-[#141529] dark:text-white">
-                  No matching team members found
-                </h3>
-                <p className="text-xs text-[#5C5C70] dark:text-[#cabeff] max-w-sm">
-                  No members matched your currently active filters. Try adjusting your department, status, presence, or search criteria.
-                </p>
-                {hasActiveFilters && (
-                  <button
-                    type="button"
-                    onClick={handleClearAllFilters}
-                    className="mt-2 px-4 py-2 bg-[#6040F0] hover:bg-[#5639D8] text-white text-xs font-bold rounded-lg transition-all cursor-pointer"
-                  >
-                    Clear All Filters
-                  </button>
-                )}
-              </div>
-            )}
+            {/* Empty State when filters yield 0 results (never shown on API error) */}
+            {(() => {
+              const membersViewState = resolveCollectionViewState({
+                loading,
+                error,
+                items: filteredMembers,
+                searchQuery,
+                hasActiveFilters:
+                  deptFilter !== 'all' ||
+                  statusFilter !== 'all' ||
+                  presenceFilter !== 'all' ||
+                  roleFilter !== 'all',
+              });
+              if (
+                membersViewState !== 'empty_search' &&
+                membersViewState !== 'empty_filtered' &&
+                membersViewState !== 'empty_data'
+              ) {
+                return null;
+              }
+              const isSearch = membersViewState === 'empty_search';
+              const isFiltered = membersViewState === 'empty_filtered';
+              return (
+                <EmptyState
+                  variant={isSearch ? 'search' : isFiltered ? 'filtered' : 'default'}
+                  icon={Users}
+                  title={
+                    isSearch
+                      ? 'No team members match your search'
+                      : isFiltered
+                      ? 'No matching team members found'
+                      : 'No team members yet'
+                  }
+                  description={
+                    isSearch || isFiltered
+                      ? 'No members matched your currently active filters. Try adjusting your department, status, presence, or search criteria.'
+                      : 'Invite teammates to collaborate in this workspace.'
+                  }
+                  canPerformAction={isAdminOrOwner && !isSearch && !isFiltered}
+                  action={{
+                    label: 'Invite Member',
+                    onClick: () => setIsInviteModalOpen(true),
+                  }}
+                  secondaryAction={
+                    hasActiveFilters
+                      ? { label: 'Clear All Filters', onClick: handleClearAllFilters }
+                      : null
+                  }
+                />
+              );
+            })()}
 
             {/* MAIN MEMBER VIEW: GRID */}
             {viewMode === 'grid' && filteredMembers.length > 0 && (
@@ -1242,14 +1272,6 @@ export const TeamMembersPage = () => {
           triggerToast('Member role successfully updated.');
         }}
       />
-
-      {/* Toast Notification */}
-      {toastMessage && (
-        <div className="fixed bottom-6 right-6 z-50 bg-[#141529] text-white px-4 py-3 rounded-xl shadow-xl flex items-center gap-3 border border-[#2e2f41] animate-in fade-in slide-in-from-bottom-5">
-          <CheckCircle2 className="w-5 h-5 text-[#28C078]" />
-          <span className="text-sm font-medium">{toastMessage}</span>
-        </div>
-      )}
     </div>
   );
 };

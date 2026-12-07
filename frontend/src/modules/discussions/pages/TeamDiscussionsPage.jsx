@@ -14,6 +14,10 @@ import CreateDiscussionModal from '../components/CreateDiscussionModal';
 import DiscussionAttachmentList from '../components/DiscussionAttachmentList';
 import DiscussionAttachmentPicker from '../components/DiscussionAttachmentPicker';
 import ConfirmationDialog from '../../design-system/components/ConfirmationDialog';
+import EmptyState from '../../design-system/components/EmptyState';
+import ErrorState from '../../design-system/components/ErrorState';
+import { useToast } from '../../../context/ToastContext';
+import { resolveCollectionViewState, COLLECTION_STATES } from '../../../utils/emptyStateResolver';
 import {
   DISCUSSION_CATEGORIES,
   getCategoryLabel,
@@ -806,32 +810,55 @@ export const TeamDiscussionsPage = () => {
               <span>Loading discussions...</span>
             </div>
           ) : feedError && discussions.length === 0 ? (
-            <div className="p-10 bg-surface-card rounded-xl border border-border-subtle text-center">
-              <span className="material-symbols-outlined text-[40px] text-severity-blocker mb-2 block">
-                error_outline
-              </span>
-              <p className="font-headline-sm text-text-primary">Failed to load discussions</p>
-              <p className="font-body-md text-body-md text-text-secondary mt-1">{feedError}</p>
-              <button
-                type="button"
-                onClick={() => loadDiscussionsAndSummary({ background: false })}
-                className="mt-4 px-4 py-2 rounded-lg bg-btn-primary hover:bg-primary-hover text-on-primary font-label-md text-label-md"
-              >
-                Retry
-              </button>
-            </div>
+            <ErrorState
+              variant="500"
+              title="Failed to load discussions"
+              description={feedError}
+              onRetry={() => loadDiscussionsAndSummary({ background: false })}
+            />
           ) : discussions.length === 0 ? (
-            <div className="p-12 bg-surface-card rounded-xl border border-border-subtle text-center text-text-muted">
-              <span className="material-symbols-outlined text-[40px] text-text-muted mb-2 block">
-                forum
-              </span>
-              <p className="font-headline-sm text-text-primary">No discussions found</p>
-              <p className="font-body-md text-body-md text-text-secondary mt-1">
-                {searchQuery.trim() || activeCategory !== 'all' || activeTopic !== 'all'
-                  ? 'No accessible discussions match your current filters.'
-                  : 'Be the first to share an update, RFC, or question with the workspace!'}
-              </p>
-            </div>
+            (() => {
+              const discViewState = resolveCollectionViewState({
+                loading: isInitialLoading,
+                error: feedError,
+                items: discussions,
+                searchQuery,
+                hasActiveFilters: activeCategory !== 'all' || activeTopic !== 'all',
+              });
+              const isSearch = discViewState === COLLECTION_STATES.EMPTY_SEARCH;
+              const isFiltered = discViewState === COLLECTION_STATES.EMPTY_FILTERED;
+              return (
+                <EmptyState
+                  variant={isSearch ? 'search' : isFiltered ? 'filtered' : 'default'}
+                  icon="forum"
+                  title={
+                    isSearch || isFiltered ? 'No Matching Discussions' : 'No discussions yet'
+                  }
+                  description={
+                    isSearch || isFiltered
+                      ? 'No accessible discussions match your current search or filter criteria.'
+                      : 'Be the first to share an update, RFC, or question with the workspace!'
+                  }
+                  canPerformAction={!isSearch && !isFiltered && (userRole !== 'viewer' || projectList.some((p) => canWriteInProject(currentUser, p)))}
+                  action={{
+                    label: 'Start Discussion',
+                    onClick: () => setIsCreateModalOpen(true),
+                  }}
+                  secondaryAction={
+                    isSearch || isFiltered
+                      ? {
+                          label: 'Clear Filters',
+                          onClick: () => {
+                            setSearchQuery('');
+                            setActiveCategory('all');
+                            setActiveTopic('all');
+                          },
+                        }
+                      : null
+                  }
+                />
+              );
+            })()
           ) : (
             discussions.map((disc) => {
               const author = disc.author;

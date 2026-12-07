@@ -9,6 +9,9 @@ import CreateProjectModal from './CreateProjectModal';
 import { getEffectiveOrgRole } from '../roles-permissions/constants/roleDefinitions';
 import EditProjectModal from './EditProjectModal';
 import ManageMembersModal from './ManageMembersModal';
+import { EmptyState } from '../design-system';
+import { resolveCollectionViewState, COLLECTION_STATES } from '../../utils/emptyStateResolver';
+import { useToast } from '../../context/ToastContext';
 
 /** Format ISO string → relative label (e.g. "4m ago", "2h ago", "1d ago") */
 const formatRelativeTime = (isoString) => {
@@ -33,6 +36,7 @@ const formatRelativeTime = (isoString) => {
 export const ProjectsListPage = () => {
   const navigate = useNavigate();
   const searchInputRef = useRef(null);
+  const toast = useToast();
 
   const [projects, setProjects] = useState([]);
   const [users, setUsers] = useState([]);
@@ -566,48 +570,63 @@ export const ProjectsListPage = () => {
       )}
 
       {/* 4. REAL EMPTY STATE CONTAINER */}
-      {!isLoading && !errorMessage && filteredProjects.length === 0 && (
-        <div className="flex flex-col items-center justify-center p-space-2xl bg-surface-card rounded-2xl shadow-sm text-center mb-space-lg border border-border-subtle animate-in fade-in">
-          <div className="w-24 h-24 rounded-2xl bg-canvas-lavender flex items-center justify-center text-primary mb-space-md">
-            <svg className="w-12 h-12 text-primary" fill="none" stroke="currentColor" viewBox="0 0 48 48">
-              <rect className="opacity-40" height="28" rx="4" strokeWidth="2.5" width="32" x="8" y="10"></rect>
-              <path d="M16 6V10M32 6V10" strokeLinecap="round" strokeWidth="2.5"></path>
-              <path className="opacity-60" d="M8 18H40" strokeWidth="2"></path>
-              <circle className="text-primary" cx="24" cy="28" r="4" strokeWidth="2"></circle>
-              <path d="M24 22V24M24 32V34M18 28H20M28 28H30" strokeLinecap="round" strokeWidth="2"></path>
-            </svg>
-          </div>
-          <h3 className="font-headline-lg text-headline-lg text-text-primary tracking-tight">No Projects Found</h3>
-          <p className="font-body-md text-body-md text-text-secondary max-w-md mt-2 mb-space-lg">
-            No projects matched your criteria. You can clear applied filters or spin up a new sprint workspace with your
-            team.
-          </p>
-          <div className="flex items-center gap-3">
-            <button
-              type="button"
-              onClick={() => {
-                setSearchQuery('');
-                setStatusFilter('ALL');
-                setLeadFilter('ALL');
-                setScopeFilter('ALL');
+      {(() => {
+        const hasFilters = statusFilter !== 'ALL' || leadFilter !== 'ALL' || scopeFilter !== 'ALL';
+        const viewState = resolveCollectionViewState({
+          loading: isLoading,
+          error: errorMessage,
+          items: filteredProjects,
+          searchQuery,
+          hasActiveFilters: hasFilters,
+        });
+        if (
+          viewState !== COLLECTION_STATES.EMPTY_SEARCH &&
+          viewState !== COLLECTION_STATES.EMPTY_FILTERED &&
+          viewState !== COLLECTION_STATES.EMPTY_DATA
+        ) {
+          return null;
+        }
+        const isSearch = viewState === COLLECTION_STATES.EMPTY_SEARCH;
+        const isFiltered = viewState === COLLECTION_STATES.EMPTY_FILTERED;
+        return (
+          <div className="mb-space-lg">
+            <EmptyState
+              variant={isSearch ? 'search' : isFiltered ? 'filtered' : 'default'}
+              icon="folder_open"
+              title={
+                isSearch
+                  ? 'No Projects Match Your Search'
+                  : isFiltered
+                  ? 'No Projects Match Active Filters'
+                  : 'No Projects Created Yet'
+              }
+              description={
+                isSearch || isFiltered
+                  ? 'No projects matched your current criteria. Reset filters or start a new workspace project.'
+                  : 'Get started by creating your first project workspace for tasks, tickets, and team collaboration.'
+              }
+              canPerformAction={canCreateProject}
+              action={{
+                label: 'Create Project',
+                onClick: () => setIsCreateModalOpen(true),
               }}
-              className="px-4 py-2 rounded-lg bg-surface-container hover:bg-surface-container-high text-text-primary font-label-md text-label-md cursor-pointer transition-colors"
-            >
-              Reset Search Filters
-            </button>
-            {canCreateProject && (
-              <button
-                type="button"
-                onClick={() => setIsCreateModalOpen(true)}
-                className="px-4 py-2 rounded-lg bg-btn-primary hover:bg-primary-hover text-on-primary font-label-md text-label-md flex items-center gap-2 shadow-sm transition-colors cursor-pointer"
-              >
-                <span className="material-symbols-outlined text-[18px]">add</span>
-                <span>Create Your First Project</span>
-              </button>
-            )}
+              secondaryAction={
+                isSearch || isFiltered
+                  ? {
+                      label: 'Reset Search & Filters',
+                      onClick: () => {
+                        setSearchQuery('');
+                        setStatusFilter('ALL');
+                        setLeadFilter('ALL');
+                        setScopeFilter('ALL');
+                      },
+                    }
+                  : null
+              }
+            />
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* 5. MAIN PROJECTS GRID */}
       {!isLoading && !errorMessage && filteredProjects.length > 0 && (

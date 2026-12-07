@@ -17,6 +17,7 @@ import ErrorBoundary from '../components/common/ErrorBoundary';
 import { isSidebarItemActive } from '../utils/navigation';
 import { lockScroll, unlockScroll } from '../utils/scrollLock';
 import { useTheme } from '../context/ThemeContext';
+import { useToast } from '../context/ToastContext';
 import { resolveSidebarCollapsed } from '../utils/themeResolution';
 
 /**
@@ -32,6 +33,7 @@ export const DashboardLayout = () => {
   const location = useLocation();
   const navigate = useNavigate();
   const { appearance } = useTheme();
+  const toast = useToast();
   const preferredSidebarMode = appearance?.sidebar_mode || 'expanded';
 
   // Detect active project context from URL when inside a project workspace
@@ -61,9 +63,7 @@ export const DashboardLayout = () => {
     return syncUser?.organization?.name || syncUser?.organization_summary?.name || syncUser?.memberships?.[0]?.name || syncUser?.memberships?.[0]?.organization_name || '';
   });
   const [currentProjectName, setCurrentProjectName] = useState(null);
-  const [taskToast, setTaskToast] = useState(null);
   const lastToastedTaskIdRef = useRef(null);
-  const taskToastTimerRef = useRef(null);
   const badgeRefreshTimerRef = useRef(null);
   const badgeRequestSeqRef = useRef(0);
   const badgeAbortRef = useRef(null);
@@ -234,9 +234,15 @@ export const DashboardLayout = () => {
       if (created.id) lastToastedTaskIdRef.current = created.id;
 
       const label = created.task_number ? `${created.task_number}: ${created.title}` : (created.title || 'Task');
-      setTaskToast(`Created task ${label}`);
-      if (taskToastTimerRef.current) clearTimeout(taskToastTimerRef.current);
-      taskToastTimerRef.current = setTimeout(() => setTaskToast(null), 4000);
+      toast.success(`Created task ${label}`, {
+        dedupeKey: created.id ? `task-created-${created.id}` : undefined,
+        action: created.id
+          ? {
+              label: 'View Tasks',
+              onClick: () => navigate('/workspace/tasks'),
+            }
+          : undefined,
+      });
     };
     window.addEventListener('notifications-updated', handleNotifUpdate);
     window.addEventListener('task-created', handleTaskCreatedToast);
@@ -271,7 +277,6 @@ export const DashboardLayout = () => {
       window.removeEventListener('ticket-updated', handleNotifUpdate);
       window.removeEventListener('ticket-deleted', handleNotifUpdate);
       window.removeEventListener('workspace-access-revoked', handleWorkspaceRevoked);
-      if (taskToastTimerRef.current) clearTimeout(taskToastTimerRef.current);
       if (badgeRefreshTimerRef.current) clearTimeout(badgeRefreshTimerRef.current);
       if (badgeAbortRef.current) badgeAbortRef.current.abort();
       if (ws) safeCloseWebSocket(ws);
@@ -611,6 +616,7 @@ export const DashboardLayout = () => {
         onTicketCreated={() => {
           setIsCreateTicketModalOpen(false);
           window.dispatchEvent(new CustomEvent('ticket-created'));
+          toast.success('Ticket created successfully.');
         }}
       />
 
@@ -620,6 +626,7 @@ export const DashboardLayout = () => {
         onProjectCreated={() => {
           setIsCreateProjectModalOpen(false);
           window.dispatchEvent(new CustomEvent('project-created'));
+          toast.success('Project created successfully.');
         }}
       />
 
@@ -628,6 +635,7 @@ export const DashboardLayout = () => {
         onClose={() => setIsInviteMemberModalOpen(false)}
         onMemberInvited={() => {
           setIsInviteMemberModalOpen(false);
+          toast.success('Workspace invitation sent.');
         }}
       />
 
@@ -636,6 +644,7 @@ export const DashboardLayout = () => {
         onClose={() => setIsFileUploadModalOpen(false)}
         onFileUploaded={() => {
           setIsFileUploadModalOpen(false);
+          toast.success('File uploaded to workspace.');
         }}
       />
 
@@ -644,6 +653,7 @@ export const DashboardLayout = () => {
         onClose={() => setIsCreateDiscussionModalOpen(false)}
         onDiscussionCreated={() => {
           setIsCreateDiscussionModalOpen(false);
+          toast.success('Discussion thread published.');
         }}
       />
 
@@ -651,25 +661,6 @@ export const DashboardLayout = () => {
         isOpen={isShortcutsOpen}
         onClose={() => setIsShortcutsOpen(false)}
       />
-
-      {taskToast && (
-        <div
-          role="status"
-          aria-live="polite"
-          className="fixed bottom-20 md:bottom-6 right-4 sm:right-6 z-[110] flex items-center gap-2.5 px-4 py-3 rounded-xl bg-surface-card border border-status-resolved/30 shadow-xl text-text-primary text-sm font-medium animate-in fade-in slide-in-from-bottom-3 duration-200"
-        >
-          <span className="material-symbols-outlined text-status-resolved text-[20px]">check_circle</span>
-          <span className="truncate max-w-xs sm:max-w-md">{taskToast}</span>
-          <button
-            type="button"
-            onClick={() => setTaskToast(null)}
-            aria-label="Dismiss notification"
-            className="ml-1 text-text-muted hover:text-text-primary p-0.5 rounded cursor-pointer"
-          >
-            <span className="material-symbols-outlined text-[16px]">close</span>
-          </button>
-        </div>
-      )}
     </div>
   );
 };

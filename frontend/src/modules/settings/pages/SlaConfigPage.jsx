@@ -40,6 +40,7 @@ import { settingsService } from '../../../services/settingsService';
 import { authService, connectNotificationsWebSocket, getApiErrorMessage } from '../../../services/api';
 import AuthContext from '../../../context/AuthContext';
 import { useTheme } from '../../../context/ThemeContext';
+import { useToast } from '../../../context/ToastContext';
 import { normalizeAppearancePreferences } from '../../../utils/themeResolution';
 import WorkspaceSettingsSection from '../components/WorkspaceSettingsSection';
 import { RolesPermissionsSection } from '../../roles-permissions';
@@ -294,7 +295,7 @@ export const SlaConfigPage = ({ initialTab = 'sla' }) => {
   }, [resetPreview]);
 
   const [loading, setLoading] = useState(true);
-  const [toastMessage, setToastMessage] = useState(null);
+  const toast = useToast();
 
   // Dirty state tracking (in-memory component state only, no local storage persistence)
   const isDirty = useMemo(() => {
@@ -467,11 +468,18 @@ export const SlaConfigPage = ({ initialTab = 'sla' }) => {
     fetchData();
   }, []);
 
-  const triggerToast = (msg) => {
-    setToastMessage(msg);
-    setTimeout(() => {
-      setToastMessage(null);
-    }, 3500);
+  const triggerToast = (msg, variant) => {
+    const clean = String(msg || '').trim();
+    if (!clean) return;
+    const lower = clean.toLowerCase();
+    const resolvedVariant =
+      variant ||
+      (lower.includes('failed') || lower.includes('error') || lower.includes('fix validation')
+        ? 'error'
+        : lower.includes('discarded') || lower.includes('deleted')
+        ? 'warning'
+        : 'success');
+    toast.showToast({ variant: resolvedVariant, message: clean });
   };
 
   // Safe navigation with unsaved changes check
@@ -1808,7 +1816,7 @@ export const SlaConfigPage = ({ initialTab = 'sla' }) => {
             <div className="flex items-center gap-2">
               <button
                 type="button"
-                onClick={() => triggerToast('Synced active routing rules with PagerDuty webhook.')}
+                onClick={() => triggerToast('PagerDuty webhook synchronization is not configured in this workspace.', 'info')}
                 className="px-3.5 py-1.5 rounded-lg bg-[#F5F4FC] dark:bg-[#242542] hover:bg-[#eeecff] dark:hover:bg-[#2e2f41] text-[#141529] dark:text-[#eeecff] text-xs font-semibold transition-all flex items-center gap-1.5 border border-[#E5E5EF] dark:border-[#2e2f41] cursor-pointer"
               >
                 <RefreshCw className="w-3.5 h-3.5 text-[#6040F0]" />
@@ -2389,14 +2397,6 @@ export const SlaConfigPage = ({ initialTab = 'sla' }) => {
           </div>
         </section>
       </div>
-
-      {/* Toast Notification Pop */}
-      {toastMessage && (
-        <div className="fixed bottom-6 right-6 z-50 bg-[#141529] text-white px-4 py-3 rounded-xl shadow-xl flex items-center gap-3 border border-[#2e2f41] animate-in fade-in slide-in-from-bottom-5">
-          <CheckCircle2 className="w-5 h-5 text-[#28C078]" />
-          <span className="text-sm font-medium">{toastMessage}</span>
-        </div>
-      )}
     </div>
   );
 };
