@@ -292,7 +292,15 @@ async def test_creator_manager_and_team_lead_full_ticket_lifecycle_without_owner
             assert len(handoffs) == 1
             assert handoffs[0].from_user_id == other_member_id
 
-        # 5. Creator Manager / Team Lead receives back and Verify & Closes the ticket
+        # 5. Creator Manager / Team Lead explicitly acknowledges handover, then Verify & Closes the ticket
+        r_creator_acc = await client.post(
+            f"/api/v1/tickets/{t_id}/accept",
+            headers=_headers(governance_env, creator_key),
+            json={"version": v_passed},
+        )
+        assert r_creator_acc.status_code == 200
+        v_passed = r_creator_acc.json()["version"]
+
         r_close = await client.post(
             f"/api/v1/tickets/{t_id}/close",
             headers=_headers(governance_env, creator_key),
@@ -416,6 +424,13 @@ async def test_non_creator_manager_and_lead_keep_verify_close_but_cannot_reopen_
             },
         )
         assert r_pass.status_code == 200
+
+        r_mgr_acc = await client.post(
+            f"/api/v1/tickets/{t_id}/accept",
+            headers=_headers(governance_env, "manager"),
+            json={"version": r_pass.json()["version"]},
+        )
+        assert r_mgr_acc.status_code == 200
 
         r_close = await client.post(
             f"/api/v1/tickets/{t_id}/close",
@@ -807,6 +822,13 @@ async def test_handover_owner_workflow_and_fallback_when_creator_ineligible(gove
         assert r_pass_owner.json()["status"] == "passed"
         assert r_pass_owner.json()["assignee_id"] == governance_env["ids"]["owner"]
 
+        r_owner_acc = await client.post(
+            f"/api/v1/tickets/{own_tkt_id}/accept",
+            headers=_headers(governance_env, "owner"),
+            json={"version": r_pass_owner.json()["version"]},
+        )
+        assert r_owner_acc.status_code == 200
+
         r_close_owner = await client.post(
             f"/api/v1/tickets/{own_tkt_id}/close",
             headers=_headers(governance_env, "owner"),
@@ -873,6 +895,13 @@ async def test_handover_owner_workflow_and_fallback_when_creator_ineligible(gove
         assert r_pass_fb.status_code == 200
         assert r_pass_fb.json()["status"] == "passed"
         assert r_pass_fb.json()["assignee_id"] == governance_env["ids"]["owner"]
+
+        r_fb_acc = await client.post(
+            f"/api/v1/tickets/{mgr_tkt_id}/accept",
+            headers=_headers(governance_env, "owner"),
+            json={"version": r_pass_fb.json()["version"]},
+        )
+        assert r_fb_acc.status_code == 200
 
         r_fb_close = await client.post(
             f"/api/v1/tickets/{mgr_tkt_id}/close",

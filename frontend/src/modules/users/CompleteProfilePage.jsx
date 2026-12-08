@@ -304,6 +304,9 @@ export const CompleteProfilePage = () => {
             Live Workspace
           </span>
         </div>
+        <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-canvas-lavender border border-border-subtle text-primary text-[11px] font-bold uppercase tracking-wider mb-2.5">
+          <span>Identity &amp; Presence</span>
+        </div>
         <h1 className="text-2xl font-black text-text-primary">
           Complete Your Workspace Profile
         </h1>
@@ -374,7 +377,7 @@ export const CompleteProfilePage = () => {
               </div>
 
               <div className="flex flex-wrap items-center gap-2">
-                <label className="h-9 px-3.5 rounded-lg bg-surface-card hover:bg-canvas-lavender text-primary text-xs font-bold border border-border-subtle shadow-xs transition-colors flex items-center gap-1.5 cursor-pointer">
+                <label className="h-9 px-3.5 rounded-lg bg-btn-primary hover:bg-primary-hover text-white text-xs font-bold shadow-xs transition-colors flex items-center gap-1.5 cursor-pointer">
                   <Upload className="w-4 h-4" />
                   <span>{previewUrl ? 'Replace Photo' : 'Upload Photo'}</span>
                   <input

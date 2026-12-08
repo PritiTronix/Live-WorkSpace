@@ -511,6 +511,14 @@ async def test_pause_resume_extends_deadline_and_mutations_never_reset_sla(sla_e
     assert r_pass.status_code == 200
     assert _parse_dt(r_pass.json()["deadline"]) == extended_dl
 
+    # Owner explicitly accepts handed-over ticket before closing -> SLA deadline must NOT reset
+    r_owner_acc = await client.post(
+        f"/api/v1/tickets/{tid}/accept",
+        headers=hdr_owner,
+    )
+    assert r_owner_acc.status_code == 200
+    assert _parse_dt(r_owner_acc.json()["deadline"]) == extended_dl
+
     # Close and reopen -> SLA deadline does NOT reset back to a fresh 4h/24h window
     r_close = await client.post(
         f"/api/v1/tickets/{tid}/close",
@@ -1177,6 +1185,9 @@ async def test_project_sla_policies_persistent_lifecycle_and_snapshot_preservati
         json={"to_user_id": sla_env["u_owner_id"], "message": "Passing to owner for verification."},
     )
     assert r_pass.status_code == 200
+
+    r_owner_acc = await client.post(f"/api/v1/tickets/{t2['id']}/accept", headers=sla_env["hdr_owner"])
+    assert r_owner_acc.status_code == 200
 
     r_close = await client.post(f"/api/v1/tickets/{t2['id']}/close", headers=sla_env["hdr_owner"], json={"resolution_summary": "Fixed"})
     assert r_close.status_code == 200

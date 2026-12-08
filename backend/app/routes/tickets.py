@@ -91,6 +91,8 @@ from backend.app.schemas import (
     TicketStats,
     CriticalIssuesResponse,
     CriticalIssuesKPI,
+    PendingTicketAckItem,
+    PendingTicketAckListResponse,
     TicketCommentCreate,
     TicketCommentRead,
     TicketAttachmentRead,
@@ -104,6 +106,10 @@ from backend.app.services.membership_auth import (
     is_org_owner_sync,
     load_user_memberships,
     normalize_org_role,
+)
+from backend.app.services.ticket_ack import (
+    compute_ticket_assignment_key,
+    ensure_ticket_acknowledged_for_mutation,
 )
 from backend.app.services.project_auth import (
     accessible_project_filter,
@@ -466,60 +472,6 @@ async def _enrich_and_notify_overdue_ack(
     if ws_events:
         await db.commit()
         await broadcast_notification_events(ws_events)
-
-
-async def _auto_accept_if_pending(
-    db: AsyncSession,
-    ticket: Ticket,
-    current_user: User,
-    now: datetime,
-) -> list:
-    """
-    If the current assignee performs a real action while acknowledgment is pending,
-    automatically mark the ticket accepted, log ticket history, and notify assigner.
-    """
-    if (
-        ticket.assignee_id == current_user.id
-        and (ticket.ack_status or "").lower() == "pending"
-    ):
-        prev_assigner_id = ticket.assigned_by
-        ticket.ack_status = "accepted"
-        ticket.ack_at = now
-        if not ticket.first_response_at:
-            ticket.first_response_at = now
-        if (ticket.status or "").lower() == "passed":
-            ticket.status = "in_progress"
-
-        actor_name = current_user.display_name or current_user.full_name or current_user.email
-        db.add(
-            TicketActivity(
-                ticket_id=ticket.id,
-                actor_id=current_user.id,
-                action="accepted",
-                old_value="pending",
-                new_value=f"accepted automatically by {actor_name}",
-                created_at=now,
-            )
-        )
-        org_id = ticket.project.organization_id if ticket.project else current_user.organization_id
-        if prev_assigner_id and prev_assigner_id != current_user.id:
-            if ticket.project and is_restricted_project(ticket.project):
-                authorized_ids = await get_restricted_project_authorized_user_ids(db, ticket.project)
-                if prev_assigner_id not in authorized_ids:
-                    return []
-            return create_in_app_notifications(
-                db,
-                organization_id=org_id,
-                recipient_ids=[prev_assigner_id],
-                notif_type="ticket_accepted",
-                title="Ticket Acknowledged",
-                body=f"{actor_name} acknowledged ticket {ticket.ticket_number}",
-                actor_id=current_user.id,
-                target_id=ticket.id,
-                target_type="ticket",
-                target_route=f"/workspace/tickets/{ticket.id}",
-            )
-    return []
 
 
 async def get_filtered_tickets_query(
@@ -1141,6 +1093,19 @@ async def create_ticket(
     await db.commit()
     if assign_ws_events:
         await broadcast_notification_events(assign_ws_events)
+    if (
+        new_ticket.assignee_id
+        and new_ticket.assignee_id != current_user.id
+        and (new_ticket.ack_status or "").lower() == "pending"
+        and (new_ticket.status or "").lower() not in ("resolved", "closed")
+    ):
+        await _broadcast_mandatory_ack_sync(
+            project.organization_id,
+            [new_ticket.assignee_id],
+            action="assigned",
+            ticket_id=new_ticket.id,
+            project_id=new_ticket.project_id,
+        )
 
     # Re-fetch full details
     res = await db.execute(
@@ -1189,6 +1154,184 @@ async def create_ticket(
     out_read.can_manage_ticket = await can_manage_ticket(db, current_user, out_obj)
     return out_read
 
+
+
+async def _broadcast_mandatory_ack_sync(
+    workspace_id: Optional[str],
+    user_ids: List[Optional[str]],
+    *,
+    action: str,
+    ticket_id: Optional[str] = None,
+    project_id: Optional[str] = None,
+) -> None:
+    """
+    Emit a targeted per-user WebSocket sync signal after DB commit so affected users'
+    connected tabs immediately revalidate their mandatory pending acknowledgment queue.
+    """
+    if not workspace_id:
+        return
+    clean_ids = {uid for uid in user_ids if uid}
+    if not clean_ids:
+        return
+    try:
+        await ws_manager.broadcast_to_users(
+            workspace_id,
+            clean_ids,
+            "mandatory_ack_sync",
+            {
+                "action": action,
+                "ticket_id": ticket_id,
+                "project_id": project_id,
+                "organization_id": workspace_id,
+            },
+        )
+    except Exception as exc:
+        logger.warning(f"Failed mandatory_ack_sync broadcast for workspace {workspace_id}: {exc}")
+
+
+def _build_pending_ack_item(
+    ticket: Ticket,
+    *,
+    ws_setting: Optional[WorkspaceSetting],
+    now: datetime,
+) -> PendingTicketAckItem:
+    """Serialize an active pending ticket assignment into a PendingTicketAckItem."""
+    sla_cfg = ws_setting.sla_config if ws_setting else None
+    limit_minutes = get_first_response_target_minutes(
+        ticket.severity,
+        sla_config=sla_cfg,
+        default_minutes=getattr(settings, "TICKET_ACK_DEFAULT_MINUTES", None),
+    )
+    ack_info = compute_ticket_ack_info(ticket, limit_minutes=limit_minutes, now=now)
+    assignment_key = compute_ticket_assignment_key(ticket)
+
+    # Match latest handoff context only if it corresponds to the current assignment
+    assignment_kind = "assign"
+    assignment_context = None
+    handoffs = sorted(
+        list(getattr(ticket, "handoffs", None) or []),
+        key=lambda h: _as_utc(getattr(h, "created_at", None)) or datetime.min.replace(tzinfo=timezone.utc),
+        reverse=True,
+    )
+    latest_handoff = handoffs[0] if handoffs else None
+    if (
+        latest_handoff is not None
+        and latest_handoff.to_user_id == ticket.assignee_id
+        and (latest_handoff.kind or "").lower() in ("pass", "reassign")
+    ):
+        assigned_utc = _as_utc(ticket.assigned_at)
+        handoff_utc = _as_utc(latest_handoff.created_at)
+        is_same_assignment_event = (
+            assigned_utc is None
+            or handoff_utc is None
+            or abs((assigned_utc - handoff_utc).total_seconds()) <= 60
+        )
+        if is_same_assignment_event:
+            assignment_kind = (latest_handoff.kind or "reassign").lower()
+            assignment_context = latest_handoff.message
+
+    assigner_user = getattr(ticket, "assigner", None)
+    if assigner_user is None and latest_handoff is not None and assignment_kind in ("pass", "reassign"):
+        assigner_user = getattr(latest_handoff, "from_user", None)
+
+    assigned_by_name = None
+    assigned_by_email = None
+    if assigner_user is not None:
+        assigned_by_name = assigner_user.display_name or assigner_user.full_name or assigner_user.email
+        assigned_by_email = assigner_user.email
+
+    project_obj = getattr(ticket, "project", None)
+    return PendingTicketAckItem(
+        id=ticket.id,
+        assignment_key=assignment_key,
+        ticket_id=ticket.id,
+        ticket_number=ticket.ticket_number,
+        title=ticket.title,
+        description=ticket.description,
+        severity=(ticket.severity or "major").lower(),
+        status=(ticket.status or "open").lower(),
+        ack_status=(ticket.ack_status or "pending").lower(),
+        version=ticket.version or 0,
+        organization_id=project_obj.organization_id if project_obj else "",
+        project_id=ticket.project_id,
+        project_name=project_obj.name if project_obj else "Project",
+        project_key=project_obj.key if project_obj else None,
+        assigned_by=ticket.assigned_by,
+        assigned_by_name=assigned_by_name,
+        assigned_by_email=assigned_by_email,
+        assigned_at=ticket.assigned_at,
+        deadline=ticket.deadline,
+        response_deadline=ticket.response_deadline,
+        ack_limit_minutes=ack_info.limit_minutes,
+        is_overdue=ack_info.is_overdue,
+        awaiting_seconds=ack_info.awaiting_seconds,
+        assignment_kind=assignment_kind,
+        assignment_context=assignment_context,
+        created_at=ticket.created_at,
+        updated_at=ticket.updated_at,
+    )
+
+
+@router.get("/pending-acknowledgments", response_model=PendingTicketAckListResponse)
+async def get_pending_ticket_acknowledgments(
+    current_user: User = Depends(get_current_active_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Retrieve the authenticated user's active, accessible ticket assignments
+    requiring mandatory acknowledgment within the current active organization.
+    """
+    now = datetime.now(timezone.utc)
+    org_id = current_user.organization_id
+    if not org_id:
+        return PendingTicketAckListResponse(items=[], total=0, organization_id=None, server_time=now)
+
+    org_clauses = accessible_project_filter(
+        current_user,
+        organization_id=org_id,
+        allow_org_admin=False,
+    )
+    query = (
+        select(Ticket)
+        .options(
+            selectinload(Ticket.project).selectinload(Project.sla_policy),
+            selectinload(Ticket.assigner),
+            selectinload(Ticket.handoffs).selectinload(TicketHandoff.from_user),
+        )
+        .join(Ticket.project)
+        .where(
+            *org_clauses,
+            Ticket.assignee_id == current_user.id,
+            func.lower(Ticket.ack_status) == "pending",
+            ~func.lower(Ticket.status).in_(["resolved", "closed"]),
+        )
+        .order_by(
+            Ticket.assigned_at.asc().nullslast(),
+            Ticket.created_at.asc(),
+            Ticket.id.asc(),
+        )
+    )
+
+    res = await db.execute(query)
+    candidate_tickets = res.scalars().all()
+    if not candidate_tickets:
+        return PendingTicketAckListResponse(items=[], total=0, organization_id=org_id, server_time=now)
+
+    ws_setting = await _load_org_workspace_setting(db, org_id)
+    items: List[PendingTicketAckItem] = []
+    for ticket in candidate_tickets:
+        if not ticket.project:
+            continue
+        if await is_effective_project_viewer(db, ticket.project, current_user):
+            continue
+        items.append(_build_pending_ack_item(ticket, ws_setting=ws_setting, now=now))
+
+    return PendingTicketAckListResponse(
+        items=items,
+        total=len(items),
+        organization_id=org_id,
+        server_time=now,
+    )
 
 
 # =========================================================================
@@ -1323,6 +1466,7 @@ async def update_ticket(
             },
         )
     await ensure_project_write_access(db, ticket.project, current_user, action_label="edit tickets")
+    ensure_ticket_acknowledged_for_mutation(ticket, current_user, action_label="edit this ticket")
 
     update_data = ticket_in.model_dump(exclude_unset=True)
     now = datetime.now(timezone.utc)
@@ -1355,6 +1499,7 @@ async def update_ticket(
         ticket.description = update_data["description"]
 
     assignee_changed = False
+    prev_assignee_id = ticket.assignee_id
     ws_notif_events = []
     if "assignee_id" in update_data:
         new_assignee = update_data["assignee_id"] or None
@@ -1584,13 +1729,30 @@ async def update_ticket(
             )
             db.add(t_act)
 
-    if not assignee_changed:
-        ws_notif_events.extend(await _auto_accept_if_pending(db, ticket, current_user, now))
+    if assignee_changed:
+        ticket.version = (ticket.version or 0) + 1
 
     ticket.updated_at = now
     await db.commit()
     if ws_notif_events:
         await broadcast_notification_events(ws_notif_events)
+    if assignee_changed or prev_assignee_id or ticket.assignee_id:
+        affected_ack_users = []
+        if assignee_changed:
+            if prev_assignee_id:
+                affected_ack_users.append(prev_assignee_id)
+            if ticket.assignee_id and ticket.assignee_id != current_user.id:
+                affected_ack_users.append(ticket.assignee_id)
+        elif ticket.assignee_id:
+            affected_ack_users.append(ticket.assignee_id)
+        if affected_ack_users:
+            await _broadcast_mandatory_ack_sync(
+                ticket.project.organization_id if ticket.project else current_user.organization_id,
+                affected_ack_users,
+                action="updated",
+                ticket_id=ticket.id,
+                project_id=ticket.project_id,
+            )
 
     # Reload fresh
     res = await db.execute(
@@ -1651,6 +1813,7 @@ async def delete_ticket(
             },
         )
     await ensure_project_write_access(db, ticket.project, current_user, action_label="delete tickets")
+    ensure_ticket_acknowledged_for_mutation(ticket, current_user, action_label="delete this ticket")
 
     precomputed_recipients = (
         await get_restricted_project_authorized_user_ids(db, ticket.project)
@@ -1703,8 +1866,19 @@ async def delete_ticket(
             )
         )
 
+    deleted_assignee_id = ticket.assignee_id
+    deleted_project_id = ticket.project_id
     await db.delete(ticket)
     await db.commit()
+
+    if deleted_assignee_id:
+        await _broadcast_mandatory_ack_sync(
+            workspace_id,
+            [deleted_assignee_id],
+            action="deleted",
+            ticket_id=ticket_id,
+            project_id=deleted_project_id,
+        )
 
     await broadcast_project_ws(
         db,
@@ -2256,6 +2430,7 @@ async def add_ticket_comment(
     A comment requires text content or at least one valid attachment.
     """
     ticket = await _get_authorized_ticket(ticket_id, current_user, db, require_write=True)
+    ensure_ticket_acknowledged_for_mutation(ticket, current_user, action_label="add comments")
 
     content_text = (comment_in.content or "").strip()
     att_ids = comment_in.attachment_ids or []
@@ -2309,10 +2484,7 @@ async def add_ticket_comment(
         created_at=now,
     )
     db.add(act)
-    ws_notif_events = await _auto_accept_if_pending(db, ticket, current_user, now)
     await db.commit()
-    if ws_notif_events:
-        await broadcast_notification_events(ws_notif_events)
 
     res = await db.execute(
         select(TicketComment)
@@ -2368,6 +2540,7 @@ async def upload_ticket_attachment(
     """
     check_upload_rate_limit(current_user.id)
     ticket = await _get_authorized_ticket(ticket_id, current_user, db, require_write=True)
+    ensure_ticket_acknowledged_for_mutation(ticket, current_user, action_label="upload attachments")
 
     max_ticket_files = getattr(settings, "ATTACHMENT_MAX_FILES_PER_TICKET", 50)
     count_res = await db.execute(
@@ -2482,10 +2655,7 @@ async def upload_ticket_attachment(
         created_at=now,
     )
     db.add(act)
-    ws_notif_events = await _auto_accept_if_pending(db, ticket, current_user, now)
     await db.commit()
-    if ws_notif_events:
-        await broadcast_notification_events(ws_notif_events)
 
     res_att = await db.execute(
         select(TicketAttachment).options(selectinload(TicketAttachment.uploader)).where(TicketAttachment.id == att.id)
@@ -2632,6 +2802,7 @@ async def delete_ticket_attachment(
     - Records an AuditLog entry.
     """
     ticket = await _get_authorized_ticket(ticket_id, current_user, db, require_write=True)
+    ensure_ticket_acknowledged_for_mutation(ticket, current_user, action_label="delete attachments")
     att_res = await db.execute(
         select(TicketAttachment).where(
             TicketAttachment.ticket_id == ticket.id,
@@ -2734,6 +2905,7 @@ async def change_ticket_status(
     Retained with strict HTTP 409 guardrails.
     """
     ticket = await _get_authorized_ticket(ticket_id, current_user, db, require_write=True)
+    ensure_ticket_acknowledged_for_mutation(ticket, current_user, action_label="change ticket status")
 
     new_status = payload.status.lower().strip()
     valid_statuses = {"open", "in_progress", "wip", "passed", "on_hold", "resolved", "closed"}
@@ -2863,10 +3035,15 @@ async def change_ticket_status(
         ticket.status = new_status
         ticket.version = (ticket.version or 0) + 1
         ticket.updated_at = now
-        ws_notif_events = await _auto_accept_if_pending(db, ticket, current_user, now)
         await db.commit()
-        if ws_notif_events:
-            await broadcast_notification_events(ws_notif_events)
+        if ticket.assignee_id:
+            await _broadcast_mandatory_ack_sync(
+                ticket.project.organization_id if ticket.project else current_user.organization_id,
+                [ticket.assignee_id],
+                action="status_changed",
+                ticket_id=ticket.id,
+                project_id=ticket.project_id,
+            )
 
     # Return refreshed ticket
     refreshed = await db.execute(
@@ -2931,6 +3108,7 @@ async def change_ticket_severity(
             },
         )
     await ensure_project_write_access(db, ticket.project, current_user, action_label="edit tickets")
+    ensure_ticket_acknowledged_for_mutation(ticket, current_user, action_label="edit this ticket")
 
     if (ticket.status or "").lower() == "closed":
         raise HTTPException(
@@ -2993,10 +3171,15 @@ async def change_ticket_severity(
     )
     ticket.severity = new_sev
     ticket.updated_at = now
-    ws_notif_events = await _auto_accept_if_pending(db, ticket, current_user, now)
     await db.commit()
-    if ws_notif_events:
-        await broadcast_notification_events(ws_notif_events)
+    if ticket.assignee_id:
+        await _broadcast_mandatory_ack_sync(
+            ticket.project.organization_id if ticket.project else current_user.organization_id,
+            [ticket.assignee_id],
+            action="severity_changed",
+            ticket_id=ticket.id,
+            project_id=ticket.project_id,
+        )
 
     refreshed = await db.execute(
         select(Ticket).options(
@@ -3061,6 +3244,7 @@ async def reassign_ticket(
             },
         )
     await ensure_project_write_access(db, ticket.project, current_user, action_label="reassign tickets")
+    ensure_ticket_acknowledged_for_mutation(ticket, current_user, action_label="reassign this ticket")
 
     allowed, denial_detail, _ = await check_ticket_creator_governance_permission(
         db, current_user, ticket, action_label="reassign"
@@ -3183,6 +3367,7 @@ async def change_ticket_deadline(
             },
         )
     await ensure_project_write_access(db, ticket.project, current_user, action_label="edit tickets")
+    ensure_ticket_acknowledged_for_mutation(ticket, current_user, action_label="edit this ticket")
 
     if not (payload.reason and payload.reason.strip()):
         raise HTTPException(
@@ -3211,10 +3396,15 @@ async def change_ticket_deadline(
         ticket.sla_cycle_version = (ticket.sla_cycle_version or 1) + 1
     ticket.deadline = payload.deadline
     ticket.updated_at = now
-    ws_notif_events = await _auto_accept_if_pending(db, ticket, current_user, now)
     await db.commit()
-    if ws_notif_events:
-        await broadcast_notification_events(ws_notif_events)
+    if ticket.assignee_id:
+        await _broadcast_mandatory_ack_sync(
+            ticket.project.organization_id if ticket.project else current_user.organization_id,
+            [ticket.assignee_id],
+            action="deadline_changed",
+            ticket_id=ticket.id,
+            project_id=ticket.project_id,
+        )
 
     refreshed = await db.execute(
         select(Ticket).options(
@@ -3341,6 +3531,13 @@ async def accept_ticket(
             status_code=status.HTTP_409_CONFLICT,
             detail={"code": "concurrency_conflict", "message": "Ticket has been modified by another concurrent action. Please refresh and retry."}
         )
+    if payload and payload.assignment_key is not None:
+        expected_key = compute_ticket_assignment_key(ticket)
+        if payload.assignment_key != expected_key:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={"code": "stale_assignment", "message": "Ticket assignment has changed since this alert was loaded. Please refresh and retry."}
+            )
 
     new_v = current_v + 1
     now = datetime.now(timezone.utc)
@@ -3351,7 +3548,12 @@ async def accept_ticket(
 
     res_update = await db.execute(
         update(Ticket)
-        .where(Ticket.id == ticket.id, Ticket.version == ticket.version)
+        .where(
+            Ticket.id == ticket.id,
+            Ticket.version == ticket.version,
+            Ticket.assignee_id == ticket.assignee_id,
+            Ticket.ack_status == ticket.ack_status,
+        )
         .values(
             status=new_status,
             assignee_id=new_assignee_id,
@@ -3417,6 +3619,13 @@ async def accept_ticket(
     await db.commit()
     if ws_notif_events:
         await broadcast_notification_events(ws_notif_events)
+    await _broadcast_mandatory_ack_sync(
+        ticket.project.organization_id,
+        [new_assignee_id],
+        action="accepted",
+        ticket_id=ticket.id,
+        project_id=ticket.project_id,
+    )
 
     refreshed = await db.execute(
         select(Ticket).options(
@@ -3602,6 +3811,13 @@ async def decline_ticket(
     await db.commit()
     if ws_notif_events:
         await broadcast_notification_events(ws_notif_events)
+    await _broadcast_mandatory_ack_sync(
+        org_id,
+        [current_user.id],
+        action="declined",
+        ticket_id=ticket.id,
+        project_id=ticket.project_id,
+    )
 
     refreshed = await db.execute(
         select(Ticket).options(
@@ -3672,6 +3888,7 @@ async def pass_ticket(
     """
     check_handoff_rate_limit(current_user.id)
     ticket = await _get_authorized_ticket(ticket_id, current_user, db, require_write=True)
+    ensure_ticket_acknowledged_for_mutation(ticket, current_user, action_label="pass this ticket")
     old_status = ticket.status.lower()
 
     if old_status not in ("in_progress", "wip"):
@@ -3859,6 +4076,13 @@ async def pass_ticket(
     await db.commit()
     if ws_notif_events:
         await broadcast_notification_events(ws_notif_events)
+    await _broadcast_mandatory_ack_sync(
+        org_id,
+        [current_user.id, target_user.id],
+        action="passed",
+        ticket_id=ticket.id,
+        project_id=ticket.project_id,
+    )
 
     refreshed = await db.execute(
         select(Ticket).options(
@@ -3919,6 +4143,7 @@ async def hold_ticket(
        Only current assignee, with required reason.
     """
     ticket = await _get_authorized_ticket(ticket_id, current_user, db, require_write=True)
+    ensure_ticket_acknowledged_for_mutation(ticket, current_user, action_label="place this ticket on hold")
     old_status = ticket.status.lower()
 
     if old_status not in ("in_progress", "wip"):
@@ -3956,8 +4181,6 @@ async def hold_ticket(
         .values(
             status="on_hold",
             paused_at=now,
-            ack_status="accepted" if (ticket.ack_status or "").lower() == "pending" else ticket.ack_status,
-            ack_at=now if (ticket.ack_status or "").lower() == "pending" else ticket.ack_at,
             first_response_at=ticket.first_response_at or now,
             version=new_v,
             updated_at=now,
@@ -3968,8 +4191,6 @@ async def hold_ticket(
             status_code=status.HTTP_409_CONFLICT,
             detail={"code": "concurrency_conflict", "message": "Ticket has been modified by another concurrent action. Please refresh and retry."}
         )
-
-    ws_notif_events = await _auto_accept_if_pending(db, ticket, current_user, now)
 
     act = TicketActivity(
         ticket_id=ticket.id,
@@ -4006,8 +4227,14 @@ async def hold_ticket(
     )
 
     await db.commit()
-    if ws_notif_events:
-        await broadcast_notification_events(ws_notif_events)
+    if ticket.assignee_id:
+        await _broadcast_mandatory_ack_sync(
+            ticket.project.organization_id,
+            [ticket.assignee_id],
+            action="hold",
+            ticket_id=ticket.id,
+            project_id=ticket.project_id,
+        )
 
     refreshed = await db.execute(
         select(Ticket).options(
@@ -4055,6 +4282,7 @@ async def resume_ticket(
     (passed tickets must use /accept to ensure explicit acceptance by the recipient).
     """
     ticket = await _get_authorized_ticket(ticket_id, current_user, db, require_write=True)
+    ensure_ticket_acknowledged_for_mutation(ticket, current_user, action_label="resume this ticket")
     old_status = ticket.status.lower()
 
     if old_status in ("passed", "on_hold"):
@@ -4143,8 +4371,6 @@ async def resume_ticket(
             response_deadline=updated_response_deadline,
             paused_at=None,
             total_paused_seconds=total_paused_accum,
-            ack_status="accepted" if (ticket.ack_status or "").lower() == "pending" else ticket.ack_status,
-            ack_at=now if (ticket.ack_status or "").lower() == "pending" else ticket.ack_at,
             first_response_at=ticket.first_response_at or now,
             version=new_v,
             updated_at=now,
@@ -4155,8 +4381,6 @@ async def resume_ticket(
             status_code=status.HTTP_409_CONFLICT,
             detail={"code": "concurrency_conflict", "message": "Ticket has been modified by another concurrent action. Please refresh and retry."}
         )
-
-    ws_notif_events = await _auto_accept_if_pending(db, ticket, current_user, now)
 
     act_new_val = "in_progress"
     if paused_working_sec > 0 and updated_deadline:
@@ -4198,8 +4422,14 @@ async def resume_ticket(
     )
 
     await db.commit()
-    if ws_notif_events:
-        await broadcast_notification_events(ws_notif_events)
+    if ticket.assignee_id:
+        await _broadcast_mandatory_ack_sync(
+            ticket.project.organization_id,
+            [ticket.assignee_id],
+            action="resumed",
+            ticket_id=ticket.id,
+            project_id=ticket.project_id,
+        )
 
     refreshed = await db.execute(
         select(Ticket).options(
@@ -4260,6 +4490,7 @@ async def close_ticket(
             detail=denial_detail,
         )
     await ensure_project_write_access(db, ticket.project, current_user, action_label="close tickets")
+    ensure_ticket_acknowledged_for_mutation(ticket, current_user, action_label="close this ticket")
 
     old_status = ticket.status.lower()
     is_passed_to_verifier = (old_status == "passed" and ticket.assignee_id == current_user.id)
@@ -4316,8 +4547,6 @@ async def close_ticket(
             status="closed",
             resolved_at=now,
             paused_at=None,
-            ack_status="accepted" if (ticket.ack_status or "").lower() == "pending" and ticket.assignee_id == current_user.id else ticket.ack_status,
-            ack_at=now if (ticket.ack_status or "").lower() == "pending" and ticket.assignee_id == current_user.id else ticket.ack_at,
             version=new_v,
             updated_at=now,
         )
@@ -4327,8 +4556,6 @@ async def close_ticket(
             status_code=status.HTTP_409_CONFLICT,
             detail={"code": "concurrency_conflict", "message": "Ticket has been modified by another concurrent action. Please refresh and retry."}
         )
-
-    ws_notif_events = await _auto_accept_if_pending(db, ticket, current_user, now)
 
     act = TicketActivity(
         ticket_id=ticket.id,
@@ -4367,8 +4594,14 @@ async def close_ticket(
     )
 
     await db.commit()
-    if ws_notif_events:
-        await broadcast_notification_events(ws_notif_events)
+    if ticket.assignee_id:
+        await _broadcast_mandatory_ack_sync(
+            org_id,
+            [ticket.assignee_id],
+            action="closed",
+            ticket_id=ticket.id,
+            project_id=ticket.project_id,
+        )
 
     refreshed = await db.execute(
         select(Ticket).options(
@@ -4425,6 +4658,7 @@ async def reopen_ticket(
             status_code=status.HTTP_403_FORBIDDEN,
             detail=denial_detail,
         )
+    ensure_ticket_acknowledged_for_mutation(ticket, current_user, action_label="reopen this ticket")
 
     old_status = ticket.status.lower()
     if old_status not in ("closed", "resolved"):
@@ -4569,6 +4803,7 @@ async def reassign_ticket_endpoint(
             status_code=status.HTTP_403_FORBIDDEN,
             detail=denial_detail,
         )
+    ensure_ticket_acknowledged_for_mutation(ticket, current_user, action_label="reassign this ticket")
 
     old_status = ticket.status.lower()
     if old_status == "closed":
@@ -4802,6 +5037,13 @@ async def reassign_ticket_endpoint(
     await db.commit()
     if ws_notif_events:
         await broadcast_notification_events(ws_notif_events)
+    await _broadcast_mandatory_ack_sync(
+        org_id,
+        [prev_holder_id, None if is_self_assign else target_user.id],
+        action="reassigned",
+        ticket_id=ticket.id,
+        project_id=ticket.project_id,
+    )
 
     refreshed = await db.execute(
         select(Ticket).options(

@@ -1014,12 +1014,14 @@ async def update_project(
 
     update_data = project_update.model_dump(exclude_unset=True)
     contributor_ids = update_data.pop("contributor_ids", None)
+    visibility_changed = "visibility" in update_data and update_data.get("visibility") != project.visibility
 
     for field, val in update_data.items():
         setattr(project, field, val)
 
     project.updated_at = datetime.now(timezone.utc)
 
+    removed_member_uids = set()
     if contributor_ids is not None:
         existing_members = {m.user_id: m for m in project.members}
         new_ids = set(contributor_ids)
@@ -1028,6 +1030,7 @@ async def update_project(
 
         for uid, mem in list(existing_members.items()):
             if uid not in new_ids and mem.role != "owner":
+                removed_member_uids.add(uid)
                 await db.delete(mem)
 
         for uid in new_ids:
@@ -1043,6 +1046,30 @@ async def update_project(
                 db.add(new_mem)
 
     await db.commit()
+
+    if visibility_changed or removed_member_uids:
+        pending_uid_res = await db.execute(
+            select(Ticket.assignee_id).where(
+                Ticket.project_id == project.id,
+                Ticket.assignee_id.isnot(None),
+                func.lower(Ticket.ack_status) == "pending",
+            )
+        )
+        ack_sync_uids = set(removed_member_uids)
+        for uid in pending_uid_res.scalars().all():
+            if uid:
+                ack_sync_uids.add(uid)
+        if ack_sync_uids and project.organization_id:
+            await ws_manager.broadcast_to_users(
+                project.organization_id,
+                ack_sync_uids,
+                "mandatory_ack_sync",
+                {
+                    "action": "project_access_updated",
+                    "project_id": project.id,
+                    "organization_id": project.organization_id,
+                },
+            )
 
     res = await db.execute(query)
     updated_project = res.scalars().first()
@@ -1404,6 +1431,17 @@ async def update_project_member(
         member.access_scope = member_update.access_scope
 
     await db.commit()
+    if project.organization_id and member.user_id:
+        await ws_manager.broadcast_to_users(
+            project.organization_id,
+            {member.user_id},
+            "mandatory_ack_sync",
+            {
+                "action": "project_member_updated",
+                "project_id": project_id,
+                "organization_id": project.organization_id,
+            },
+        )
     return ProjectMemberRead.model_validate(member)
 
 
@@ -1442,8 +1480,21 @@ async def remove_project_member(
     if member.role == "owner" or member.user_id == project.lead_id:
         raise HTTPException(status_code=400, detail="Cannot remove the project owner")
 
+    removed_user_id = member.user_id
     await db.delete(member)
     await db.commit()
+
+    if project.organization_id and removed_user_id:
+        await ws_manager.broadcast_to_users(
+            project.organization_id,
+            {removed_user_id},
+            "mandatory_ack_sync",
+            {
+                "action": "project_member_removed",
+                "project_id": project_id,
+                "organization_id": project.organization_id,
+            },
+        )
 
     return {"success": True, "message": "Member removed from project", "id": member_id}
 

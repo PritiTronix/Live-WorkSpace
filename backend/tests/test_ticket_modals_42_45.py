@@ -393,6 +393,23 @@ async def test_prompt43_status_transitions_bypasses_and_rca_closure(modals_env):
             )
             await session.commit()
 
+        # Manager must explicitly acknowledge handed-over ticket before closing
+        r_close_blocked = await client.post(
+            f"/api/v1/tickets/{tid}/close",
+            headers=_hdr(modals_env, "manager"),
+            json={"resolution_summary": "Verified fix with approved RCA.", "version": t["version"]},
+        )
+        assert r_close_blocked.status_code == 409
+        assert r_close_blocked.json()["error"]["code"] == "TICKET_ACKNOWLEDGMENT_REQUIRED"
+
+        r_mgr_acc = await client.post(
+            f"/api/v1/tickets/{tid}/accept",
+            headers=_hdr(modals_env, "manager"),
+            json={"version": t["version"]},
+        )
+        assert r_mgr_acc.status_code == 200
+        t = r_mgr_acc.json()
+
         r_close = await client.post(
             f"/api/v1/tickets/{tid}/close",
             headers=_hdr(modals_env, "manager"),

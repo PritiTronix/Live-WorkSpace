@@ -521,16 +521,16 @@ async def test_decline_requires_reason_escapes_html_returns_to_assigner_and_logs
 
 
 @pytest.mark.anyio
-async def test_any_real_action_by_assignee_auto_accepts_when_pending(test_env):
+async def test_pending_assignee_actions_blocked_until_explicit_accept(test_env):
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-        # Ticket 1: assignee adds a comment -> auto-accepts
+        # Ticket 1: assigned to u2 -> pending acknowledgment
         r1 = await client.post(
             "/api/v1/tickets",
             headers={"Authorization": f"Bearer {test_env['tokens']['u1']}"},
             json={
-                "title": "Comment auto-accept",
-                "description": "Pending ticket commented by assignee",
+                "title": "Comment blocked until explicit accept",
+                "description": "Pending ticket cannot be mutated before accept",
                 "severity": "major",
                 "project_id": test_env["proj1_id"],
                 "assignee_id": test_env["u2_id"],
@@ -538,6 +538,7 @@ async def test_any_real_action_by_assignee_auto_accepts_when_pending(test_env):
         )
         assert r1.status_code == 201
         t1_id = r1.json()["id"]
+        t1_ver = r1.json()["version"]
 
         # Comment by another user (owner1) does NOT auto-accept u2's pending ack
         r_owner_comment = await client.post(
@@ -554,21 +555,40 @@ async def test_any_real_action_by_assignee_auto_accepts_when_pending(test_env):
         ).json()
         assert t1_check["ack_status"] == "pending"
 
-        # Comment by assignee u2 auto-accepts and logs history
-        r_asg_comment = await client.post(
+        # Comment by pending assignee u2 is rejected with 409 TICKET_ACKNOWLEDGMENT_REQUIRED
+        r_asg_comment_blocked = await client.post(
             f"/api/v1/tickets/{t1_id}/comments",
             headers={"Authorization": f"Bearer {test_env['tokens']['u2']}"},
-            json={"content": "Investigating logs now"},
+            json={"content": "Trying to comment before acknowledging"},
         )
-        assert r_asg_comment.status_code == 201
-        t1_after = (
+        assert r_asg_comment_blocked.status_code == 409
+        assert r_asg_comment_blocked.json()["error"]["code"] == "TICKET_ACKNOWLEDGMENT_REQUIRED"
+
+        # Verify ticket remains pending with no first_response_at or accepted activity
+        t1_still_pending = (
             await client.get(
                 f"/api/v1/tickets/{t1_id}",
                 headers={"Authorization": f"Bearer {test_env['tokens']['u2']}"},
             )
         ).json()
-        assert t1_after["ack_status"] == "accepted"
-        assert t1_after["ack_at"] is not None
+        assert t1_still_pending["ack_status"] == "pending"
+        assert t1_still_pending["first_response_at"] is None
+
+        # Explicit accept transitions to accepted, then comment succeeds
+        r_acc1 = await client.post(
+            f"/api/v1/tickets/{t1_id}/accept",
+            headers={"Authorization": f"Bearer {test_env['tokens']['u2']}"},
+            json={"version": t1_ver},
+        )
+        assert r_acc1.status_code == 200
+        assert r_acc1.json()["ack_status"] == "accepted"
+
+        r_asg_comment_ok = await client.post(
+            f"/api/v1/tickets/{t1_id}/comments",
+            headers={"Authorization": f"Bearer {test_env['tokens']['u2']}"},
+            json={"content": "Investigating logs now"},
+        )
+        assert r_asg_comment_ok.status_code == 201
 
         async with test_env["session_factory"]() as session:
             acts = (
@@ -582,13 +602,13 @@ async def test_any_real_action_by_assignee_auto_accepts_when_pending(test_env):
             assert len(acts) == 1
             assert acts[0].actor_id == test_env["u2_id"]
 
-        # Ticket 2: assignee edits ticket -> auto-accepts
+        # Ticket 2: assignee edit blocked before accept, allowed after explicit accept
         r2 = await client.post(
             "/api/v1/tickets",
             headers={"Authorization": f"Bearer {test_env['tokens']['u1']}"},
             json={
-                "title": "Edit auto-accept",
-                "description": "Pending ticket edited by assignee",
+                "title": "Edit blocked until explicit accept",
+                "description": "Pending ticket edit test",
                 "severity": "minor",
                 "project_id": test_env["proj1_id"],
                 "assignee_id": test_env["u2_id"],
@@ -596,14 +616,30 @@ async def test_any_real_action_by_assignee_auto_accepts_when_pending(test_env):
         )
         assert r2.status_code == 201
         t2_id = r2.json()["id"]
+        t2_ver = r2.json()["version"]
 
-        r_patch = await client.patch(
+        r_patch_blocked = await client.patch(
+            f"/api/v1/tickets/{t2_id}",
+            headers={"Authorization": f"Bearer {test_env['tokens']['u2']}"},
+            json={"description": "Blocked edit before ack"},
+        )
+        assert r_patch_blocked.status_code == 409
+        assert r_patch_blocked.json()["error"]["code"] == "TICKET_ACKNOWLEDGMENT_REQUIRED"
+
+        r_acc2 = await client.post(
+            f"/api/v1/tickets/{t2_id}/accept",
+            headers={"Authorization": f"Bearer {test_env['tokens']['u2']}"},
+            json={"version": t2_ver},
+        )
+        assert r_acc2.status_code == 200
+
+        r_patch_ok = await client.patch(
             f"/api/v1/tickets/{t2_id}",
             headers={"Authorization": f"Bearer {test_env['tokens']['u2']}"},
             json={"description": "Updated root cause notes by assignee"},
         )
-        assert r_patch.status_code == 200
-        assert r_patch.json()["ack_status"] == "accepted"
+        assert r_patch_ok.status_code == 200
+        assert r_patch_ok.json()["ack_status"] == "accepted"
 
 
 @pytest.mark.anyio

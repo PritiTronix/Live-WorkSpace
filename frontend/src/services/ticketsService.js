@@ -22,6 +22,11 @@ export const ticketsService = {
     return res.data;
   },
 
+  getPendingAcknowledgments: async (config = {}) => {
+    const res = await apiClient.get('/tickets/pending-acknowledgments', config);
+    return res.data;
+  },
+
   getBoard: async (params = {}) => {
     const res = await apiClient.get('/tickets/board', { params });
     return res.data;
@@ -161,11 +166,17 @@ export const ticketsService = {
 
   acceptTicket: async (ticketId, data = {}) => {
     const res = await apiClient.post(`/tickets/${ticketId}/accept`, data);
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('mandatory-ack-revalidate', { detail: { ticketId, action: 'accepted' } }));
+    }
     return res.data;
   },
 
   declineTicket: async (ticketId, data) => {
     const res = await apiClient.post(`/tickets/${ticketId}/decline`, data);
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('mandatory-ack-revalidate', { detail: { ticketId, action: 'declined' } }));
+    }
     return res.data;
   },
 
@@ -186,6 +197,9 @@ export const ticketsService = {
 
   reassignTicketByOwner: async (ticketId, data) => {
     const res = await apiClient.post(`/tickets/${ticketId}/reassign`, data);
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('mandatory-ack-revalidate', { detail: { ticketId, action: 'reassigned' } }));
+    }
     return res.data;
   },
 

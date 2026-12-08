@@ -310,4 +310,44 @@ test('getValidStatusTransitions returns strictly authorized lifecycle transition
     ['open']
   );
   assert.deepEqual(getValidStatusTransitions(nonCreatorMgr, closed), []);
+
+  // Pending assignee in wip/on_hold/passed cannot access hold, pass, close, or resume until acknowledged
+  const pendingWip = {
+    id: 't5',
+    status: 'wip',
+    ack_status: 'pending',
+    assignee_id: 'u_mgr',
+    reporter_id: 'u_mgr',
+    project: baseProject,
+  };
+  assert.deepEqual(
+    getValidStatusTransitions(mgrCreator, pendingWip).map((t) => t.key),
+    ['acknowledge']
+  );
+
+  const pendingOnHold = {
+    id: 't6',
+    status: 'on_hold',
+    ack_status: 'pending',
+    assignee_id: 'u_mem',
+    project: baseProject,
+  };
+  assert.deepEqual(
+    getValidStatusTransitions(member, pendingOnHold).map((t) => t.key),
+    ['acknowledge']
+  );
+
+  const pendingPassedOwner = {
+    id: 't7',
+    status: 'passed',
+    ack_status: 'pending',
+    assignee_id: 'u_mgr',
+    reporter_id: 'u_mgr',
+    project: baseProject,
+    handoffs: [{ kind: 'pass', to_user_id: 'u_mgr' }],
+  };
+  assert.deepEqual(
+    getValidStatusTransitions(mgrCreator, pendingPassedOwner, true).map((t) => t.key),
+    ['wip', 'decline']
+  );
 });

@@ -1,6 +1,7 @@
 # Live Workspace — Official UI Design System Specification
 
-> Extracted and aligned directly with Stitch Project `15420643849176616123` (Live Workspace SaaS Design System).
+> Extracted and aligned directly with Stitch Project `4257352372154122372` (Remix of Duplicate of Live Workspace SaaS Design System).
+> **MCP Resource Formats:** `list_screens` uses `projectId = "4257352372154122372"`; `get_screen` uses `name = "projects/4257352372154122372/screens/{screen_id}"` (ignore upstream project IDs retained in nested `screenshot.name` or `htmlCode.name` fields).
 
 ---
 

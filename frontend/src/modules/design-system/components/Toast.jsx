@@ -11,29 +11,33 @@ import {
 const VARIANT_CONFIG = {
   success: {
     icon: CheckCircle2,
-    border: 'border-l-4 border-l-[#28C078] border-border-subtle',
+    border: 'border-border-subtle',
     iconBg: 'bg-[#28C078]/15 text-[#28C078]',
+    accentBar: 'bg-[#28C078]',
     role: 'status',
     ariaLive: 'polite',
   },
   error: {
     icon: AlertCircle,
-    border: 'border-l-4 border-l-[#F55354] border-border-subtle',
+    border: 'border-border-subtle',
     iconBg: 'bg-[#F55354]/15 text-[#F55354]',
+    accentBar: 'bg-[#F55354]',
     role: 'alert',
     ariaLive: 'assertive',
   },
   warning: {
     icon: AlertTriangle,
-    border: 'border-l-4 border-l-[#F8A040] border-border-subtle',
+    border: 'border-border-subtle',
     iconBg: 'bg-[#F8A040]/15 text-[#F8A040]',
+    accentBar: 'bg-[#F8A040]',
     role: 'alert',
     ariaLive: 'assertive',
   },
   info: {
     icon: Info,
-    border: 'border-l-4 border-l-[#3888F8] border-border-subtle',
-    iconBg: 'bg-[#3888F8]/15 text-[#3888F8]',
+    border: 'border-border-subtle',
+    iconBg: 'bg-[#6848E8]/15 text-primary',
+    accentBar: 'bg-[#6848E8]',
     role: 'status',
     ariaLive: 'polite',
   },
@@ -58,7 +62,7 @@ export const Toast = ({
       onMouseLeave={() => onResume?.(toast.id)}
       onFocus={() => onPause?.(toast.id)}
       onBlur={() => onResume?.(toast.id)}
-      className={`pointer-events-auto w-full bg-surface-card text-text-primary border ${config.border} rounded-xl shadow-xl p-3.5 flex items-start gap-3 transition-all duration-200 animate-in fade-in slide-in-from-bottom-3`}
+      className={`pointer-events-auto relative overflow-hidden w-full bg-surface-card text-text-primary border ${config.border} rounded-xl shadow-xl p-3.5 pb-4 flex items-start gap-3 transition-all duration-200`}
     >
       <div
         className={`w-8 h-8 rounded-lg flex items-center justify-center shrink-0 mt-0.5 ${config.iconBg}`}
@@ -74,7 +78,11 @@ export const Toast = ({
           </p>
         )}
         {toast.message && (
-          <p className="font-body text-xs sm:text-sm text-text-secondary leading-relaxed break-words">
+          <p className={`font-body leading-relaxed break-words ${
+            toast.title
+              ? 'text-xs sm:text-sm text-text-secondary'
+              : 'text-xs sm:text-sm font-medium text-text-primary'
+          }`}>
             {toast.message}
           </p>
         )}
@@ -105,6 +113,10 @@ export const Toast = ({
       >
         <X className="w-4 h-4" />
       </button>
+      <div
+        className={`absolute bottom-0 left-0 right-0 h-0.5 ${config.accentBar} opacity-80`}
+        aria-hidden="true"
+      />
     </div>
   );
 };

@@ -830,6 +830,7 @@ class TicketDeadlineChangeRequest(BaseSchema):
 
 class TicketAcceptRequest(BaseSchema):
     version: Optional[int] = None
+    assignment_key: Optional[str] = None
 
 
 class TicketDeclineRequest(BaseSchema):
@@ -1089,6 +1090,43 @@ class CriticalIssuesResponse(BaseSchema):
     blockers: List[TicketRead] = Field(default_factory=list)
     critical: List[TicketRead] = Field(default_factory=list)
     major: List[TicketRead] = Field(default_factory=list)
+
+
+class PendingTicketAckItem(BaseSchema):
+    id: str
+    assignment_key: str
+    ticket_id: str
+    ticket_number: str
+    title: str
+    description: Optional[str] = None
+    severity: str
+    status: str
+    ack_status: str
+    version: int = 0
+    organization_id: str
+    project_id: str
+    project_name: str
+    project_key: Optional[str] = None
+    assigned_by: Optional[str] = None
+    assigned_by_name: Optional[str] = None
+    assigned_by_email: Optional[str] = None
+    assigned_at: Optional[datetime] = None
+    deadline: Optional[datetime] = None
+    response_deadline: Optional[datetime] = None
+    ack_limit_minutes: Optional[int] = None
+    is_overdue: bool = False
+    awaiting_seconds: int = 0
+    assignment_kind: str = "assign"
+    assignment_context: Optional[str] = None
+    created_at: datetime
+    updated_at: Optional[datetime] = None
+
+
+class PendingTicketAckListResponse(BaseSchema):
+    items: List[PendingTicketAckItem] = Field(default_factory=list)
+    total: int = 0
+    organization_id: Optional[str] = None
+    server_time: datetime
 
 
 

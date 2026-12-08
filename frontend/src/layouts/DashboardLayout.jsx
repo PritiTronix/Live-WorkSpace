@@ -18,6 +18,7 @@ import { isSidebarItemActive } from '../utils/navigation';
 import { lockScroll, unlockScroll } from '../utils/scrollLock';
 import { useTheme } from '../context/ThemeContext';
 import { useToast } from '../context/ToastContext';
+import { MandatoryActionProvider } from '../context/MandatoryActionContext';
 import { resolveSidebarCollapsed } from '../utils/themeResolution';
 
 /**
@@ -448,7 +449,8 @@ export const DashboardLayout = () => {
   };
 
   return (
-    <div className="min-h-screen bg-canvas-default text-text-primary flex">
+    <MandatoryActionProvider>
+      <div className="min-h-screen bg-canvas-default text-text-primary flex">
       {/* ── 1. Desktop Sidebar ── */}
       <div className="hidden md:block">
         <Sidebar
@@ -661,7 +663,8 @@ export const DashboardLayout = () => {
         isOpen={isShortcutsOpen}
         onClose={() => setIsShortcutsOpen(false)}
       />
-    </div>
+      </div>
+    </MandatoryActionProvider>
   );
 };
 

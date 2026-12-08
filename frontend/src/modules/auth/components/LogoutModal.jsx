@@ -16,6 +16,7 @@ export const LogoutModal = ({
   onClose,
   currentUser = null,
   triggerRef,
+  overlayClassName = '',
 }) => {
   const navigate = useNavigate();
   const { logout } = useAuth();
@@ -62,6 +63,7 @@ export const LogoutModal = ({
       footer={footer}
       showCloseButton={!isLoggingOut}
       triggerRef={triggerRef}
+      overlayClassName={overlayClassName}
     >
       <div className="flex flex-col items-center text-center">
         {/* Warning Icon Badge */}
