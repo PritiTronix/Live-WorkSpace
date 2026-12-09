@@ -7,10 +7,11 @@ from jose import jwt, JWTError
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import joinedload
+from sqlalchemy.orm.attributes import set_committed_value
 from backend.app.core.config import settings
 from backend.app.models import Membership, Organization, User
 from backend.app.enums import PresenceStatus
-from backend.app.services.membership_auth import resolve_user_membership_context
+from backend.app.services.membership_auth import normalize_org_role, resolve_user_membership_context
 
 logger = logging.getLogger(__name__)
 
@@ -308,8 +309,12 @@ async def authenticate_ws(
         )
         return None
 
-    user.organization_id = auth_ctx.organization_id
-    user.role = auth_ctx.role
+    set_committed_value(user, "organization_id", auth_ctx.organization_id)
+    set_committed_value(
+        user,
+        "role",
+        normalize_org_role(auth_ctx.role) if auth_ctx.role is not None else None,
+    )
     return user
 
 

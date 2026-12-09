@@ -1,9 +1,12 @@
 import hmac
 import hashlib
+import re
 from datetime import datetime, timezone
 from typing import Optional
 
 from backend.app.core.config import settings
+
+_SIGNED_AVATAR_RE = re.compile(r"/users/([^/]+)/avatar(?:\?|$)")
 
 
 def build_public_url(path: Optional[str], base_url: Optional[str] = None) -> Optional[str]:
@@ -43,27 +46,61 @@ def build_public_url(path: Optional[str], base_url: Optional[str] = None) -> Opt
     return f"{clean_base}{clean_path}"
 
 
-def generate_avatar_signed_url(user_id: str, base_url: Optional[str] = None) -> str:
+def generate_avatar_signed_url(
+    user_id: str,
+    base_url: Optional[str] = None,
+    ttl_seconds: int = 86400,
+) -> str:
     """
-    Generate signed avatar URL for user_id with signature and timestamp version.
+    Generate expiring HMAC-signed avatar URL for user_id.
+    Binds user_id and expiration timestamp into the HMAC signature.
     Returns absolute URL when PUBLIC_API_BASE_URL is configured, else relative URL.
     Never logs signatures or secret keys.
     """
-    sig = hmac.new(settings.SECRET_KEY.encode(), f"avatar:{user_id}".encode(), hashlib.sha256).hexdigest()[:16]
-    timestamp = int(datetime.now(timezone.utc).timestamp())
-    rel_path = f"{settings.API_V1_PREFIX}/users/{user_id}/avatar?sig={sig}&v={timestamp}"
+    now_ts = int(datetime.now(timezone.utc).timestamp())
+    exp = now_ts + max(60, int(ttl_seconds))
+    sig = hmac.new(
+        settings.SECRET_KEY.encode(),
+        f"avatar:{user_id}:{exp}".encode(),
+        hashlib.sha256,
+    ).hexdigest()[:16]
+    rel_path = f"{settings.API_V1_PREFIX}/users/{user_id}/avatar?sig={sig}&exp={exp}&v={now_ts}"
     return build_public_url(rel_path, base_url=base_url)
 
 
-def verify_avatar_signature(user_id: str, sig: str) -> bool:
+def verify_avatar_signature(user_id: str, sig: str, exp: Optional[int] = None) -> bool:
     """
-    Verify HMAC signature for avatar URL access.
+    Verify HMAC signature and expiration timestamp for avatar URL access.
     Never logs signatures or secret keys.
     """
-    if not sig:
+    if not sig or exp is None:
         return False
-    expected_sig = hmac.new(settings.SECRET_KEY.encode(), f"avatar:{user_id}".encode(), hashlib.sha256).hexdigest()[:16]
+    now_ts = int(datetime.now(timezone.utc).timestamp())
+    if int(exp) < now_ts:
+        return False
+    expected_sig = hmac.new(
+        settings.SECRET_KEY.encode(),
+        f"avatar:{user_id}:{int(exp)}".encode(),
+        hashlib.sha256,
+    ).hexdigest()[:16]
     return hmac.compare_digest(sig, expected_sig)
+
+
+def refresh_avatar_url(avatar_url: Optional[str], base_url: Optional[str] = None) -> Optional[str]:
+    """
+    Refresh expiring HMAC signature on stored internal signed avatar URLs on read,
+    while preserving plain internal avatar paths or external URLs unchanged.
+    """
+    if not avatar_url or not isinstance(avatar_url, str):
+        return avatar_url
+    trimmed = avatar_url.strip()
+    if not trimmed:
+        return avatar_url
+    if "sig=" in trimmed:
+        match = _SIGNED_AVATAR_RE.search(trimmed)
+        if match:
+            return generate_avatar_signed_url(match.group(1), base_url=base_url)
+    return build_public_url(trimmed, base_url=base_url)
 
 
 def generate_org_logo_signed_url(

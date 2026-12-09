@@ -5,7 +5,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
-    ENVIRONMENT: str = "development"
+    ENVIRONMENT: str = "production"
     PROJECT_NAME: str = "Live Workspace SaaS API"
     DEBUG: bool = False
 
@@ -59,13 +59,14 @@ class Settings(BaseSettings):
     NEON_REALTIME_SECRET: Optional[str] = None
     NEON_AUTH_BASE_URL: Optional[str] = None
 
-    # CORS
+    # CORS & Trusted Proxies
     BACKEND_CORS_ORIGINS: List[str] = [
         "http://localhost:3000",
         "http://127.0.0.1:3000",
         "http://localhost:5173",
         "http://127.0.0.1:5173",
     ]
+    TRUSTED_PROXY_IPS: List[str] = []
 
     @field_validator("PUBLIC_API_BASE_URL", mode="before")
     @classmethod
@@ -75,7 +76,7 @@ class Settings(BaseSettings):
         cleaned = v.strip().rstrip("/")
         return cleaned if cleaned else None
 
-    @field_validator("BACKEND_CORS_ORIGINS", "ATTACHMENT_ALLOWED_EXTENSIONS", mode="before")
+    @field_validator("BACKEND_CORS_ORIGINS", "ATTACHMENT_ALLOWED_EXTENSIONS", "TRUSTED_PROXY_IPS", mode="before")
     @classmethod
     def assemble_cors_origins(cls, v: Union[str, List[str]]) -> List[str]:
         if isinstance(v, str) and not v.startswith("["):
@@ -142,11 +143,67 @@ class Settings(BaseSettings):
 
         return self
 
+    @property
+    def normalized_environment(self) -> str:
+        env = (self.ENVIRONMENT or "").strip().lower()
+        return env if env else "production"
+
+    @property
+    def is_explicit_dev_or_test(self) -> bool:
+        return self.normalized_environment in ("development", "dev", "local", "testing", "test")
+
+    @property
+    def is_testing(self) -> bool:
+        return self.normalized_environment in ("testing", "test")
+
+    @property
+    def is_production(self) -> bool:
+        return not self.is_explicit_dev_or_test
+
+    @model_validator(mode="after")
+    def validate_security_configuration(self) -> "Settings":
+        """
+        Fail-safe security validation:
+        Reject empty, placeholder, default, or weak SECRET_KEY / JWT_SECRET outside
+        explicitly configured development or testing environments.
+        Never logs or embeds secret values in error messages.
+        """
+        insecure_placeholders = {
+            "default_secret_key_change_in_production",
+            "default_jwt_secret_change_in_production",
+            "secret",
+            "jwt_secret",
+            "changeme",
+            "change-me",
+            "placeholder",
+            "your-secret-key",
+            "your_secret_key",
+        }
+        if not self.is_explicit_dev_or_test:
+            for field_name in ("SECRET_KEY", "JWT_SECRET"):
+                raw_val = getattr(self, field_name, "") or ""
+                cleaned = raw_val.strip()
+                lowered = cleaned.lower()
+                if (
+                    not cleaned
+                    or len(cleaned) < 32
+                    or lowered in insecure_placeholders
+                    or "default_" in lowered
+                    or "change_in_production" in lowered
+                ):
+                    raise ValueError(
+                        f"Invalid security configuration for '{field_name}' in environment "
+                        f"'{self.normalized_environment}': must be explicitly configured with a "
+                        f"strong non-default value of at least 32 characters."
+                    )
+        return self
+
     model_config = SettingsConfigDict(
         env_file=(".env", "backend/.env", "../.env"),
         env_file_encoding="utf-8",
         case_sensitive=True,
-        extra="ignore"
+        extra="ignore",
+        hide_input_in_errors=True,
     )
 
 

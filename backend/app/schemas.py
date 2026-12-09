@@ -7,7 +7,7 @@ from pydantic import (
     field_validator, model_validator, ValidationInfo, field_serializer
 )
 from backend.app.core.security import validate_password_strength
-from backend.app.utils.address_builder import build_public_url
+from backend.app.utils.address_builder import build_public_url, refresh_avatar_url
 from backend.app.utils.email_validation import OptionalValidatedEmailStr, ValidatedEmailStr
 from backend.app.utils.user_prefs import extract_user_bio, extract_user_appearance
 
@@ -49,7 +49,7 @@ class UserBase(BaseSchema):
         if v and isinstance(v, str):
             if "dicebear.com" in v.lower():
                 return None
-            return build_public_url(v)
+            return refresh_avatar_url(v)
         return v
 
 
@@ -419,7 +419,7 @@ class JoinRequestUser(BaseSchema):
         if v and isinstance(v, str):
             if "dicebear.com" in v.lower():
                 return None
-            return build_public_url(v)
+            return refresh_avatar_url(v)
         return v
 
 
@@ -1662,7 +1662,7 @@ class EmployeeWorkloadItem(BaseSchema):
         if v and isinstance(v, str):
             if "dicebear.com" in v.lower():
                 return None
-            return build_public_url(v)
+            return refresh_avatar_url(v)
         return v
 
 

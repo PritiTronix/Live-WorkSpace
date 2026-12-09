@@ -48,14 +48,16 @@ export const ForgotPasswordPage = () => {
       const detail = err.response?.data?.detail;
 
       if (status === 501 || status === 503) {
-        // Honest server message explaining SMTP provider is unconfigured
+        const unavailableMessage =
+          typeof detail === 'string'
+            ? detail
+            : detail?.message ||
+              err.response?.data?.error?.message ||
+              'Email delivery service is not configured in this environment. Password reset email cannot be dispatched.';
         setStatusNotice({
           type: 'warning',
-          title: 'Email Delivery Unavailable (BLOCKED)',
-          message:
-            typeof detail === 'string'
-              ? detail
-              : 'Email delivery service (SMTP) is not configured in this environment. Password reset email cannot be automatically dispatched.',
+          title: 'Password Recovery Unavailable',
+          message: unavailableMessage,
         });
       } else {
         setErrorMessage(

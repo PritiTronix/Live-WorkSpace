@@ -11,15 +11,14 @@ from fastapi import APIRouter, Depends, HTTPException, status, UploadFile, File,
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 from sqlalchemy import select, func, or_, and_
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import joinedload, selectinload
 from sqlalchemy.orm.attributes import set_committed_value
 from sqlalchemy.ext.asyncio import AsyncSession
-from jose import jwt
 
 from backend.app.core.config import settings
 from backend.app.database import get_db
 from backend.app.dependencies import get_current_active_user, get_current_user_id, require_roles, oauth2_scheme
-from backend.app.core.security import verify_password, get_password_hash
+from backend.app.core.security import decode_jwt_token, verify_password, get_password_hash
 from backend.app.models import (
     AuditLog, User, Ticket, Task, ProjectMember, Project, UserInvitation,
     ProjectActivity, Organization, RCARecord, Membership, WorkspaceSetting
@@ -41,6 +40,7 @@ from backend.app.utils.address_builder import (
     verify_avatar_signature,
     build_public_url,
     generate_org_logo_signed_url,
+    refresh_avatar_url,
 )
 from backend.app.utils.email_validation import normalize_email_for_lookup
 from backend.app.utils.image_validation import validate_image_signature
@@ -521,31 +521,96 @@ async def delete_user_avatar_by_id(
 async def get_user_avatar_file(
     user_id: str,
     sig: Optional[str] = None,
-    token: Optional[str] = None,
+    exp: Optional[int] = None,
     db: AsyncSession = Depends(get_db),
-    bearer_token: Optional[str] = Depends(oauth2_scheme)
+    bearer_token: Optional[str] = Depends(oauth2_scheme),
 ):
     """
-    Serve user avatar through an authenticated or signed URL with Content-Type set and X-Content-Type-Options: nosniff.
+    Serve user avatar through a valid access-token Bearer header (same user or active
+    same-organization member) or an expiring HMAC-signed media URL.
+    Rejects refresh, password-reset, and email-verification tokens as credentials.
     """
     authorized = False
-    if sig and verify_avatar_signature(user_id, sig):
+    used_signed_url = False
+
+    if sig and verify_avatar_signature(user_id, sig, exp=exp):
         authorized = True
-    elif bearer_token or token:
-        chk_token = bearer_token or token
+        used_signed_url = True
+    elif bearer_token:
         try:
-            payload = jwt.decode(chk_token, settings.JWT_SECRET, algorithms=[settings.ALGORITHM])
-            if payload.get("sub"):
-                authorized = True
-        except Exception:
-            authorized = False
+            payload = decode_jwt_token(bearer_token, expected_type="access")
+        except ValueError:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Authentication or valid signature required to access avatar",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+
+        caller_id = payload.get("sub")
+        if not caller_id:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Authentication or valid signature required to access avatar",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+
+        caller_res = await db.execute(
+            select(User)
+            .options(joinedload(User.memberships))
+            .where(User.id == caller_id)
+        )
+        caller = caller_res.unique().scalars().first()
+        if not caller or not caller.is_active:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Authentication or valid signature required to access avatar",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+
+        if caller.id == user_id:
+            authorized = True
+        else:
+            caller_ctx = await resolve_user_membership_context(caller, db=db, check_pending_invite=True)
+            if not caller_ctx.authorized or not caller_ctx.organization_id:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="You are not authorized to access this user's avatar.",
+                )
+
+            target_res = await db.execute(
+                select(User)
+                .options(joinedload(User.memberships))
+                .where(User.id == user_id)
+            )
+            target_user = target_res.unique().scalars().first()
+            if not target_user or not target_user.is_active:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Avatar image not found")
+
+            target_ctx = await resolve_user_membership_context(
+                target_user,
+                db=db,
+                target_org_id=caller_ctx.organization_id,
+                check_pending_invite=True,
+            )
+            if not target_ctx.authorized:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="You are not authorized to access avatars outside your active organization.",
+                )
+            authorized = True
 
     if not authorized:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Authentication or valid signature required to access avatar",
-            headers={"WWW-Authenticate": "Bearer"}
+            headers={"WWW-Authenticate": "Bearer"},
         )
+
+    if used_signed_url:
+        target_active_res = await db.execute(select(User.is_active).where(User.id == user_id))
+        target_active = target_active_res.scalar_one_or_none()
+        if not target_active:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Avatar image not found")
 
     # Locate avatar file
     prefix = f"avatar_{user_id}_"
@@ -733,9 +798,33 @@ async def invite_member(
 
     email_clean = normalize_email_for_lookup(str(payload.email))
     u_res = await db.execute(
-        select(User).where(func.lower(User.email) == email_clean, User.organization_id == org_id)
+        select(User).where(func.lower(User.email) == email_clean)
     )
-    existing_user = u_res.scalars().first()
+    matched_users = u_res.scalars().all()
+    if len(matched_users) > 1:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "code": "ambiguous_account_email",
+                "message": "Multiple legacy account records share this normalized email. Remediate duplicate records before inviting.",
+            },
+        )
+    existing_user = matched_users[0] if matched_users else None
+    if existing_user and existing_user.organization_id != org_id:
+        mem_check = await db.execute(
+            select(Membership.id).where(
+                Membership.user_id == existing_user.id,
+                Membership.organization_id == org_id,
+            )
+        )
+        if not mem_check.scalars().first():
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={
+                    "code": "email_already_registered",
+                    "message": "An account with this email address already exists in another workspace.",
+                },
+            )
 
     now = datetime.now(timezone.utc)
     invitation_token = secrets.token_urlsafe(32)
@@ -1261,7 +1350,7 @@ async def get_user_member_detail(
         "role": user.role,
         "title": user.title,  # Real value or None, no demo fallbacks
         "department": user.department,  # Real value or None
-        "avatar_url": None if (user.avatar_url and "dicebear.com" in user.avatar_url.lower()) else user.avatar_url,
+        "avatar_url": None if (user.avatar_url and "dicebear.com" in user.avatar_url.lower()) else refresh_avatar_url(user.avatar_url),
         "is_active": is_active_account,
         "account_state": account_state,
         "presence": presence.value,

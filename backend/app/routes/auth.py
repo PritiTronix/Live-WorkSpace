@@ -1,3 +1,4 @@
+import re
 import uuid
 import time
 import logging
@@ -5,7 +6,8 @@ from datetime import datetime, timezone
 from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, status, Request
 from pydantic import BaseModel, EmailStr, Field, field_validator
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from jose import jwt, JWTError
 
@@ -25,6 +27,7 @@ from backend.app.utils.user_prefs import extract_user_bio, extract_user_appearan
 from sqlalchemy import inspect as sa_inspect
 from sqlalchemy.orm import selectinload, joinedload 
 from backend.app.middleware.query_counter import get_current_query_count
+from backend.app.middleware.rate_limiter import login_attempt_throttle
 
 logger = logging.getLogger("api.auth")
 from backend.app.core.security import (
@@ -138,81 +141,98 @@ async def register(user_in: UserCreate, db: AsyncSession = Depends(get_db)):
     existing_user_res = await db.execute(
         select(User).where(func.lower(User.email) == normalized_email)
     )
-    if existing_user_res.scalars().first():
+    if existing_user_res.scalars().all():
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="A user with this email address already exists.",
         )
 
-    now = datetime.now(timezone.utc)
-    org_id = None
-    role = "member"
-    onboarding_completed = False
-
     if user_in.organization_name and user_in.organization_name.strip():
         org_name = user_in.organization_name.strip()
-        slug = org_name.lower().replace(" ", "-")
-        org_slug_res = await db.execute(select(Organization).where(Organization.slug == slug))
-        org = org_slug_res.scalars().first()
-        if not org:
-            org = Organization(
-                id=f"org_{uuid.uuid4().hex[:8]}",
-                name=org_name,
-                slug=slug,
-                created_at=now,
+        legacy_slug = org_name.lower().replace(" ", "-")
+        canonical_slug = re.sub(r"[^a-z0-9]+", "-", org_name.lower()).strip("-") or legacy_slug
+        org_conflict_res = await db.execute(
+            select(Organization.id).where(
+                or_(
+                    Organization.slug.in_([legacy_slug, canonical_slug]),
+                    func.lower(Organization.name) == org_name.lower(),
+                )
             )
-            db.add(org)
-            await db.flush()
-        org_id = org.id
-        role = "owner"
-        onboarding_completed = True
+        )
+        if org_conflict_res.scalars().first():
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={
+                    "code": "organization_conflict",
+                    "message": "An organization with this name already exists. Existing organizations can only be joined through an authorized invitation or join request.",
+                },
+            )
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "code": "onboarding_required_for_organization",
+                "message": "Organizations must be created through the authenticated onboarding flow after registration.",
+            },
+        )
 
+    now = datetime.now(timezone.utc)
     new_user = User(
         id=f"usr_{uuid.uuid4().hex[:8]}",
         email=normalized_email,
         hashed_password=get_password_hash(user_in.password),
         full_name=user_in.full_name.strip(),
-        role=role,
+        role="member",
         title=user_in.title or "Software Engineer",
         department=user_in.department or "Engineering",
         avatar_url=user_in.avatar_url,
         is_active=True,
         email_verified=False,
-        onboarding_completed=onboarding_completed,
-        organization_id=org_id,
+        onboarding_completed=False,
+        organization_id=None,
         created_at=now,
     )
-    db.add(new_user)
-    await db.flush()
-
-    if org_id:
-        membership = Membership(
-            id=f"mem_{uuid.uuid4().hex[:8]}",
-            user_id=new_user.id,
-            organization_id=org_id,
-            role=role,
-            status="active",
-            joined_at=now,
+    try:
+        db.add(new_user)
+        await db.commit()
+        await db.refresh(new_user)
+    except IntegrityError:
+        await db.rollback()
+        logger.warning("Registration IntegrityError rolled back safely.")
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="A user with this email address already exists.",
         )
-        db.add(membership)
-
-    await db.commit()
-    await db.refresh(new_user)
     return await build_user_auth_response(new_user, db)
 
 
 @router.post("/login", response_model=LoginResponse)
-async def login(login_data: LoginRequest, db: AsyncSession = Depends(get_db)):
+async def login(request: Request, login_data: LoginRequest, db: AsyncSession = Depends(get_db)):
     """Authenticate with email and password to retrieve a secure JWT access token."""
     normalized_email = normalize_email_for_lookup(str(login_data.email))
+    await login_attempt_throttle.ensure_allowed(request, normalized_email)
+
     res = await db.execute(
         select(User)
         .options(joinedload(User.organization), joinedload(User.memberships).joinedload(Membership.organization))
         .where(func.lower(User.email) == normalized_email)
     )
-    user = res.unique().scalars().first()
+    matched_users = res.unique().scalars().all()
+    if len(matched_users) > 1:
+        logger.error(
+            "Ambiguous legacy email lookup blocked during login (matched_count=%d).",
+            len(matched_users),
+        )
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "code": "ambiguous_account_email",
+                "message": "Authentication cannot proceed because multiple legacy records share this normalized email. Contact your workspace administrator for account remediation.",
+            },
+        )
 
+    user = matched_users[0] if matched_users else None
     if not user or not verify_password(login_data.password, user.hashed_password):
+        await login_attempt_throttle.record_failure(request, normalized_email)
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Incorrect email or password",
@@ -220,10 +240,13 @@ async def login(login_data: LoginRequest, db: AsyncSession = Depends(get_db)):
         )
 
     if not user.is_active:
+        await login_attempt_throttle.record_failure(request, normalized_email)
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Inactive user account. Contact your workspace administrator.",
         )
+
+    await login_attempt_throttle.clear_failures(request, normalized_email)
 
     auth_ctx = await resolve_user_membership_context(user, db=db, check_pending_invite=True)
     token_role = auth_ctx.role if auth_ctx.authorized else None
@@ -417,55 +440,49 @@ class VerifyEmailRequest(BaseModel):
 
 @router.post("/forgot-password")
 async def forgot_password(payload: ForgotPasswordRequest, db: AsyncSession = Depends(get_db)):
-    """Request password reset link. Returns a uniform response preventing user enumeration."""
-    normalized_email = normalize_email_for_lookup(str(payload.email))
-    res = await db.execute(select(User).where(func.lower(User.email) == normalized_email))
-    user = res.scalars().first()
-    reset_token = None
-    if user and user.is_active:
-        reset_token = create_password_reset_token(subject=user.id, password_hash=user.hashed_password)
-
-    return {
-        "status": "success",
-        "message": "If an active account exists with that email address, password reset instructions have been generated.",
-        "reset_token": reset_token if (settings.ENVIRONMENT == "development" or settings.DEBUG) else None
-    }
+    """
+    Password recovery endpoint.
+    Never exposes raw reset tokens or reveals account registration status.
+    Returns 503 Service Unavailable while outbound email delivery (Brevo) is deferred.
+    """
+    _ = normalize_email_for_lookup(str(payload.email))
+    raise HTTPException(
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        detail={
+            "code": "email_delivery_unavailable",
+            "message": "Password reset email delivery is currently unavailable because outbound email delivery is not configured in this environment. Please contact your workspace administrator.",
+        },
+    )
 
 
 @router.post("/reset-password")
 async def reset_password(payload: ResetPasswordRequest, db: AsyncSession = Depends(get_db)):
     """Cryptographically verify reset token and securely update password in database."""
     try:
-        decoded = jwt.decode(payload.token, settings.JWT_SECRET, algorithms=[settings.ALGORITHM])
-    except JWTError:
+        decoded = decode_jwt_token(payload.token, expected_type="password_reset")
+    except ValueError:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Invalid, expired, or malformed password reset token.",
         )
 
-    if decoded.get("type") != "password_reset":
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Invalid token type for password reset.",
-        )
-
     user_id = decoded.get("sub")
     token_pwd_fp = decoded.get("pwd_fp")
-    if not user_id:
+    if not user_id or not token_pwd_fp:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Reset token payload missing user identifier.",
+            detail="Invalid, expired, or malformed password reset token.",
         )
 
     res = await db.execute(select(User).where(User.id == user_id))
     user = res.scalars().first()
-    if not user:
+    if not user or not user.is_active:
         raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="User account associated with this token was not found.",
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid, expired, or already used password reset token.",
         )
 
-    if not token_pwd_fp or not verify_password_fingerprint(user.hashed_password, token_pwd_fp):
+    if not verify_password_fingerprint(user.hashed_password, token_pwd_fp):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Password reset token is invalid or has already been used.",
@@ -478,28 +495,35 @@ async def reset_password(payload: ResetPasswordRequest, db: AsyncSession = Depen
 
 @router.post("/verify-email")
 async def verify_email(payload: VerifyEmailRequest, db: AsyncSession = Depends(get_db)):
-    """Cryptographically verify email verification token and update user record."""
+    """Cryptographically verify email verification token bound to user ID and normalized email."""
     try:
-        decoded = jwt.decode(payload.token, settings.JWT_SECRET, algorithms=[settings.ALGORITHM])
-    except JWTError:
+        decoded = decode_jwt_token(payload.token, expected_type="email_verification")
+    except ValueError:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Invalid, expired, or malformed email verification token.",
         )
 
-    if decoded.get("type") != "email_verification":
+    user_id = decoded.get("sub")
+    token_email = decoded.get("email")
+    if not user_id or not token_email:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Invalid token type for email verification.",
+            detail="Invalid, expired, or malformed email verification token.",
         )
 
-    user_id = decoded.get("sub")
     res = await db.execute(select(User).where(User.id == user_id))
     user = res.scalars().first()
-    if not user:
+    if not user or not user.is_active:
         raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="User account associated with this verification token was not found.",
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid, expired, or mismatched email verification token.",
+        )
+
+    if normalize_email_for_lookup(user.email) != normalize_email_for_lookup(str(token_email)):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid, expired, or mismatched email verification token.",
         )
 
     user.email_verified = True
@@ -508,7 +532,7 @@ async def verify_email(payload: VerifyEmailRequest, db: AsyncSession = Depends(g
     return {
         "verified": True,
         "email": user.email,
-        "message": "Email signature successfully verified.",
+        "message": "Email address verified.",
     }
 
 
@@ -517,11 +541,22 @@ async def resend_verification(
     current_user: User = Depends(get_current_active_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """Resend email verification token for the authenticated user."""
-    token = create_email_verification_token(current_user.email)
-    return {
-        "success": True,
-        "message": "Verification email resent successfully.",
-        "email": current_user.email,
-        "token": token,
-    }
+    """
+    Request email verification delivery for the authenticated user.
+    Never exposes raw verification tokens in API responses and honestly reports 503
+    while outbound email delivery (Brevo) is deferred.
+    """
+    if current_user.email_verified:
+        return {
+            "verified": True,
+            "email": current_user.email,
+            "message": "Email address is already verified.",
+        }
+
+    raise HTTPException(
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        detail={
+            "code": "email_delivery_unavailable",
+            "message": "Email verification delivery is currently unavailable because outbound email delivery is not configured in this environment.",
+        },
+    )

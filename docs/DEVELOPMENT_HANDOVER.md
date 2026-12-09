@@ -70,6 +70,14 @@
   - **Proposed Batch 10 Scope:** Fix `register` org-slug takeover; fix `verify-email` / `resend-verification` token subject & claims; enforce non-default `JWT_SECRET`/`SECRET_KEY` in production; implement server-side refresh token rotation/revocation (`User.refresh_token_hash`), `/auth/logout`, password-change/reset session invalidation, and shorter access token TTL + HttpOnly cookie/CSRF migration; complete invitation acceptance/revocation & remove legacy membership fallback; harden `RateLimitMiddleware` proxy trust and `/users/{id}/avatar` token type checks.
   - **Batch 11 Database Integrity Concerns:** Add case-insensitive unique email index (`LOWER(email)`) after auditing legacy duplicates, `IntegrityError` handling on registration/invitations, `UserInvitation` token hashing/expiry enforcement, and cleanup of unused/unpopulated `User.refresh_token_hash` / `reset_token_hash` / `verification_token_hash` workflows.
 
+- **Batch 10A — Critical Authentication Security Corrections (Completed):**
+  - **Registration Org Takeover & Rollback:** `POST /auth/register` (`auth.py`) rejects conflicting `organization_name` (`409`), prevents public org/Owner creation bypassing onboarding (`400`), checks ambiguous normalized emails, and rolls back `IntegrityError` cleanly without leaking DB exceptions.
+  - **Fail-Safe Secrets & Headers:** `Settings` (`config.py`) defaults `ENVIRONMENT` to `"production"` and rejects empty/default/placeholder/`<32`-char `SECRET_KEY` and `JWT_SECRET` outside explicit dev/test environments without printing secret values. `SecurityHeadersMiddleware` emits HSTS only on production HTTPS (respecting `TRUSTED_PROXY_IPS`).
+  - **Password Reset & Email Verification Hardening:** `forgot-password` and `resend-verification` never generate or return raw tokens in API responses and return honest `503` (`email_delivery_unavailable`) while Brevo is deferred. `create_email_verification_token` / `verify_email` bind both `sub` (`user.id`) and normalized `email`, rejecting wrong-purpose/expired/mismatched/inactive tokens (`400`). Updated `ForgotPasswordPage.jsx`, `VerifyEmailPage.jsx`, and `api.js` `503` handling.
+  - **Ambiguous Email Protection:** `login`, `invite_member`, and `add_project_member` fail safely (`409`) instead of picking an arbitrary row if multiple legacy case-variant rows share a normalized email.
+  - **Rate Limiting:** `RateLimitMiddleware` (`rate_limiter.py`) ignores spoofed `X-Forwarded-For`/`X-Real-IP`/`CF-Connecting-IP` unless peer is in `TRUSTED_PROXY_IPS`, covers all `/auth/*` routes, uses `BoundedSlidingWindowStore` (`max_buckets`), removes `DEBUG` bypass, and adds hashed-key `LoginAttemptThrottle` (`429` + `Retry-After`). Distributed multi-worker rate limiting remains dependent on future Redis integration.
+  - **Avatar & WebSocket Auth:** `get_user_avatar_file` (`users.py`) removes `?token=` query JWTs, requires `type="access"` + active user + same-user/same-org scope for Bearer tokens, and validates expiring HMAC `sig` + `exp` (`address_builder.py`, refreshed on read via `refresh_avatar_url`). `authenticate_ws` (`websockets.py`) binds request-scoped `organization_id`/`role` via `set_committed_value`. Remaining WS query-string `?token=` and avatar `sig` dependency resolve in Batch 10B cookie migration.
+
 ---
 
 ## 3. Deferred Integrations
@@ -77,7 +85,7 @@
 Do **not** implement fake workarounds, request credentials, or start these integrations unless explicitly approved:
 - **AWS / Neon S3-Compatible Object Storage:** Storage adapter/connectivity and task attachment binary upload/download are deferred; local file storage remains in use.
 - **Brevo Email Delivery:** Email sending, OTP/verification-link ownership confirmation, and email notifications are deferred; never fake email delivery.
-- **Redis:** Distributed WebSocket and multi-worker pub/sub are deferred; preserve single-process real-time sync and polling fallbacks.
+- **Redis:** Distributed WebSocket, multi-worker pub/sub, and distributed rate limiting are deferred; preserve single-process real-time sync, process-local rate limiting, and polling fallbacks.
 - **DNS Mail-Routing Checks:** Deferred (`dnspython` not installed; non-blocking cached MX/A/AAAA check with Null MX rejection and transient DNS failure tolerance recommended only when approved).
 
 ---
@@ -85,7 +93,7 @@ Do **not** implement fake workarounds, request credentials, or start these integ
 ## 4. Remaining Development Roadmap
 
 ### Phase 1 (Pending Batches — Do Not Start Until Prompted)
-- **Batch 10 — Authentication & Membership Security Improvements:** Address Batch 9 audit findings (register org-slug takeover, email verification token mismatch, production secret guards, refresh/session revocation, HttpOnly cookie/CSRF migration, legacy membership fallback removal, invitation lifecycle, rate limiter proxy hardening).
+- **Batch 10B — Authentication Session, Cookie & Membership Lifecycle Architecture:** HttpOnly/Secure/SameSite cookie + CSRF migration (removing `localStorage` tokens and WS URL tokens), short-lived access tokens, persistent multi-device sessions with hashed refresh token rotation/reuse detection, `/auth/logout` and password-change session invalidation, single-use reset/verification token persistence, complete invitation acceptance/revocation lifecycle, and legacy membership fallback removal + backfill.
 - **Batch 11 — Database Optimization & Integrity:** Case-insensitive email uniqueness index, registration race-condition handling, and token/invitation DB integrity.
 - **Batch 12 — Automatic Background SLA Processing**
 - **Batch 13 — Remaining Approved V1 Functionality**

@@ -180,19 +180,23 @@ def create_password_reset_token(
 
 def create_email_verification_token(
     subject: Union[str, Any],
+    email: Optional[str] = None,
     expires_delta: Optional[timedelta] = None,
 ) -> str:
-    """Generate an email verification token."""
+    """Generate an email verification token bound to user ID and normalized email."""
     now = datetime.now(timezone.utc)
     if expires_delta:
         expire = now + expires_delta
     else:
         expire = now + timedelta(days=1)
-    to_encode = {
+    to_encode: Dict[str, Any] = {
         "jti": uuid.uuid4().hex,
         "iat": int(now.timestamp()),
+        "nbf": int(now.timestamp()),
         "exp": expire,
         "sub": str(subject),
         "type": "email_verification",
     }
+    if email:
+        to_encode["email"] = email.strip().lower()
     return jwt.encode(to_encode, settings.JWT_SECRET, algorithm=settings.ALGORITHM)

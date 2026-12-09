@@ -1324,7 +1324,13 @@ async def add_project_member(
                 User.organization_id == current_user.organization_id
             )
         )
-        target_user = u_res.scalars().first()
+        matched_users = u_res.scalars().all()
+        if len(matched_users) > 1:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Multiple legacy account records share this normalized email.",
+            )
+        target_user = matched_users[0] if matched_users else None
 
     now = datetime.now(timezone.utc)
     normalized_role = (member_in.role or "developer").lower()
