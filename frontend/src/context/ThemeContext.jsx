@@ -1,5 +1,6 @@
 import React, { createContext, useContext, useState, useEffect, useCallback, useRef } from 'react';
 import { useAuth } from './AuthContext';
+import { authService } from '../services/api';
 import { settingsService } from '../services/settingsService';
 import {
   DEFAULT_APPEARANCE_PREFERENCES,
@@ -178,18 +179,11 @@ export const ThemeProvider = ({ children }) => {
         if (userId) {
           writeUserCachedAppearance(userId, persisted);
         }
-        try {
-          const rawUser = localStorage.getItem('user');
-          if (rawUser) {
-            const parsedUser = JSON.parse(rawUser);
-            if (parsedUser && parsedUser.id === userId) {
-              parsedUser.appearance_preferences = persisted;
-              localStorage.setItem('user', JSON.stringify(parsedUser));
-              window.dispatchEvent(new CustomEvent('auth-user-updated', { detail: parsedUser }));
-            }
-          }
-        } catch {
-          // ignore localStorage errors
+        const current = authService.getCurrentUserSync();
+        if (current && current.id === userId) {
+          const updatedUser = { ...current, appearance_preferences: persisted };
+          authService.setCurrentUserCache(updatedUser);
+          window.dispatchEvent(new CustomEvent('auth-user-updated', { detail: updatedUser }));
         }
         return persisted;
       } finally {

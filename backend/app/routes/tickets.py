@@ -135,11 +135,10 @@ ALLOWED_ATTACHMENT_EXTENSIONS = set(getattr(settings, "ATTACHMENT_ALLOWED_EXTENS
 async def tickets_websocket_endpoint(
     websocket: WebSocket,
     workspace_id: str,
-    token: Optional[str] = Query(None),
     db: AsyncSession = Depends(get_db)
 ):
     """Authenticated and workspace-scoped WebSocket endpoint for real-time ticket events."""
-    user = await authenticate_ws(websocket, token, db, required_workspace_id=workspace_id)
+    user = await authenticate_ws(websocket, None, db, required_workspace_id=workspace_id)
     if not user:
         return
 

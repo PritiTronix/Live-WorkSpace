@@ -22,10 +22,10 @@ export const LogoutModal = ({
   const { logout } = useAuth();
   const [isLoggingOut, setIsLoggingOut] = useState(false);
 
-  const handleConfirmLogout = () => {
+  const handleConfirmLogout = async () => {
     setIsLoggingOut(true);
     try {
-      logout();
+      await logout();
     } finally {
       setIsLoggingOut(false);
       onClose();

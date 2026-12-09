@@ -11,11 +11,12 @@ from fastapi import status as fastapi_status
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
 
+from backend.app.core.config import settings
 from backend.app.core.security import create_access_token, create_refresh_token, decode_jwt_token, get_password_hash
 from backend.app.core.websockets import authenticate_ws, revalidate_ws_membership, ws_manager
 from backend.app.database import Base, get_db
 from backend.app.main import app
-from backend.app.models import Membership, Organization, Project, Ticket, User, UserInvitation
+from backend.app.models import AuthSession, Membership, Organization, Project, Ticket, User, UserInvitation
 from backend.app.routes.tickets import get_user_org_role, is_org_owner
 
 
@@ -264,10 +265,27 @@ async def sec_env():
             updated_at=now,
         )
         db.add(ticket_a)
+        for u_obj in users:
+            db.add(
+                AuthSession(
+                    id=f"sess_{u_obj.id}",
+                    user_id=u_obj.id,
+                    created_at=now,
+                    last_used_at=now,
+                    expires_at=now + timedelta(days=1),
+                )
+            )
         await db.commit()
 
     def tok_for(uid: str, role: str, org_id: str | None, email: str) -> str:
-        return create_access_token(subject=uid, role=role, org_id=org_id, email=email)
+        return create_access_token(
+            subject=uid,
+            role=role,
+            org_id=org_id,
+            email=email,
+            session_id=f"sess_{uid}",
+            token_version=0,
+        )
 
     tokens = {
         "active_member": tok_for("u_active_member", "member", "org_a", "member@alpha.example.com"),
@@ -389,12 +407,20 @@ async def test_stale_jwt_and_refresh_role_enforcement_and_ticket_owner_fallback(
         assert get_user_org_role(u_susp, "org_a") == ""
 
     # Token refresh mints authoritative role ('member') rather than stale User.role ('owner')
-    refresh_tok = create_refresh_token(subject="u_owner_downgraded")
-    ref_res = await client.post("/api/v1/auth/refresh-token", json={"refresh_token": refresh_tok})
+    login_downgraded = await client.post(
+        "/api/v1/auth/login",
+        json={"email": "downgraded@alpha.example.com", "password": "TestPass123!"},
+    )
+    assert login_downgraded.status_code == 200
+    csrf_downgraded = login_downgraded.cookies.get("lw_csrf_token")
+    ref_res = await client.post(
+        "/api/v1/auth/refresh-token",
+        headers={"X-CSRF-Token": csrf_downgraded},
+    )
     assert ref_res.status_code == 200
     ref_data = ref_res.json()
     assert ref_data["user"]["role"] == "member"
-    decoded_access = decode_jwt_token(ref_data["access_token"], expected_type="access")
+    decoded_access = decode_jwt_token(ref_res.cookies.get("lw_access_token"), expected_type="access")
     assert decoded_access["role"] == "member"
 
     # Login for suspended owner returns null org context & does not leak stale 'owner' role
@@ -408,9 +434,10 @@ async def test_stale_jwt_and_refresh_role_enforcement_and_ticket_owner_fallback(
     assert susp_login_data["user"]["organization_id"] is None
     assert susp_login_data["user"]["organization_required"] is True
     assert susp_login_data["user"]["access_revoked_reason"] == "membership_suspended"
-    decoded_susp = decode_jwt_token(susp_login_data["access_token"], expected_type="access")
+    decoded_susp = decode_jwt_token(login_susp.cookies.get("lw_access_token"), expected_type="access")
     assert decoded_susp.get("role") is None
     assert decoded_susp.get("org_id") is None
+    client.cookies.clear()
 
 
 @pytest.mark.anyio
@@ -446,7 +473,8 @@ async def test_multi_organization_isolation_and_explicit_switching(sec_env):
     assert sw_data["user"]["role"] == "member"
 
     # With switched org_b token, u_multi_org sees only org_b projects (never org_a)
-    res_org_b = await client.get("/api/v1/projects", headers=_hdr(sw_data["access_token"]))
+    switched_access = sw_ok.cookies.get("lw_access_token")
+    res_org_b = await client.get("/api/v1/projects", headers=_hdr(switched_access))
     assert res_org_b.status_code == 200
     proj_ids = [p["id"] for p in res_org_b.json()]
     assert "proj_b" in proj_ids
@@ -463,9 +491,21 @@ async def test_onboarding_and_legacy_vs_pending_invite_compatibility(sec_env):
     assert inv_res.status_code == 403
     assert inv_res.json()["error"]["code"] == "invitation_pending"
 
-    # 2. Genuine legacy user without Membership row (and no pending invitation) retains access
+    # 2. Legacy user without authoritative Membership row is denied once fallback is disabled (default=False)
+    assert settings.LEGACY_MEMBERSHIP_FALLBACK_ENABLED is False
     leg_res = await client.get("/api/v1/projects", headers=_hdr(tokens["legacy"]))
-    assert leg_res.status_code == 200
+    assert leg_res.status_code == 403
+    assert leg_res.json()["error"]["code"] == "organization_required"
+
+    # Legacy alias roles on authoritative Membership rows still normalize cleanly
+    from backend.app.services.membership_auth import get_user_org_role_sync
+    alias_user = User(id="u_alias", email="alias@alpha.example.com", hashed_password="h", full_name="Alias", role="owner", organization_id="org_a")
+    alias_user.memberships = [
+        Membership(id="mem_al_1", user_id="u_alias", organization_id="org_a", role="developer", status="active")
+    ]
+    assert get_user_org_role_sync(alias_user, "org_a") == "member"
+    alias_user.memberships[0].role = "project_manager"
+    assert get_user_org_role_sync(alias_user, "org_a") == "manager"
 
     # 3. User without organization can check /auth/me and create a new organization
     me_res = await client.get("/api/v1/auth/me", headers=_hdr(tokens["noorg"]))

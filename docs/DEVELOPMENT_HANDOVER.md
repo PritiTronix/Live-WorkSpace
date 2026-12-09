@@ -1,7 +1,7 @@
 # Link-Workspace — Development Handover & Synchronized Context
 
 **Branch:** `feature/phase1-remaining-development` (synchronized from `main`)  
-**Database:** Shared Neon PostgreSQL (`alembic` current/head: `025_sla_lifecycle_columns`)  
+**Database:** Shared Neon PostgreSQL (`alembic` current/head: `027_membership_backfill`)  
 **Collaboration:** Preserve both Ashlesha's and Priti's existing implementations; Bhavesh manages `main`, production deployment, and Git operations.
 
 ---
@@ -18,7 +18,7 @@
 - Isolated automated test fixtures are permitted; never write development/test data into the shared Neon database.
 
 ### Database & Migration Safety
-- **Current verified revision:** `025_sla_lifecycle_columns` (preserves both historical `022` branches, merge revision `023`, `024` RCA versioning, and `025` SLA lifecycle structures).
+- **Current verified revision:** `027_membership_backfill` (preserves historical `022` branches, merge `023`, `024` RCA versioning, `025` SLA lifecycle structures, `026` auth sessions/refresh tokens/invitation hardening, and `027` legacy membership backfill).
 - Do **not** modify historical migrations, create/apply migrations, or run reset/drop/truncate commands without explicit approval.
 - Do **not** modify `.env` files, expose credentials/secrets, or silently change schema.
 - Propose any required schema change and migration explicitly before implementation.
@@ -78,6 +78,14 @@
   - **Rate Limiting:** `RateLimitMiddleware` (`rate_limiter.py`) ignores spoofed `X-Forwarded-For`/`X-Real-IP`/`CF-Connecting-IP` unless peer is in `TRUSTED_PROXY_IPS`, covers all `/auth/*` routes, uses `BoundedSlidingWindowStore` (`max_buckets`), removes `DEBUG` bypass, and adds hashed-key `LoginAttemptThrottle` (`429` + `Retry-After`). Distributed multi-worker rate limiting remains dependent on future Redis integration.
   - **Avatar & WebSocket Auth:** `get_user_avatar_file` (`users.py`) removes `?token=` query JWTs, requires `type="access"` + active user + same-user/same-org scope for Bearer tokens, and validates expiring HMAC `sig` + `exp` (`address_builder.py`, refreshed on read via `refresh_avatar_url`). `authenticate_ws` (`websockets.py`) binds request-scoped `organization_id`/`role` via `set_committed_value`. Remaining WS query-string `?token=` and avatar `sig` dependency resolve in Batch 10B cookie migration.
 
+- **Batch 10B — Advanced Authentication & Membership Security (Completed):**
+  - **HttpOnly Cookies, Separate-Origin CSRF & Cookie Clearing:** Replaced `localStorage` JWT/user storage and URL `?token=` auth with `HttpOnly` `lw_access_token` (15m TTL) and `lw_refresh_token` (<=7d TTL, `/api/v1/auth` path). Session-bound CSRF tokens (`nonce.hmac` keyed by `SECRET_KEY` + `AuthSession.id`) are delivered via `lw_csrf_token`, `LoginResponse.csrf_token`, exposed `X-CSRF-Token` response headers (`CORSMiddleware` `expose_headers`), `/auth/me`, and `GET /api/v1/auth/csrf` (bootstrapping after page reload or access-token expiry for trusted origins with an active session) and stored in frontend memory in `frontend/src/services/api.js`. Refresh failure `401` responses in `auth.py` return `JSONResponse` with `clear_auth_cookies(...)` (`Set-Cookie` deletions matching cookie paths/domains) while preserving committed replay revocation; frontend clears stale auth state without refresh loops. Coordinated cross-tab refresh uses `navigator.locks` + `BroadcastChannel('lw_auth_sync')`.
+  - **PostgreSQL Multi-Device Sessions & Atomic Rotation:** Added `AuthSession`, `AuthRefreshToken`, and `User.token_version` (`auth_sessions.py`). Atomic `UPDATE ... RETURNING` consumes refresh tokens single-use; replay of a consumed token commits revocation of the entire `AuthSession` before returning `401`. Implemented `/auth/logout`, `/auth/logout-all`, `/auth/sessions`, `DELETE /auth/sessions/{id}`, and global session invalidation on password change/reset.
+  - **WebSockets & Protected Media:** Removed `?token=` query params from all 4 WS endpoints (`dashboard`, `notifications`, `tasks`, `tickets`) and `settings.py` logo endpoint. `authenticate_ws` validates `Origin`, rejects URL `?token=`, reads `lw_access_token` cookie, requires `sid`, `tv`, and `exp` claims, and validates active user, `token_version`, `AuthSession`, and authoritative membership. `revalidate_ws_membership` enforces access JWT `exp` on established connections alongside server-driven 45s periodic revalidation across `dashboard`, `notifications`, `tasks`, and `tickets` WS routes; frontend WS helpers perform single deduplicated refresh-and-reconnect on expired tokens without loops or duplicate sockets, preserving `MandatoryActionProvider` sync.
+  - **Secure Organization Invitations:** `users.py` stores SHA-256 `token_hash` (never plaintext), enforces single-use acceptance (`POST /users/invitations/accept`), recipient email match, expiry, revocation (`POST /users/invitations/{id}/revoke`), duplicate-pending prevention, no auto-verification, and no reactivation of revoked memberships (also blocked on join codes in `organizations.py`). `MANUAL_INVITATION_LINKS_ENABLED` defaults `False` pending lead approval (returns `503` while Brevo is deferred).
+  - **Migrations Applied & Verified on Neon:** `026_auth_sessions_and_invitation_hardening` and `027_membership_backfill` applied (`alembic current`/`heads`: `027_membership_backfill`). Post-migration verification counts: `268` users (`268` active), `272` active memberships (`0` duplicates, `0` dangling references, `0` unexpected privilege escalations), `0` invitations, `0` remaining legacy users without memberships, `10` organizationless users unaffected by `027`.
+  - **Authoritative Membership Enforcement:** `LEGACY_MEMBERSHIP_FALLBACK_ENABLED` is now `False` by default in `config.py` and `membership_auth.py`. All workspace authorization resolves strictly from persisted `Membership` records while preserving organizationless onboarding (`is_onboarding_or_profile_path`), multi-organization switching, and legacy role alias normalization.
+
 ---
 
 ## 3. Deferred Integrations
@@ -93,8 +101,8 @@ Do **not** implement fake workarounds, request credentials, or start these integ
 ## 4. Remaining Development Roadmap
 
 ### Phase 1 (Pending Batches — Do Not Start Until Prompted)
-- **Batch 10B — Authentication Session, Cookie & Membership Lifecycle Architecture:** HttpOnly/Secure/SameSite cookie + CSRF migration (removing `localStorage` tokens and WS URL tokens), short-lived access tokens, persistent multi-device sessions with hashed refresh token rotation/reuse detection, `/auth/logout` and password-change session invalidation, single-use reset/verification token persistence, complete invitation acceptance/revocation lifecycle, and legacy membership fallback removal + backfill.
-- **Batch 11 — Database Optimization & Integrity:** Case-insensitive email uniqueness index, registration race-condition handling, and token/invitation DB integrity.
+- **Batch 10B Post-Completion Configuration:** Confirm `MANUAL_INVITATION_LINKS_ENABLED` policy until Brevo integration and verify deployment environments do not override `LEGACY_MEMBERSHIP_FALLBACK_ENABLED=true`.
+- **Batch 11 — Database Optimization & Integrity:** Case-insensitive email uniqueness index (`LOWER(email)`), registration race-condition handling, and token/invitation DB integrity.
 - **Batch 12 — Automatic Background SLA Processing**
 - **Batch 13 — Remaining Approved V1 Functionality**
 - **Batch 14 — Application Security & Performance Improvements**

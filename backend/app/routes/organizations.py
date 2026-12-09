@@ -369,15 +369,24 @@ async def join_organization(
 
     org_id = join_code.organization_id
 
-    # Check if user already belongs to this organization
+    # Check if user already belongs to or was revoked from this organization
     existing_mem = await db.execute(
         select(Membership).where(
             Membership.user_id == current_user.id,
             Membership.organization_id == org_id,
-            Membership.status.in_(["active", "suspended"]),
+            Membership.status.in_(["active", "suspended", "revoked"]),
         )
     )
-    if existing_mem.scalars().first() or current_user.organization_id == org_id:
+    existing_mem_row = existing_mem.scalars().first()
+    if existing_mem_row and (existing_mem_row.status or "").strip().lower() == "revoked":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "code": "membership_revoked",
+                "message": "Revoked memberships cannot be reactivated through join codes.",
+            },
+        )
+    if existing_mem_row or current_user.organization_id == org_id:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail={

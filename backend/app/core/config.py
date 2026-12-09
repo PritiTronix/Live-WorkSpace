@@ -18,8 +18,20 @@ class Settings(BaseSettings):
     SECRET_KEY: str = "default_secret_key_change_in_production"
     JWT_SECRET: str = "default_jwt_secret_change_in_production"
     ALGORITHM: str = "HS256"
-    ACCESS_TOKEN_EXPIRE_MINUTES: int = 1440
+    ACCESS_TOKEN_EXPIRE_MINUTES: int = 15
     REFRESH_TOKEN_EXPIRE_DAYS: int = 7
+
+    # Cookie & CSRF Authentication
+    AUTH_COOKIE_ACCESS_NAME: str = "lw_access_token"
+    AUTH_COOKIE_REFRESH_NAME: str = "lw_refresh_token"
+    AUTH_COOKIE_CSRF_NAME: str = "lw_csrf_token"
+    AUTH_COOKIE_SAMESITE: str = "lax"
+    AUTH_COOKIE_SECURE: Optional[bool] = None
+    AUTH_COOKIE_DOMAIN: Optional[str] = None
+
+    # Feature / Rollout Controls
+    MANUAL_INVITATION_LINKS_ENABLED: bool = False
+    LEGACY_MEMBERSHIP_FALLBACK_ENABLED: bool = False
 
     # Organization Onboarding
     REQUIRE_EMAIL_VERIFICATION: bool = True
@@ -160,6 +172,12 @@ class Settings(BaseSettings):
     def is_production(self) -> bool:
         return not self.is_explicit_dev_or_test
 
+    @property
+    def cookie_secure(self) -> bool:
+        if self.AUTH_COOKIE_SECURE is not None:
+            return bool(self.AUTH_COOKIE_SECURE)
+        return self.is_production
+
     @model_validator(mode="after")
     def validate_security_configuration(self) -> "Settings":
         """
@@ -168,6 +186,24 @@ class Settings(BaseSettings):
         explicitly configured development or testing environments.
         Never logs or embeds secret values in error messages.
         """
+        if self.ACCESS_TOKEN_EXPIRE_MINUTES <= 0:
+            raise ValueError("ACCESS_TOKEN_EXPIRE_MINUTES must be positive.")
+        if self.ACCESS_TOKEN_EXPIRE_MINUTES > 15:
+            self.ACCESS_TOKEN_EXPIRE_MINUTES = 15
+        if self.REFRESH_TOKEN_EXPIRE_DAYS <= 0:
+            raise ValueError("REFRESH_TOKEN_EXPIRE_DAYS must be positive.")
+        if self.REFRESH_TOKEN_EXPIRE_DAYS > 7:
+            self.REFRESH_TOKEN_EXPIRE_DAYS = 7
+
+        samesite_clean = (self.AUTH_COOKIE_SAMESITE or "lax").strip().lower()
+        if samesite_clean not in ("lax", "strict", "none"):
+            raise ValueError("AUTH_COOKIE_SAMESITE must be one of 'lax', 'strict', or 'none'.")
+        self.AUTH_COOKIE_SAMESITE = samesite_clean
+        if samesite_clean == "none" and self.is_production and not self.cookie_secure:
+            raise ValueError("AUTH_COOKIE_SECURE must be True when AUTH_COOKIE_SAMESITE is 'none' in production.")
+
+        if self.is_production and "*" in (self.BACKEND_CORS_ORIGINS or []):
+            raise ValueError("Wildcard '*' in BACKEND_CORS_ORIGINS is not permitted with credentialed cookie authentication.")
         insecure_placeholders = {
             "default_secret_key_change_in_production",
             "default_jwt_secret_change_in_production",

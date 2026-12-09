@@ -11,6 +11,7 @@ import pytest
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
 
+from backend.app.core.config import settings
 from backend.app.core.security import get_password_hash
 from backend.app.database import Base, get_db
 from backend.app.main import app
@@ -241,7 +242,8 @@ async def test_registration_login_and_duplicate_normalization(email_env):
 
 
 @pytest.mark.anyio
-async def test_workspace_and_project_invitations_enforce_email_validation(email_env):
+async def test_workspace_and_project_invitations_enforce_email_validation(email_env, monkeypatch):
+    monkeypatch.setattr(settings, "MANUAL_INVITATION_LINKS_ENABLED", True)
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
         login_res = await client.post(
@@ -249,8 +251,8 @@ async def test_workspace_and_project_invitations_enforce_email_validation(email_
             json={"email": "owner@acme-corp.io", "password": "StrongPass123!"},
         )
         assert login_res.status_code == 200
-        token = login_res.json()["access_token"]
-        headers = {"Authorization": f"Bearer {token}"}
+        csrf_tok = login_res.cookies.get("lw_csrf_token")
+        headers = {"X-CSRF-Token": csrf_tok}
 
         # Workspace invite accepts trimmed custom + plus-addressed email
         ok_invite = await client.post(
@@ -259,7 +261,7 @@ async def test_workspace_and_project_invitations_enforce_email_validation(email_
             json={"email": "  Partner+Team@Sub.PartnerOrg.AI  ", "role": "member"},
         )
         assert ok_invite.status_code == 200, ok_invite.text
-        assert ok_invite.json()["user"]["email"] == "partner+team@sub.partnerorg.ai"
+        assert ok_invite.json()["email"] == "partner+team@sub.partnerorg.ai"
 
         # Workspace invite rejects malformed email
         bad_invite = await client.post(

@@ -1,7 +1,14 @@
 import axios from 'axios';
 import { resolveApiUrl } from '../utils/apiUrl';
+import {
+  buildWebSocketUrl,
+  extractCsrfTokenFromResponse,
+  getCookieValue,
+  isWsWorkspaceRevocationClose,
+  shouldAttemptWsAuthRefresh,
+} from '../utils/authCookieHelpers';
 
-export { resolveApiUrl };
+export { resolveApiUrl, buildWebSocketUrl };
 
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || 'http://localhost:8000/api/v1';
 
@@ -13,12 +20,86 @@ export const MEMBERSHIP_REVOCATION_CODES = new Set([
   'organization_required',
 ]);
 
+export const AUTH_SYNC_CHANNEL = 'lw_auth_sync';
+
+const CSRF_EXEMPT_PATHS = [
+  '/auth/login',
+  '/auth/register',
+  '/auth/forgot-password',
+  '/auth/reset-password',
+  '/auth/verify-email',
+];
+
 let lastRevocationDispatchAt = 0;
+let inMemoryUser = null;
+let inMemoryCsrfToken = null;
+let inFlightMePromise = null;
+let inFlightRefreshPromise = null;
+let inFlightCsrfPromise = null;
+let lastCrossTabRefreshAt = 0;
+
+function syncCsrfFromResponse(response) {
+  const token = extractCsrfTokenFromResponse(response);
+  if (token) {
+    inMemoryCsrfToken = token;
+  }
+  return token;
+}
+
+function isCsrfExemptPath(url = '') {
+  return CSRF_EXEMPT_PATHS.some((path) => url.includes(path));
+}
+
+function dispatchAuthSessionExpired() {
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('auth-session-expired'));
+  }
+}
+
+function broadcastAuthEvent(eventPayload) {
+  if (typeof BroadcastChannel === 'undefined') return;
+  try {
+    const ch = new BroadcastChannel(AUTH_SYNC_CHANNEL);
+    ch.postMessage(eventPayload);
+    ch.close();
+  } catch {
+    // ignore BroadcastChannel failures in restricted contexts
+  }
+}
+
+if (typeof BroadcastChannel !== 'undefined') {
+  try {
+    const syncChannel = new BroadcastChannel(AUTH_SYNC_CHANNEL);
+    syncChannel.onmessage = (msg) => {
+      const data = msg?.data;
+      if (data?.type === 'refreshed' && typeof data.ts === 'number') {
+        lastCrossTabRefreshAt = Math.max(lastCrossTabRefreshAt, data.ts);
+        if (typeof data.csrfToken === 'string' && data.csrfToken) {
+          inMemoryCsrfToken = data.csrfToken;
+        }
+      } else if (data?.type === 'logged_out') {
+        inMemoryUser = null;
+        inMemoryCsrfToken = null;
+        inFlightMePromise = null;
+        inFlightCsrfPromise = null;
+      }
+    };
+  } catch {
+    // ignore BroadcastChannel initialization errors
+  }
+}
 
 export const clearWorkspaceAuthCache = () => {
   inFlightMePromise = null;
+  inFlightCsrfPromise = null;
+  inMemoryUser = null;
+  inMemoryCsrfToken = null;
   if (typeof window !== 'undefined') {
-    localStorage.removeItem('user');
+    try {
+      localStorage.removeItem('access_token');
+      localStorage.removeItem('refresh_token');
+      localStorage.removeItem('user');
+    } catch {}
   }
 };
 
@@ -35,6 +116,7 @@ export const notifyWorkspaceAccessRevoked = (payload = {}) => {
 
 export const apiClient = axios.create({
   baseURL: API_BASE_URL,
+  withCredentials: true,
   headers: {
     'Content-Type': 'application/json',
   },
@@ -42,10 +124,17 @@ export const apiClient = axios.create({
 });
 
 apiClient.interceptors.request.use(
-  (config) => {
-    const token = localStorage.getItem('access_token');
-    if (token) {
-      config.headers.Authorization = `Bearer ${token}`;
+  async (config) => {
+    const method = (config.method || 'get').toLowerCase();
+    const url = String(config.url || '');
+    if (!['get', 'head', 'options', 'trace'].includes(method) && !isCsrfExemptPath(url)) {
+      let csrfToken = inMemoryCsrfToken || getCookieValue('lw_csrf_token');
+      if (!csrfToken) {
+        csrfToken = await authService.bootstrapCsrf();
+      }
+      if (csrfToken) {
+        config.headers['X-CSRF-Token'] = csrfToken;
+      }
     }
     return config;
   },
@@ -53,25 +142,49 @@ apiClient.interceptors.request.use(
 );
 
 apiClient.interceptors.response.use(
-  (response) => response,
+  (response) => {
+    syncCsrfFromResponse(response);
+    return response;
+  },
   async (error) => {
     const originalRequest = error.config;
+    const respCode =
+      error.response?.data?.error?.code || error.response?.data?.detail?.code || null;
+
+    if (
+      error.response &&
+      error.response.status === 403 &&
+      respCode === 'csrf_validation_failed' &&
+      originalRequest &&
+      !originalRequest._csrfRetry &&
+      !isCsrfExemptPath(String(originalRequest.url || ''))
+    ) {
+      originalRequest._csrfRetry = true;
+      const refreshedCsrf = await authService.bootstrapCsrf({ force: true });
+      if (refreshedCsrf) {
+        originalRequest.headers = originalRequest.headers || {};
+        originalRequest.headers['X-CSRF-Token'] = refreshedCsrf;
+        return apiClient(originalRequest);
+      }
+    }
+
     if (
       error.response &&
       error.response.status === 401 &&
+      originalRequest &&
       !originalRequest._retry &&
       !originalRequest.url?.includes('/auth/login') &&
-      !originalRequest.url?.includes('/auth/refresh-token')
+      !originalRequest.url?.includes('/auth/refresh-token') &&
+      !originalRequest.url?.includes('/auth/logout') &&
+      !originalRequest.url?.includes('/auth/csrf')
     ) {
       originalRequest._retry = true;
       try {
-        const refreshData = await authService.refreshToken();
-        if (refreshData?.access_token) {
-          originalRequest.headers.Authorization = `Bearer ${refreshData.access_token}`;
-          return apiClient(originalRequest);
-        }
+        await authService.refreshToken();
+        return apiClient(originalRequest);
       } catch (refreshError) {
-        authService.logout();
+        clearWorkspaceAuthCache();
+        dispatchAuthSessionExpired();
         return Promise.reject(refreshError);
       }
     }
@@ -302,42 +415,113 @@ export const DEFAULT_USER = {
   avatar_url: '',
 };
 
-// In-flight promise tracker to deduplicate concurrent /auth/me calls
-let inFlightMePromise = null;
-
-// Authentication & Profile Services
+// Authentication & Profile Services (HttpOnly Cookie + In-Memory CSRF)
 export const authService = {
+  setCurrentUserCache: (user) => {
+    inMemoryUser = user || null;
+  },
+  getCsrfTokenSync: () => inMemoryCsrfToken || getCookieValue('lw_csrf_token'),
+  bootstrapCsrf: async ({ force = false } = {}) => {
+    if (!force && inMemoryCsrfToken) {
+      return inMemoryCsrfToken;
+    }
+    if (!force && inFlightCsrfPromise) {
+      return inFlightCsrfPromise;
+    }
+
+    inFlightCsrfPromise = axios
+      .get(`${API_BASE_URL}/auth/csrf`, {
+        withCredentials: true,
+        timeout: 10000,
+      })
+      .then((response) => syncCsrfFromResponse(response))
+      .catch(() => {
+        inMemoryCsrfToken = null;
+        return null;
+      })
+      .finally(() => {
+        inFlightCsrfPromise = null;
+      });
+
+    return inFlightCsrfPromise;
+  },
   login: async (credentials) => {
     inFlightMePromise = null;
+    inFlightCsrfPromise = null;
     const response = await apiClient.post('/auth/login', credentials);
-    if (response.data?.access_token) {
-      localStorage.setItem('access_token', response.data.access_token);
-    }
-    if (response.data?.refresh_token) {
-      localStorage.setItem('refresh_token', response.data.refresh_token);
-    }
+    syncCsrfFromResponse(response);
     if (response.data?.user) {
-      localStorage.setItem('user', JSON.stringify(response.data.user));
+      inMemoryUser = response.data.user;
     }
+    clearWorkspaceAuthCachePreserveMemory();
     return response.data;
   },
   refreshToken: async () => {
-    inFlightMePromise = null;
-    const refreshToken = localStorage.getItem('refresh_token');
-    if (!refreshToken) throw new Error('No refresh token available');
-    const response = await axios.post(`${API_BASE_URL}/auth/refresh-token`, {
-      refresh_token: refreshToken,
+    if (inFlightRefreshPromise) {
+      return inFlightRefreshPromise;
+    }
+
+    const executeRefresh = async () => {
+      const startedAt = Date.now();
+      if (startedAt - lastCrossTabRefreshAt < 2000 && (inMemoryCsrfToken || getCookieValue('lw_csrf_token'))) {
+        return { coordinated: true, user: inMemoryUser };
+      }
+
+      let csrfToken = inMemoryCsrfToken || getCookieValue('lw_csrf_token');
+      if (!csrfToken) {
+        csrfToken = await authService.bootstrapCsrf({ force: true });
+      }
+      if (!csrfToken) {
+        clearWorkspaceAuthCache();
+        dispatchAuthSessionExpired();
+        const unauthErr = new Error('Missing or expired authentication session.');
+        unauthErr.status = 401;
+        unauthErr.cause = '401';
+        throw unauthErr;
+      }
+
+      try {
+        const response = await axios.post(
+          `${API_BASE_URL}/auth/refresh-token`,
+          {},
+          {
+            withCredentials: true,
+            headers: { 'X-CSRF-Token': csrfToken },
+          }
+        );
+        syncCsrfFromResponse(response);
+        if (response.data?.user) {
+          inMemoryUser = response.data.user;
+        }
+        const completedAt = Date.now();
+        lastCrossTabRefreshAt = completedAt;
+        broadcastAuthEvent({
+          type: 'refreshed',
+          ts: completedAt,
+          csrfToken: inMemoryCsrfToken,
+        });
+        return response.data;
+      } catch (err) {
+        clearWorkspaceAuthCache();
+        if (err?.response?.status === 401 || err?.response?.status === 403) {
+          broadcastAuthEvent({ type: 'logged_out', ts: Date.now() });
+          dispatchAuthSessionExpired();
+        }
+        throw err;
+      }
+    };
+
+    const runWithLock = async () => {
+      if (typeof navigator !== 'undefined' && navigator.locks?.request) {
+        return navigator.locks.request('lw_auth_refresh_lock', async () => executeRefresh());
+      }
+      return executeRefresh();
+    };
+
+    inFlightRefreshPromise = runWithLock().finally(() => {
+      inFlightRefreshPromise = null;
     });
-    if (response.data?.access_token) {
-      localStorage.setItem('access_token', response.data.access_token);
-    }
-    if (response.data?.refresh_token) {
-      localStorage.setItem('refresh_token', response.data.refresh_token);
-    }
-    if (response.data?.user) {
-      localStorage.setItem('user', JSON.stringify(response.data.user));
-    }
-    return response.data;
+    return inFlightRefreshPromise;
   },
   register: async (userData) => {
     const response = await apiClient.post('/auth/register', userData);
@@ -365,7 +549,7 @@ export const authService = {
   getMe: async (options = {}) => {
     if (options?.force) {
       inFlightMePromise = null;
-      localStorage.removeItem('user');
+      inMemoryUser = null;
     }
     if (inFlightMePromise) {
       return inFlightMePromise;
@@ -374,7 +558,7 @@ export const authService = {
       .get('/auth/me')
       .then((response) => {
         if (response.data) {
-          localStorage.setItem('user', JSON.stringify(response.data));
+          inMemoryUser = response.data;
         }
         return response.data;
       })
@@ -384,38 +568,7 @@ export const authService = {
     return inFlightMePromise;
   },
   getCurrentUserSync: () => {
-    try {
-      const stored = localStorage.getItem('user');
-      if (stored) {
-        const parsed = JSON.parse(stored);
-        if (parsed && typeof parsed === 'object') {
-          return parsed;
-        }
-      }
-      // JWT token fallback if user object is not yet saved to localStorage
-      const token = localStorage.getItem('access_token');
-      if (token && token.includes('.')) {
-        try {
-          const base64Url = token.split('.')[1];
-          const base64 = base64Url.replace(/-/g, '+').replace(/_/g, '/');
-          const payload = JSON.parse(decodeURIComponent(escape(atob(base64))));
-          if (payload) {
-            return {
-              ...DEFAULT_USER,
-              id: payload.sub || '',
-              role: payload.role || 'member',
-              organization_id: payload.org_id || null,
-              email: payload.email || '',
-            };
-          }
-        } catch {
-          // ignore JWT decode failure
-        }
-      }
-      return DEFAULT_USER;
-    } catch {
-      return DEFAULT_USER;
-    }
+    return inMemoryUser || DEFAULT_USER;
   },
   getCurrentUser: async () => {
     try {
@@ -432,7 +585,7 @@ export const authService = {
         }
       }
       if (data) {
-        localStorage.setItem('user', JSON.stringify(data));
+        inMemoryUser = data;
         if (typeof window !== 'undefined') {
           window.dispatchEvent(new CustomEvent('auth-user-updated', { detail: data }));
         }
@@ -456,25 +609,43 @@ export const authService = {
       return { presence };
     }
   },
-  logout: () => {
+  logout: async () => {
     inFlightMePromise = null;
-    localStorage.removeItem('access_token');
-    localStorage.removeItem('refresh_token');
-    localStorage.removeItem('user');
+    inMemoryUser = null;
+    try {
+      await apiClient.post('/auth/logout');
+    } catch {
+      // Ignore network/401 errors during local teardown
+    } finally {
+      clearWorkspaceAuthCache();
+      broadcastAuthEvent({ type: 'logged_out', ts: Date.now() });
+    }
+  },
+  logoutAll: async () => {
+    inFlightMePromise = null;
+    inMemoryUser = null;
+    try {
+      await apiClient.post('/auth/logout-all');
+    } finally {
+      clearWorkspaceAuthCache();
+      broadcastAuthEvent({ type: 'logged_out', ts: Date.now() });
+    }
+  },
+  listSessions: async () => {
+    const response = await apiClient.get('/auth/sessions');
+    return response.data;
+  },
+  revokeSession: async (sessionId) => {
+    const response = await apiClient.delete(`/auth/sessions/${encodeURIComponent(sessionId)}`);
+    return response.data;
   },
   switchOrganization: async (organizationId) => {
     inFlightMePromise = null;
     const response = await apiClient.post('/auth/switch-organization', {
       organization_id: organizationId,
     });
-    if (response.data?.access_token) {
-      localStorage.setItem('access_token', response.data.access_token);
-    }
-    if (response.data?.refresh_token) {
-      localStorage.setItem('refresh_token', response.data.refresh_token);
-    }
     if (response.data?.user) {
-      localStorage.setItem('user', JSON.stringify(response.data.user));
+      inMemoryUser = response.data.user;
       if (typeof window !== 'undefined') {
         window.dispatchEvent(new CustomEvent('auth-user-updated', { detail: response.data.user }));
       }
@@ -482,6 +653,15 @@ export const authService = {
     return response.data;
   },
 };
+
+function clearWorkspaceAuthCachePreserveMemory() {
+  if (typeof window === 'undefined') return;
+  try {
+    localStorage.removeItem('access_token');
+    localStorage.removeItem('refresh_token');
+    localStorage.removeItem('user');
+  } catch {}
+}
 
 // Global Search Services
 export const searchService = {
@@ -682,80 +862,7 @@ export const dashboardService = {
   },
 };
 
-// WebSocket URL Builder & Lifecycle Helpers
-export const buildWebSocketUrl = (path, token) => {
-  if (!path || typeof path !== 'string') {
-    throw new Error('WebSocket path must be a non-empty string');
-  }
-
-  let rawBase = import.meta.env.VITE_WS_URL;
-  if (!rawBase || typeof rawBase !== 'string' || !rawBase.trim()) {
-    if (typeof window !== 'undefined' && window.location) {
-      const isHttps = window.location.protocol === 'https:';
-      const wsProto = isHttps ? 'wss:' : 'ws:';
-      const isLocalhost = window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1';
-      const host = isLocalhost ? `${window.location.hostname}:8000` : window.location.host;
-      rawBase = `${wsProto}//${host}`;
-    } else {
-      rawBase = 'ws://localhost:8000';
-    }
-  }
-
-  rawBase = rawBase.trim();
-
-  let targetProtocol = 'ws:';
-  let httpEquivalent = rawBase;
-
-  if (rawBase.startsWith('wss://')) {
-    targetProtocol = 'wss:';
-    httpEquivalent = 'https://' + rawBase.slice(6);
-  } else if (rawBase.startsWith('ws://')) {
-    targetProtocol = 'ws:';
-    httpEquivalent = 'http://' + rawBase.slice(5);
-  } else if (rawBase.startsWith('https://')) {
-    targetProtocol = 'wss:';
-  } else if (rawBase.startsWith('http://')) {
-    targetProtocol = 'ws:';
-  } else {
-    throw new Error(`Unsupported WebSocket base URL protocol: ${rawBase.split('://')[0] || rawBase}`);
-  }
-
-  let parsedBase;
-  try {
-    parsedBase = new URL(httpEquivalent, typeof window !== 'undefined' ? window.location.origin : 'http://localhost:8000');
-  } catch (_) {
-    throw new Error('Invalid base URL for WebSocket connection');
-  }
-
-  // Preserve existing path and query parameters from path argument
-  const [pathnamePart, queryPart] = path.split('?');
-  const cleanPath = pathnamePart.startsWith('/') ? pathnamePart : `/${pathnamePart}`;
-  const basePath = parsedBase.pathname === '/' ? '' : parsedBase.pathname.replace(/\/$/, '');
-  const combinedPath = `${basePath}${cleanPath}`;
-
-  const wsUrl = new URL(`${targetProtocol}//${parsedBase.host}${combinedPath}`);
-
-  // Preserve any base URL query parameters
-  parsedBase.searchParams.forEach((val, key) => {
-    wsUrl.searchParams.set(key, val);
-  });
-
-  // Preserve query parameters from path argument
-  if (queryPart) {
-    const pathParams = new URLSearchParams(queryPart);
-    pathParams.forEach((val, key) => {
-      wsUrl.searchParams.set(key, val);
-    });
-  }
-
-  // Safely append JWT token if present without exposing it in logs
-  if (token && typeof token === 'string' && token.trim() && token !== 'null' && token !== 'undefined') {
-    wsUrl.searchParams.set('token', token.trim());
-  }
-
-  return wsUrl.toString();
-};
-
+// WebSocket Lifecycle Helpers (cookie-authenticated; URL building delegated to authCookieHelpers)
 export const safeCloseWebSocket = (ws) => {
   if (!ws || typeof ws.close !== 'function') return;
 
@@ -800,9 +907,17 @@ export const safeCloseWebSocket = (ws) => {
   }
 };
 
+export const refreshAuthSessionForWebSocket = async () => {
+  try {
+    await authService.refreshToken();
+    return Boolean(inMemoryUser?.id);
+  } catch {
+    return false;
+  }
+};
+
 export const connectDashboardWebSocket = (onMessage, onError, onStatusChange) => {
-  const initialToken = localStorage.getItem('access_token');
-  if (!initialToken) {
+  if (!inMemoryUser?.id) {
     onStatusChange?.('offline');
     return null;
   }
@@ -812,6 +927,7 @@ export const connectDashboardWebSocket = (onMessage, onError, onStatusChange) =>
   let reconnectTimer = null;
   let heartbeatTimer = null;
   let reconnectAttempt = 0;
+  let authRefreshAttempted = false;
 
   const clearTimers = () => {
     if (reconnectTimer) {
@@ -826,8 +942,7 @@ export const connectDashboardWebSocket = (onMessage, onError, onStatusChange) =>
 
   const scheduleReconnect = () => {
     if (isDisposed) return;
-    const latestToken = localStorage.getItem('access_token');
-    if (!latestToken) {
+    if (!inMemoryUser?.id) {
       onStatusChange?.('offline');
       return;
     }
@@ -845,14 +960,18 @@ export const connectDashboardWebSocket = (onMessage, onError, onStatusChange) =>
 
   const connect = () => {
     if (isDisposed) return;
-    const token = localStorage.getItem('access_token');
-    if (!token) {
+    if (!inMemoryUser?.id) {
       onStatusChange?.('offline');
       return;
     }
 
     clearTimers();
-    const fullWsUrl = buildWebSocketUrl('/api/v1/dashboard/ws', token);
+    if (currentWs) {
+      const prevWs = currentWs;
+      currentWs = null;
+      safeCloseWebSocket(prevWs);
+    }
+    const fullWsUrl = buildWebSocketUrl('/api/v1/dashboard/ws');
 
     try {
       onStatusChange?.('reconnecting');
@@ -871,6 +990,7 @@ export const connectDashboardWebSocket = (onMessage, onError, onStatusChange) =>
           return;
         }
         reconnectAttempt = 0;
+        authRefreshAttempted = false;
         onStatusChange?.('connected');
         heartbeatTimer = setInterval(() => {
           if (!isDisposed && currentWs === socket && socket.readyState === WebSocket.OPEN) {
@@ -917,14 +1037,22 @@ export const connectDashboardWebSocket = (onMessage, onError, onStatusChange) =>
         }
         if (isDisposed || currentWs !== socket) return;
         if (closeEvent?.code === 1008) {
+          if (shouldAttemptWsAuthRefresh(closeEvent, authRefreshAttempted)) {
+            authRefreshAttempted = true;
+            refreshAuthSessionForWebSocket().then((ok) => {
+              if (!isDisposed && ok) {
+                scheduleReconnect();
+              } else {
+                isDisposed = true;
+                onStatusChange?.('offline');
+              }
+            });
+            return;
+          }
           // Authentication / tenant policy failure — do not spin reconnect loop
           isDisposed = true;
           onStatusChange?.('offline');
-          if (
-            closeEvent?.reason &&
-            closeEvent.reason !== 'Invalid or expired token' &&
-            closeEvent.reason !== 'Invalid token claims'
-          ) {
+          if (isWsWorkspaceRevocationClose(closeEvent)) {
             notifyWorkspaceAccessRevoked({
               code: closeEvent.reason,
               message: 'Your workspace access has been suspended or revoked.',
@@ -1023,93 +1151,155 @@ export const notificationService = {
 };
 
 export const connectNotificationsWebSocket = (onMessage, onError, onStatusChange) => {
-  const token = localStorage.getItem('access_token');
-  if (!token) {
+  if (!inMemoryUser?.id) {
     if (onStatusChange) onStatusChange('closed');
     return null;
   }
 
-  const wsUrl = buildWebSocketUrl('/api/v1/notifications/ws', token);
+  const wsUrl = buildWebSocketUrl('/api/v1/notifications/ws');
 
   let isDisposed = false;
-  let ws = null;
+  let currentWs = null;
+  let reconnectTimer = null;
+  let authRefreshAttempted = false;
+
+  const clearTimer = () => {
+    if (reconnectTimer) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+  };
+
   const handleRevoked = () => {
-    isDisposed = true;
-    if (onStatusChange) onStatusChange('closed');
-    if (ws) safeCloseWebSocket(ws);
+    controller.close(1000, 'Workspace access revoked');
   };
   if (typeof window !== 'undefined') {
     window.addEventListener('workspace-access-revoked', handleRevoked);
   }
 
-  try {
-    ws = new WebSocket(wsUrl);
+  const connect = () => {
+    if (isDisposed || !inMemoryUser?.id) return;
+    clearTimer();
+    if (currentWs) {
+      const prevWs = currentWs;
+      currentWs = null;
+      safeCloseWebSocket(prevWs);
+    }
 
-    ws.onopen = () => {
-      if (isDisposed) {
+    try {
+      const socket = new WebSocket(wsUrl);
+      currentWs = socket;
+
+      socket._dispose = () => {};
+
+      socket.onopen = () => {
+        if (isDisposed || currentWs !== socket) {
+          try {
+            socket.close(1000, 'Normal component unmount');
+          } catch (_) {}
+          return;
+        }
+        authRefreshAttempted = false;
+        if (onStatusChange) onStatusChange('open');
+      };
+
+      socket.onmessage = (event) => {
+        if (isDisposed || currentWs !== socket) return;
         try {
-          ws.close(1000, 'Normal component unmount');
-        } catch (_) {}
-        return;
-      }
-      if (onStatusChange) onStatusChange('open');
-    };
+          const data = JSON.parse(event.data);
+          if (data?.event === 'workspace_access_revoked') {
+            isDisposed = true;
+            clearTimer();
+            if (onStatusChange) onStatusChange('closed');
+            safeCloseWebSocket(socket);
+            notifyWorkspaceAccessRevoked({
+              code: data?.data?.code || 'membership_suspended',
+              message: 'Your workspace access has been suspended or revoked.',
+            });
+            return;
+          }
+          if (onMessage) onMessage(data);
+        } catch (err) {
+          console.error('Notifications WS parse error:', err);
+        }
+      };
 
-    ws.onmessage = (event) => {
-      if (isDisposed) return;
-      try {
-        const data = JSON.parse(event.data);
-        if (data?.event === 'workspace_access_revoked') {
-          isDisposed = true;
-          if (onStatusChange) onStatusChange('closed');
-          safeCloseWebSocket(ws);
-          notifyWorkspaceAccessRevoked({
-            code: data?.data?.code || 'membership_suspended',
-            message: 'Your workspace access has been suspended or revoked.',
+      socket.onerror = (err) => {
+        if (isDisposed || currentWs !== socket) return;
+        if (socket.readyState === WebSocket.CLOSING || socket.readyState === WebSocket.CLOSED) return;
+        if (onStatusChange) onStatusChange('closed');
+        if (onError) onError(err);
+        else console.warn('Notifications WebSocket error:', err);
+      };
+
+      socket.onclose = (closeEvent) => {
+        if (isDisposed || currentWs !== socket) return;
+        if (onStatusChange) onStatusChange('closed');
+        if (shouldAttemptWsAuthRefresh(closeEvent, authRefreshAttempted)) {
+          authRefreshAttempted = true;
+          refreshAuthSessionForWebSocket().then((ok) => {
+            if (!isDisposed && ok) {
+              reconnectTimer = setTimeout(() => {
+                reconnectTimer = null;
+                connect();
+              }, 250);
+            } else {
+              isDisposed = true;
+            }
           });
           return;
         }
-        if (onMessage) onMessage(data);
-      } catch (err) {
-        console.error('Notifications WS parse error:', err);
-      }
-    };
-
-    ws.onerror = (err) => {
-      if (isDisposed || ws.readyState === WebSocket.CLOSING || ws.readyState === WebSocket.CLOSED) return;
+        if (closeEvent?.code === 1008) {
+          isDisposed = true;
+          if (isWsWorkspaceRevocationClose(closeEvent)) {
+            notifyWorkspaceAccessRevoked({
+              code: closeEvent.reason,
+              message: 'Your workspace access has been suspended or revoked.',
+            });
+          }
+        }
+      };
+    } catch (err) {
       if (onStatusChange) onStatusChange('closed');
+      console.warn('Notifications WebSocket unavailable:', err);
       if (onError) onError(err);
-      else console.warn('Notifications WebSocket error:', err);
-    };
+    }
+  };
 
-    ws.onclose = (closeEvent) => {
-      if (typeof window !== 'undefined') {
-        window.removeEventListener('workspace-access-revoked', handleRevoked);
-      }
-      if (isDisposed) return;
-      if (onStatusChange) onStatusChange('closed');
-      if (closeEvent?.code === 1008 && closeEvent?.reason && !closeEvent.reason.includes('token')) {
-        notifyWorkspaceAccessRevoked({
-          code: closeEvent.reason,
-          message: 'Your workspace access has been suspended or revoked.',
-        });
-      }
-    };
-
-    ws._dispose = () => {
+  const controller = {
+    get readyState() {
+      return currentWs ? currentWs.readyState : WebSocket.CLOSED;
+    },
+    close(code = 1000, reason = 'Normal component unmount') {
       isDisposed = true;
+      clearTimer();
       if (typeof window !== 'undefined') {
         window.removeEventListener('workspace-access-revoked', handleRevoked);
       }
-    };
+      if (onStatusChange) onStatusChange('closed');
+      if (currentWs) {
+        const closingWs = currentWs;
+        currentWs = null;
+        if (closingWs.readyState === WebSocket.OPEN) {
+          try {
+            closingWs.close(code, reason);
+          } catch (_) {}
+        } else {
+          safeCloseWebSocket(closingWs);
+        }
+      }
+    },
+    _dispose() {
+      isDisposed = true;
+      clearTimer();
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('workspace-access-revoked', handleRevoked);
+      }
+    },
+  };
 
-    return ws;
-  } catch (err) {
-    if (onStatusChange) onStatusChange('closed');
-    console.warn('Notifications WebSocket unavailable:', err);
-    if (onError) onError(err);
-    return null;
-  }
+  connect();
+  return controller;
 };
 
 export const supportService = {

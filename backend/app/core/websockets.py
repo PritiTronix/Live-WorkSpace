@@ -2,6 +2,7 @@ import json
 import logging
 from datetime import datetime, timezone
 from typing import Dict, Set, Optional, Tuple
+from urllib.parse import urlparse
 from fastapi import WebSocket, status
 from jose import jwt, JWTError
 from sqlalchemy import or_, select
@@ -11,6 +12,7 @@ from sqlalchemy.orm.attributes import set_committed_value
 from backend.app.core.config import settings
 from backend.app.models import Membership, Organization, User
 from backend.app.enums import PresenceStatus
+from backend.app.services.auth_sessions import is_auth_session_active
 from backend.app.services.membership_auth import normalize_org_role, resolve_user_membership_context
 
 logger = logging.getLogger(__name__)
@@ -27,6 +29,7 @@ class WorkspaceWebSocketManager:
         self._last_active_cached: Dict[str, datetime] = {}
         self._user_workspace: Dict[str, str] = {}
         self._last_revalidated: Dict[WebSocket, datetime] = {}
+        self._socket_sessions: Dict[WebSocket, Tuple[str, int, float]] = {}
 
     def set_user_status(self, user_id: str, status_val: str) -> str:
         clean = (status_val or "").strip().lower()
@@ -81,6 +84,7 @@ class WorkspaceWebSocketManager:
     def disconnect(self, websocket: WebSocket, workspace_id: str, user_id: Optional[str] = None):
         meta = self._socket_meta.pop(websocket, None)
         self._last_revalidated.pop(websocket, None)
+        self._socket_sessions.pop(websocket, None)
         ws_key = workspace_id or (meta[0] if meta else "")
 
         if ws_key and ws_key in self._active_connections:
@@ -244,6 +248,34 @@ class WorkspaceWebSocketManager:
 ws_manager = WorkspaceWebSocketManager()
 
 
+def _is_trusted_ws_origin(origin_header: Optional[str], websocket: WebSocket) -> bool:
+    if not origin_header:
+        return True
+    try:
+        parsed = urlparse(origin_header.strip())
+        origin = f"{parsed.scheme.lower()}://{parsed.netloc.lower()}" if parsed.scheme and parsed.netloc else ""
+    except Exception:
+        return False
+    if not origin:
+        return False
+
+    allowed = set()
+    for item in (settings.BACKEND_CORS_ORIGINS or []):
+        try:
+            p = urlparse(str(item).strip())
+            if p.scheme and p.netloc:
+                allowed.add(f"{p.scheme.lower()}://{p.netloc.lower()}")
+        except Exception:
+            pass
+
+    ws_url = getattr(websocket, "url", None)
+    if ws_url and getattr(ws_url, "netloc", None):
+        scheme = "https" if getattr(ws_url, "scheme", "") == "wss" else "http"
+        allowed.add(f"{scheme}://{ws_url.netloc.lower()}")
+
+    return origin in allowed
+
+
 async def authenticate_ws(
     websocket: WebSocket,
     token: Optional[str],
@@ -252,21 +284,52 @@ async def authenticate_ws(
 ) -> Optional[User]:
     """
     Cryptographically authenticates WebSocket handshake against active JWT session.
-    Verifies tenant membership if required_workspace_id is provided.
-    Rejects and closes with WS_1008_POLICY_VIOLATION on failure.
+    Validates Origin header, rejects URL query-string tokens, reads HttpOnly cookie,
+    and checks token_version, active AuthSession, and tenant membership.
     """
-    if not token or token in ("null", "undefined"):
+    query_params = getattr(websocket, "query_params", None)
+    if query_params is not None and query_params.get("token"):
+        await websocket.close(code=status.WS_1008_POLICY_VIOLATION, reason="URL token authentication is not supported")
+        return None
+
+    ws_headers = getattr(websocket, "headers", None)
+    origin_header = ws_headers.get("origin") if ws_headers is not None else None
+    if origin_header and not _is_trusted_ws_origin(origin_header, websocket):
+        await websocket.close(code=status.WS_1008_POLICY_VIOLATION, reason="Untrusted WebSocket origin")
+        return None
+
+    ws_cookies = getattr(websocket, "cookies", None)
+    cookie_token = ws_cookies.get(settings.AUTH_COOKIE_ACCESS_NAME) if ws_cookies is not None else None
+    effective_token = token if (token and token not in ("null", "undefined")) else cookie_token
+
+    if not effective_token or effective_token in ("null", "undefined"):
         await websocket.close(code=status.WS_1008_POLICY_VIOLATION, reason="Missing authentication token")
         return None
 
     try:
-        payload = jwt.decode(token, settings.JWT_SECRET, algorithms=[settings.ALGORITHM])
-        user_id: str = payload.get("sub")
+        payload = jwt.decode(
+            effective_token,
+            settings.JWT_SECRET,
+            algorithms=[settings.ALGORITHM],
+            options={"require_exp": True},
+        )
+        user_id: Optional[str] = payload.get("sub")
         token_type: str = payload.get("type", "access")
-        if not user_id or token_type != "access":
+        session_id: Optional[str] = payload.get("sid")
+        token_tv = payload.get("tv")
+        exp_claim = payload.get("exp")
+        if (
+            not user_id
+            or token_type != "access"
+            or not session_id
+            or token_tv is None
+            or exp_claim is None
+        ):
             await websocket.close(code=status.WS_1008_POLICY_VIOLATION, reason="Invalid token claims")
             return None
-    except JWTError:
+        parsed_tv = int(token_tv)
+        parsed_exp = float(exp_claim)
+    except (JWTError, TypeError, ValueError):
         await websocket.close(code=status.WS_1008_POLICY_VIOLATION, reason="Invalid or expired token")
         return None
 
@@ -279,6 +342,16 @@ async def authenticate_ws(
     if not user or not user.is_active:
         await websocket.close(code=status.WS_1008_POLICY_VIOLATION, reason="User account invalid or inactive")
         return None
+
+    current_tv = int(getattr(user, "token_version", 0) or 0)
+    if parsed_tv != current_tv:
+        await websocket.close(code=status.WS_1008_POLICY_VIOLATION, reason="Session invalidated")
+        return None
+
+    if not await is_auth_session_active(db, str(session_id), user.id):
+        await websocket.close(code=status.WS_1008_POLICY_VIOLATION, reason="Session expired or revoked")
+        return None
+    ws_manager._socket_sessions[websocket] = (str(session_id), current_tv, parsed_exp)
 
     target_org_id: Optional[str] = None
     if required_workspace_id:
@@ -331,6 +404,24 @@ async def revalidate_ws_membership(
     membership suspensions or removals also terminate open connections without per-message DB hits.
     """
     now = datetime.now(timezone.utc)
+    sock_sess = ws_manager._socket_sessions.get(websocket)
+    if not sock_sess:
+        try:
+            await websocket.close(code=status.WS_1008_POLICY_VIOLATION, reason="Invalid token claims")
+        except Exception:
+            pass
+        ws_manager.disconnect(websocket, workspace_id, user_id=user_id)
+        return False
+
+    sid, bound_tv, exp_ts = sock_sess
+    if now.timestamp() >= float(exp_ts):
+        try:
+            await websocket.close(code=status.WS_1008_POLICY_VIOLATION, reason="Invalid or expired token")
+        except Exception:
+            pass
+        ws_manager.disconnect(websocket, workspace_id, user_id=user_id)
+        return False
+
     last_check = ws_manager._last_revalidated.get(websocket)
     if last_check and (now - last_check).total_seconds() < min_interval_seconds:
         return True
@@ -342,6 +433,14 @@ async def revalidate_ws_membership(
         .where(User.id == user_id)
     )
     user = res.unique().scalars().first()
+    if not user or int(getattr(user, "token_version", 0) or 0) != bound_tv or not await is_auth_session_active(db, sid, user_id):
+        try:
+            await websocket.close(code=status.WS_1008_POLICY_VIOLATION, reason="Session expired or revoked")
+        except Exception:
+            pass
+        ws_manager.disconnect(websocket, workspace_id, user_id=user_id)
+        return False
+
     auth_ctx = await resolve_user_membership_context(
         user,
         db=db,

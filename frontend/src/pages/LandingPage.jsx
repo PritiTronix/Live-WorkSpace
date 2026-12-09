@@ -3,26 +3,6 @@ import { Link } from 'react-router-dom';
 import { authService, resolveApiUrl } from '../services/api';
 
 /**
- * Checks whether an access token exists and is not expired.
- */
-const isTokenValid = (token) => {
-  if (!token || typeof token !== 'string') return false;
-  const parts = token.split('.');
-  if (parts.length !== 3) return false;
-
-  try {
-    const payloadJson = atob(parts[1].replace(/-/g, '+').replace(/_/g, '/'));
-    const payload = JSON.parse(payloadJson);
-    if (payload.exp && Date.now() >= payload.exp * 1000) {
-      return false;
-    }
-    return true;
-  } catch {
-    return false;
-  }
-};
-
-/**
  * Calculates display initials from user profile or email.
  */
 const getUserInitials = (user) => {
@@ -153,22 +133,23 @@ export const LandingPage = () => {
     return () => clearInterval(timer);
   }, []);
 
-  // Determine auth status and fetch user details for avatar/initials
+  // Determine auth status via HttpOnly cookie session without localStorage tokens
   useEffect(() => {
-    const token = localStorage.getItem('access_token');
-    const valid = isTokenValid(token);
-    setIsLoggedIn(valid);
-    if (valid) {
-      const syncUser = authService.getCurrentUserSync();
-      if (syncUser && (syncUser.full_name || syncUser.email || syncUser.avatar_url)) {
-        setCurrentUser(syncUser);
+    let active = true;
+    authService.getMe({ silent: true }).then((userData) => {
+      if (!active) return;
+      if (userData?.id) {
+        setIsLoggedIn(true);
+        setCurrentUser(userData);
+      } else {
+        setIsLoggedIn(false);
       }
-      authService.getCurrentUser().then((userData) => {
-        if (userData && (userData.full_name || userData.email || userData.avatar_url)) {
-          setCurrentUser(userData);
-        }
-      }).catch(() => {});
-    }
+    }).catch(() => {
+      if (active) setIsLoggedIn(false);
+    });
+    return () => {
+      active = false;
+    };
   }, []);
 
   // Scroll to hash section on initial page load if hash exists

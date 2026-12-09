@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { X, BadgeCheck, Upload, Trash2, Lock, Shield, User, Phone, MessageSquare, Briefcase, AlertCircle, RefreshCw } from 'lucide-react';
+import { authService } from '../../../services/api';
 import { settingsService } from '../../../services/settingsService';
 import { resolveApiUrl } from '../../../utils/apiUrl';
 
@@ -213,13 +214,7 @@ export const EditProfileModal = ({ isOpen, onClose, user, onProfileUpdated }) =>
         updated.avatar_url = finalAvatarUrl;
       }
 
-      // Sync updated user to localStorage and dispatch events for immediate reactivity
-      try {
-        localStorage.setItem('user', JSON.stringify(updated));
-      } catch (e) {
-        console.warn('Could not cache user to localStorage', e);
-      }
-
+      authService.setCurrentUserCache(updated);
       window.dispatchEvent(new CustomEvent('user-profile-updated', { detail: updated }));
       window.dispatchEvent(new CustomEvent('auth-user-updated', { detail: updated }));
 

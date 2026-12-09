@@ -1852,13 +1852,12 @@ async def get_task_activity(
 async def tasks_ws(
     websocket: WebSocket,
     workspace_id: Optional[str] = None,
-    token: Optional[str] = Query(None),
     db: AsyncSession = Depends(get_db),
 ):
     """
     Authenticated real-time task event stream scoped to user's organization workspace.
     """
-    user = await authenticate_ws(websocket, token, db, required_workspace_id=workspace_id)
+    user = await authenticate_ws(websocket, None, db, required_workspace_id=workspace_id)
     if not user:
         return
 

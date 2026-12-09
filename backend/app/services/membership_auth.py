@@ -15,6 +15,7 @@ from sqlalchemy import func, inspect as sa_inspect, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import joinedload
 
+from backend.app.core.config import settings
 from backend.app.models import Membership, User, UserInvitation
 
 ORG_ROLE_ALIASES: Dict[str, str] = {
@@ -239,14 +240,22 @@ async def resolve_user_membership_context(
                         active_organizations=active_orgs_summary,
                         membership_status="pending",
                     )
+            if getattr(settings, "LEGACY_MEMBERSHIP_FALLBACK_ENABLED", False):
+                return MembershipAuthResult(
+                    authorized=True,
+                    organization_id=target_org_id,
+                    role=normalize_org_role(user.role),
+                    used_legacy_fallback=True,
+                    active_memberships=active_memberships,
+                    active_organizations=active_orgs_summary,
+                    membership_status="legacy",
+                )
             return MembershipAuthResult(
-                authorized=True,
-                organization_id=target_org_id,
-                role=normalize_org_role(user.role),
-                used_legacy_fallback=True,
+                authorized=False,
+                reason_code="organization_required",
+                reason_message="Active organization membership record is required.",
                 active_memberships=active_memberships,
                 active_organizations=active_orgs_summary,
-                membership_status="legacy",
             )
 
         return MembershipAuthResult(
@@ -306,14 +315,22 @@ async def resolve_user_membership_context(
                     membership_status="pending",
                 )
 
+        if getattr(settings, "LEGACY_MEMBERSHIP_FALLBACK_ENABLED", False):
+            return MembershipAuthResult(
+                authorized=True,
+                organization_id=selected_org_id,
+                role=normalize_org_role(user.role),
+                used_legacy_fallback=True,
+                active_memberships=active_memberships,
+                active_organizations=active_orgs_summary,
+                membership_status="legacy",
+            )
         return MembershipAuthResult(
-            authorized=True,
-            organization_id=selected_org_id,
-            role=normalize_org_role(user.role),
-            used_legacy_fallback=True,
+            authorized=False,
+            reason_code="organization_required",
+            reason_message="Active organization membership record is required.",
             active_memberships=active_memberships,
             active_organizations=active_orgs_summary,
-            membership_status="legacy",
         )
 
     # No selected user.organization_id: pick first active membership if any exist
@@ -361,7 +378,7 @@ def get_authorized_org_ids_sync(user: User) -> Set[str]:
             for m in memberships
             if (m.status or "").strip().lower() == "active"
         }
-    if user.organization_id:
+    if user.organization_id and getattr(settings, "LEGACY_MEMBERSHIP_FALLBACK_ENABLED", False):
         return {user.organization_id}
     return set()
 
@@ -381,7 +398,7 @@ def get_user_org_role_sync(user: User, organization_id: str) -> str:
             return ""
         # User has explicit memberships in other orgs, none here
         return ""
-    if user.organization_id == organization_id:
+    if user.organization_id == organization_id and getattr(settings, "LEGACY_MEMBERSHIP_FALLBACK_ENABLED", False):
         return normalize_org_role(user.role)
     return ""
 

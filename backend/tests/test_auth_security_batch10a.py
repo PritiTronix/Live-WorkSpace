@@ -38,7 +38,7 @@ from backend.app.middleware.rate_limiter import (
     login_attempt_throttle,
 )
 from backend.app.middleware.security_headers import SecurityHeadersMiddleware
-from backend.app.models import Membership, Organization, User
+from backend.app.models import AuthSession, Membership, Organization, User
 from backend.app.routes import users as users_route
 from backend.app.utils.address_builder import generate_avatar_signed_url, verify_avatar_signature
 
@@ -276,11 +276,13 @@ async def test_registration_prevents_org_takeover_and_rolls_back_conflicts(sec10
             json={"email": "founder@newco.io", "password": "StrongPass123!"},
         )
         assert login_res.status_code == 200
-        founder_token = login_res.json()["access_token"]
+        assert "access_token" not in login_res.json()
+        csrf_tok = login_res.cookies.get("lw_csrf_token")
+        assert csrf_tok
 
         org_res = await client.post(
             "/api/v1/organizations",
-            headers={"Authorization": f"Bearer {founder_token}"},
+            headers={"X-CSRF-Token": csrf_tok},
             json={"name": "NewCo Systems", "industry": "software"},
         )
         assert org_res.status_code == 201, org_res.text
@@ -573,7 +575,24 @@ async def test_security_headers_hsts_and_websocket_orm_context(sec10a_env, monke
         assert ws_bad.closed is True
 
         ws_ok = FakeWebSocket()
-        stale_role_token = create_access_token("u_member_a", role="owner", org_id="org_b")
+        now = datetime.now(timezone.utc)
+        db.add(
+            AuthSession(
+                id="sess_10a_ws",
+                user_id="u_member_a",
+                created_at=now,
+                last_used_at=now,
+                expires_at=now + timedelta(days=1),
+            )
+        )
+        await db.commit()
+        stale_role_token = create_access_token(
+            "u_member_a",
+            role="owner",
+            org_id="org_b",
+            session_id="sess_10a_ws",
+            token_version=0,
+        )
         authed_user = await authenticate_ws(ws_ok, stale_role_token, db, required_workspace_id="org_a")
         assert authed_user is not None
         assert authed_user.organization_id == "org_a"

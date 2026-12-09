@@ -5,6 +5,7 @@ strictly scoped to current user and tenant organization.
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 from datetime import datetime, timezone
@@ -745,14 +746,13 @@ async def mark_all_notifications_read(
 async def notifications_ws(
     websocket: WebSocket,
     workspace_id: Optional[str] = None,
-    token: Optional[str] = Query(None),
     db: AsyncSession = Depends(get_db),
 ):
     """
     Authenticated WebSocket endpoint for real-time notification events.
     Strictly isolated per-user connection.
     """
-    user = await authenticate_ws(websocket, token, db, required_workspace_id=workspace_id)
+    user = await authenticate_ws(websocket, None, db, required_workspace_id=workspace_id)
     if not user:
         return
 
@@ -776,7 +776,16 @@ async def notifications_ws(
 
     try:
         while True:
-            raw_data = await websocket.receive_text()
+            try:
+                raw_data = await asyncio.wait_for(websocket.receive_text(), timeout=45.0)
+            except asyncio.TimeoutError:
+                if not await revalidate_ws_membership(
+                    websocket, user.id, user_org_id, db, min_interval_seconds=45
+                ):
+                    break
+                continue
+            if not await revalidate_ws_membership(websocket, user.id, user_org_id, db):
+                break
             now = datetime.now(timezone.utc)
             ws_manager.touch_user_activity(user.id, now)
 

@@ -16,6 +16,7 @@ from backend.app.middleware import (
     RateLimitMiddleware,
     DevQueryLoggingMiddleware,
     CatchAllErrorMiddleware,
+    CSRFMiddleware,
 )
 
 logger = logging.getLogger(__name__)
@@ -39,6 +40,9 @@ def create_application() -> FastAPI:
         lifespan=lifespan,
     )
 
+    # CSRF double-submit & trusted origin middleware (inside CORS)
+    application.add_middleware(CSRFMiddleware)
+
     # CORS Configuration
     if settings.BACKEND_CORS_ORIGINS:
         application.add_middleware(
@@ -47,6 +51,7 @@ def create_application() -> FastAPI:
             allow_credentials=True,
             allow_methods=["*"],
             allow_headers=["*"],
+            expose_headers=["X-CSRF-Token"],
         )
 
     # Catch-all Error Handling Middleware (inside CORS middleware)

@@ -10,6 +10,7 @@ from backend.app.core.config import settings
 from backend.app.database import get_db
 from backend.app.models import User, Membership
 from backend.app.core.websockets import ws_manager
+from backend.app.services.auth_sessions import is_auth_session_active
 from backend.app.services.membership_auth import normalize_org_role, resolve_user_membership_context
 
 oauth2_scheme = OAuth2PasswordBearer(
@@ -53,12 +54,14 @@ def is_onboarding_or_profile_path(path: str, method: str) -> bool:
     if method == "POST" and clean_path == f"{api_prefix}/organizations":
         return True
 
-    # Onboarding: join endpoints
+    # Onboarding: join endpoints & invitation acceptance
     if clean_path == f"{api_prefix}/organizations/join" or clean_path.startswith(f"{api_prefix}/organizations/join/"):
         return True
     if clean_path.startswith(f"{api_prefix}/organizations/join-requests/mine"):
         return True
     if clean_path.endswith("/cancel") and f"{api_prefix}/organizations/join-requests/" in clean_path:
+        return True
+    if method == "POST" and clean_path == f"{api_prefix}/users/invitations/accept":
         return True
 
     return False
@@ -71,9 +74,9 @@ async def get_current_active_user(
 ) -> User:
     """
     Authoritative authentication dependency.
-    Validates JWT token signature, expiration, and algorithm.
-    Fetches the active user from database without insecure fallbacks.
-    Dynamically enforces organization membership for organization-scoped endpoints.
+    Reads access JWT from Authorization Bearer header or HttpOnly cookie.
+    Validates JWT signature, expiration, access purpose, token_version, active AuthSession (if sid present),
+    user active status, and active organization membership.
     """
     credentials_exception = HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
@@ -81,11 +84,16 @@ async def get_current_active_user(
         headers={"WWW-Authenticate": "Bearer"},
     )
 
-    if not token or token in ("null", "undefined"):
+    cookie_token = None
+    if request is not None:
+        cookie_token = request.cookies.get(settings.AUTH_COOKIE_ACCESS_NAME)
+
+    effective_token = token if (token and token not in ("null", "undefined")) else cookie_token
+    if not effective_token or effective_token in ("null", "undefined"):
         raise credentials_exception
 
     try:
-        payload = jwt.decode(token, settings.JWT_SECRET, algorithms=[settings.ALGORITHM])
+        payload = jwt.decode(effective_token, settings.JWT_SECRET, algorithms=[settings.ALGORITHM])
         user_id: str = payload.get("sub")
         token_type: str = payload.get("type", "access")
         if user_id is None or token_type != "access":
@@ -105,6 +113,19 @@ async def get_current_active_user(
 
     if not user:
         raise credentials_exception
+
+    # Verify token_version (tv) for global password-change / logout-all invalidation
+    token_tv = payload.get("tv")
+    if token_tv is not None and int(token_tv) != int(getattr(user, "token_version", 0) or 0):
+        raise credentials_exception
+
+    # Verify persistent AuthSession status when session ID (sid) is bound to the token
+    session_id = payload.get("sid")
+    if session_id:
+        if not await is_auth_session_active(db, str(session_id), user.id):
+            raise credentials_exception
+        if request is not None:
+            request.state.auth_session_id = str(session_id)
 
     if not user.is_active:
         raise HTTPException(
