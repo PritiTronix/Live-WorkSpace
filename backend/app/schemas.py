@@ -8,6 +8,7 @@ from pydantic import (
 )
 from backend.app.core.security import validate_password_strength
 from backend.app.utils.address_builder import build_public_url
+from backend.app.utils.email_validation import OptionalValidatedEmailStr, ValidatedEmailStr
 from backend.app.utils.user_prefs import extract_user_bio, extract_user_appearance
 
 
@@ -57,7 +58,7 @@ class UserUpdateRole(BaseSchema):
 
 
 class UserCreate(BaseSchema):
-    email: EmailStr
+    email: ValidatedEmailStr
     password: str
     full_name: str
     display_name: Optional[str] = None
@@ -288,7 +289,7 @@ class UserChangePassword(BaseSchema):
 
 
 class UserInviteRequest(BaseSchema):
-    email: EmailStr
+    email: ValidatedEmailStr
     role: str = "member"
     project_id: Optional[str] = None
     note: Optional[str] = None
@@ -475,7 +476,7 @@ class ProjectMemberBase(BaseSchema):
 
 class ProjectMemberCreate(BaseSchema):
     user_id: Optional[str] = None
-    email: Optional[EmailStr] = None
+    email: OptionalValidatedEmailStr = None
     role: str = "developer"
     access_scope: Optional[str] = "Full Repository Write Access"
 
@@ -499,7 +500,7 @@ class ProjectInvitationBase(BaseSchema):
 
 
 class ProjectInvitationCreate(ProjectInvitationBase):
-    pass
+    email: ValidatedEmailStr
 
 
 class ProjectInvitationRead(ProjectInvitationBase):

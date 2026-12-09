@@ -42,6 +42,7 @@ from backend.app.utils.address_builder import (
     build_public_url,
     generate_org_logo_signed_url,
 )
+from backend.app.utils.email_validation import normalize_email_for_lookup
 from backend.app.utils.image_validation import validate_image_signature
 from backend.app.utils.user_prefs import (
     extract_user_bio,
@@ -730,9 +731,9 @@ async def invite_member(
             detail="Only workspace owners can invite members with the Owner role.",
         )
 
-    email_clean = str(payload.email).lower().strip()
+    email_clean = normalize_email_for_lookup(str(payload.email))
     u_res = await db.execute(
-        select(User).where(User.email == email_clean, User.organization_id == org_id)
+        select(User).where(func.lower(User.email) == email_clean, User.organization_id == org_id)
     )
     existing_user = u_res.scalars().first()
 

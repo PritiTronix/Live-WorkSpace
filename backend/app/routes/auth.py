@@ -5,7 +5,7 @@ from datetime import datetime, timezone
 from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, status, Request
 from pydantic import BaseModel, EmailStr, Field, field_validator
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from jose import jwt, JWTError
 
@@ -20,6 +20,7 @@ from backend.app.schemas import (
 )
 from backend.app.services.membership_auth import resolve_user_membership_context
 from backend.app.utils.address_builder import generate_org_logo_signed_url
+from backend.app.utils.email_validation import TrimmedEmailStr, normalize_email_for_lookup
 from backend.app.utils.user_prefs import extract_user_bio, extract_user_appearance
 from sqlalchemy import inspect as sa_inspect
 from sqlalchemy.orm import selectinload, joinedload 
@@ -42,7 +43,7 @@ router = APIRouter()
 
 
 class LoginRequest(BaseModel):
-    email: EmailStr
+    email: TrimmedEmailStr
     password: str
 
 
@@ -133,7 +134,10 @@ async def build_user_auth_response(user: User, db: AsyncSession) -> UserRead:
 @router.post("/register", response_model=UserRead, status_code=status.HTTP_201_CREATED)
 async def register(user_in: UserCreate, db: AsyncSession = Depends(get_db)):
     """Register a new user account with hashed password. User has organization_required until onboarding."""
-    existing_user_res = await db.execute(select(User).where(User.email == user_in.email.lower().strip()))
+    normalized_email = normalize_email_for_lookup(user_in.email)
+    existing_user_res = await db.execute(
+        select(User).where(func.lower(User.email) == normalized_email)
+    )
     if existing_user_res.scalars().first():
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -165,7 +169,7 @@ async def register(user_in: UserCreate, db: AsyncSession = Depends(get_db)):
 
     new_user = User(
         id=f"usr_{uuid.uuid4().hex[:8]}",
-        email=user_in.email.lower().strip(),
+        email=normalized_email,
         hashed_password=get_password_hash(user_in.password),
         full_name=user_in.full_name.strip(),
         role=role,
@@ -200,10 +204,11 @@ async def register(user_in: UserCreate, db: AsyncSession = Depends(get_db)):
 @router.post("/login", response_model=LoginResponse)
 async def login(login_data: LoginRequest, db: AsyncSession = Depends(get_db)):
     """Authenticate with email and password to retrieve a secure JWT access token."""
+    normalized_email = normalize_email_for_lookup(str(login_data.email))
     res = await db.execute(
         select(User)
         .options(joinedload(User.organization), joinedload(User.memberships).joinedload(Membership.organization))
-        .where(User.email == login_data.email.lower().strip())
+        .where(func.lower(User.email) == normalized_email)
     )
     user = res.unique().scalars().first()
 
@@ -392,7 +397,7 @@ async def complete_onboarding(
         user=await build_user_auth_response(current_user, db),
     )
 class ForgotPasswordRequest(BaseModel):
-    email: EmailStr
+    email: TrimmedEmailStr
 
 
 class ResetPasswordRequest(BaseModel):
@@ -413,7 +418,8 @@ class VerifyEmailRequest(BaseModel):
 @router.post("/forgot-password")
 async def forgot_password(payload: ForgotPasswordRequest, db: AsyncSession = Depends(get_db)):
     """Request password reset link. Returns a uniform response preventing user enumeration."""
-    res = await db.execute(select(User).where(User.email == payload.email.lower().strip()))
+    normalized_email = normalize_email_for_lookup(str(payload.email))
+    res = await db.execute(select(User).where(func.lower(User.email) == normalized_email))
     user = res.scalars().first()
     reset_token = None
     if user and user.is_active:

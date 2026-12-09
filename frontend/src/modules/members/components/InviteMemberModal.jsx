@@ -6,6 +6,12 @@ import { projectsService } from '../../../services/projectsService';
 import { authService, getApiErrorMessage } from '../../../services/api';
 import { lockScroll, unlockScroll } from '../../../utils/scrollLock';
 import { getInvitableOrgRoles } from '../../roles-permissions/constants/roleDefinitions';
+import EmailTypoSuggestion from '../../../components/common/EmailTypoSuggestion';
+import {
+  getEmailTypoSuggestion,
+  normalizeEmail,
+  validateEmail,
+} from '../../../utils/emailValidation';
 
 export const InviteMemberModal = ({ isOpen, onClose, onMemberInvited }) => {
   const triggerRef = useRef(null);
@@ -79,7 +85,12 @@ export const InviteMemberModal = ({ isOpen, onClose, onMemberInvited }) => {
 
   if (!isOpen || typeof document === 'undefined') return null;
 
-  const isValidEmail = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
+  const emailCheck = validateEmail(email, {
+    requiredMessage: 'Please enter an email address.',
+    invalidMessage: 'Please provide a valid email address.',
+  });
+  const isValidEmail = emailCheck.valid;
+  const emailTypoSuggestion = getEmailTypoSuggestion(email);
 
   const toggleProject = (projectId) => {
     setSelectedProjects((prev) =>
@@ -91,8 +102,8 @@ export const InviteMemberModal = ({ isOpen, onClose, onMemberInvited }) => {
 
   const handleSubmit = async (e) => {
     e.preventDefault();
-    if (!email || !isValidEmail) {
-      setError('Please provide a valid work email address.');
+    if (!emailCheck.valid) {
+      setError(emailCheck.error || 'Please provide a valid email address.');
       return;
     }
 
@@ -100,7 +111,7 @@ export const InviteMemberModal = ({ isOpen, onClose, onMemberInvited }) => {
       setSaving(true);
       setError(null);
       const payload = {
-        email: email.trim().toLowerCase(),
+        email: normalizeEmail(email),
         role: role.toLowerCase(),
         project_id: selectedProjects[0] || null,
         note: note.trim() || null,
@@ -168,13 +179,13 @@ export const InviteMemberModal = ({ isOpen, onClose, onMemberInvited }) => {
               </div>
             )}
 
-            {/* Work Email Address */}
+            {/* Email Address */}
             <div className="flex flex-col gap-1.5">
               <div className="flex items-center justify-between">
                 <label className="text-xs font-bold text-[#141529] dark:text-white">
-                  Work Email Address
+                  Email Address
                 </label>
-                <span className="text-[11px] text-[#9C9CA9]">Domain policy enforced</span>
+                <span className="text-[11px] text-[#9C9CA9]">Any valid public or corporate domain</span>
               </div>
               <div className="relative flex items-center">
                 <Mail className="absolute left-3 w-4 h-4 text-[#9C9CA9]" />
@@ -183,18 +194,28 @@ export const InviteMemberModal = ({ isOpen, onClose, onMemberInvited }) => {
                   required
                   placeholder="colleague@company.com"
                   value={email}
-                  onChange={(e) => setEmail(e.target.value)}
+                  onChange={(e) => {
+                    setEmail(e.target.value);
+                    if (error) setError(null);
+                  }}
                   className="w-full h-10 pl-9 pr-24 rounded-lg bg-white dark:bg-[#141529] border border-[#E5E5EF] dark:border-[#2e2f41] text-[#141529] dark:text-white text-sm focus:outline-none focus:ring-2 focus:ring-[#6040F0]/30 shadow-xs"
                 />
                 {isValidEmail && (
                   <span className="absolute right-2 px-2 py-0.5 rounded bg-[#28C078]/10 text-[#28C078] text-[11px] font-bold">
-                    Verified
+                    Valid format
                   </span>
                 )}
               </div>
+              <EmailTypoSuggestion
+                suggestion={emailTypoSuggestion}
+                onAccept={(suggested) => {
+                  setEmail(suggested);
+                  if (error) setError(null);
+                }}
+              />
               <div className="flex items-center gap-1.5 text-[#9C9CA9] text-[11px] mt-0.5">
                 <Shield className="w-3.5 h-3.5" />
-                <span>Permitted: <code className="text-[#6040F0] font-semibold">organization domain</code> or <code className="text-[#6040F0] font-semibold">@company.com</code></span>
+                <span>Supports public email providers, corporate domains, and custom domains.</span>
               </div>
             </div>
 

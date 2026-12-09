@@ -8,6 +8,7 @@ import AuthBrandShowcase from '../components/AuthBrandShowcase';
 import SocialAuthButtons from '../components/SocialAuthButtons';
 import AppLogo from '../components/AppLogo';
 import { AUTH_TEXT, AUTH_FEATURES } from '../constants/authConstants';
+import { normalizeEmail, validateEmail } from '../../../utils/emailValidation';
 
 /**
  * Screen: Live Workspace - Login (Redesign)
@@ -57,10 +58,19 @@ export const LoginPage = () => {
       return;
     }
 
+    const emailCheck = validateEmail(email, {
+      invalidMessage: AUTH_TEXT.emailInvalidError,
+      allowSingleCharTld: true,
+    });
+    if (!emailCheck.valid) {
+      setErrorMessage(emailCheck.error);
+      return;
+    }
+
     setIsLoading(true);
     try {
       await authService.login({
-        email: email.trim().toLowerCase(),
+        email: normalizeEmail(email),
         password: password,
       });
       const refreshedUser = await refreshUser({ force: true });

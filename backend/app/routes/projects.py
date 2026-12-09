@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from backend.app.database import get_db
 from backend.app.dependencies import get_current_active_user, get_current_user_id, require_roles
 from backend.app.core.websockets import ws_manager
+from backend.app.utils.email_validation import normalize_email_for_lookup
 from backend.app.services.membership_auth import (
     get_user_org_role_sync,
     normalize_org_role,
@@ -1316,9 +1317,10 @@ async def add_project_member(
         if not target_user:
             raise HTTPException(status_code=404, detail="User not found in organization")
     elif member_in.email:
+        email_clean = normalize_email_for_lookup(str(member_in.email))
         u_res = await db.execute(
             select(User).where(
-                User.email == str(member_in.email).lower(),
+                func.lower(User.email) == email_clean,
                 User.organization_id == current_user.organization_id
             )
         )
@@ -1362,9 +1364,10 @@ async def add_project_member(
         return ProjectMemberRead.model_validate(res.scalars().first())
 
     elif member_in.email:
+        email_clean = normalize_email_for_lookup(str(member_in.email))
         inv = ProjectInvitation(
             project_id=project_id,
-            email=str(member_in.email).lower(),
+            email=email_clean,
             role=normalized_role,
             invited_by_id=current_user.id,
             status="pending",

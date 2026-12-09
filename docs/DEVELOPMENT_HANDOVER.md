@@ -1,0 +1,98 @@
+# Link-Workspace — Development Handover & Synchronized Context
+
+**Branch:** `feature/phase1-remaining-development` (synchronized from `main`)  
+**Database:** Shared Neon PostgreSQL (`alembic` current/head: `025_sla_lifecycle_columns`)  
+**Collaboration:** Preserve both Ashlesha's and Priti's existing implementations; Bhavesh manages `main`, production deployment, and Git operations.
+
+---
+
+## 1. Universal Production & Development Rules
+
+### Real Data Only
+- No mock, demo, synthetic, or hardcoded business data (no hardcoded organization, user, project IDs, or fallback identities).
+- No fabricated dashboard metrics, analytics, notifications, users, tasks, or tickets.
+- No fake success messages or silent fallbacks to empty collections/zero metrics on API failure.
+- All business data must originate from authorized backend APIs and persisted database records.
+- Implement honest loading, empty, error, and permission-denied states.
+- Do not store authentication tokens in `localStorage`.
+- Isolated automated test fixtures are permitted; never write development/test data into the shared Neon database.
+
+### Database & Migration Safety
+- **Current verified revision:** `025_sla_lifecycle_columns` (preserves both historical `022` branches, merge revision `023`, `024` RCA versioning, and `025` SLA lifecycle structures).
+- Do **not** modify historical migrations, create/apply migrations, or run reset/drop/truncate commands without explicit approval.
+- Do **not** modify `.env` files, expose credentials/secrets, or silently change schema.
+- Propose any required schema change and migration explicitly before implementation.
+
+### Stitch Design Synchronization
+- Authoritative Stitch Project ID: `4257352372154122372` (*Remix of Duplicate of Live Workspace SaaS Design System*; `15420643849176616123` is stale).
+- Prefer local references (`STITCH_SCREEN_INVENTORY.md`, `DESIGN_SYSTEM.md`, `docs/stitch_screens/README.md`, and downloaded HTML/PNG assets) without re-fetching all screens.
+- Preserve visual consistency without adding mock business data to match screenshots.
+
+### Workflow & Testing Discipline
+- Treat the latest merged repository as the source of truth; do not repeat completed batches.
+- Run only relevant isolated automated tests after each batch.
+- Do not automatically execute build, lint, `git commit`, `git push`, deployment, or migration commands.
+- Do not claim browser, PostgreSQL concurrency, distributed WebSocket, or production integration testing has passed unless actually executed.
+
+---
+
+## 2. Current Implementation Status
+
+### Existing Module Improvements (Merged)
+- Unified Create Task flow across Dashboard and Project Board with project preselection.
+- Dashboard metrics wired to backend data (synthetic zero fallbacks removed).
+- Improved auth initialization, WebSocket reconnection, and real-time sync.
+- Ticket details wired to project, SLA, and RCA data; Discussions wired to backend reactions, attachments, and notifications.
+- Manager/Team Lead ticket verification/closure permissions, reporter-based creator governance, and manual ticket handover with context/history.
+
+### Completed Batches (Phase 1, Batches 1–8)
+- **Batch 1 — Workspace Settings, RBAC & Membership Security:** Org settings/branding/logo, timezones/schedules/holidays, Roles & Permissions Matrix (`Owner`, `Admin`, `Manager`, `Lead`, `Member`, `Viewer` separate from project roles), membership-based auth, session revalidation & org switching, restricted project enforcement, and audit logging. *(Known remaining gap: legacy membership fallback and invitation lifecycle deferred to Batch 10.)*
+- **Batch 2 — RCA Management:** Eligible-ticket RCA creation, duplicate prevention, Five Whys & preventative actions, lifecycle `Draft -> Under Review -> Approved -> Closed`, mandatory feedback on return to Draft, immutable persistent version history, and ticket closure prerequisites.
+- **Batch 3 — SLA Management:** Response/resolution SLA deadlines, severity-based & project/workspace policies with inheritance, business hours & 24x7 schedules, timezone/holiday awareness, pause-on-hold, policy snapshots & persistent lifecycle columns, warning/urgent/breached states, CSV export, deduplicated alerts, and manual/CLI SLA evaluation. Reassignment, severity changes, and passing preserve existing SLA cycles. *(Automatic background SLA evaluation deferred to Batch 12.)*
+- **Batch 4 — Project Timeline & File Management:** Real timeline Gantt/List views (Day/Week/Month, filters, tasks/tickets/milestones, honest missing-date states), Project & Central Files, upload/download, external links, previews (image/PDF/text), metadata editing, pinning, real storage stats, restricted access, and authorized deletion. *(Local file storage remains active until cloud object storage is approved.)*
+- **Batch 5 — Ticket Action Modals & Lifecycle:** Unified Edit Ticket, Change Status, Change Severity, Reassign Ticket, separate Pass Ticket workflow, eligible employee selection, mandatory reasons/handover messages, duplicate-submission prevention, activity/audit history, creator governance, and SLA preservation.
+- **Batch 6 — Profile & Appearance:** Profile completion onboarding & calculation, profile photo management, identity fields, personal theme/sidebar/density/high-contrast preferences, and separate workspace appearance defaults.
+- **Batch 7 — Shared UI States:** Centralized `ToastProvider`, queue/deduplication, shared empty/loading/error/permission-denied states, permission-aware actions, and removal of fake integration success messages.
+- **Batch 8 — Global Mandatory Ticket Acknowledgment:**
+  - Frontend: `MandatoryActionProvider` (`frontend/src/context/MandatoryActionContext.jsx`) mounted in `DashboardLayout.jsx`, enforcing blocking queued acknowledgment across workspace pages with Sign Out preserved, WebSocket + polling + cross-tab sync (`mandatory_ack_sync` / `mandatory-ack-revalidate`), and Blocking Verification Required fallback. No Decline/Raise Concern action in the mandatory popup.
+  - Backend: `GET /api/v1/tickets/pending-acknowledgments` (`backend/app/routes/tickets.py`) and centralized enforcement in `backend/app/services/ticket_ack.py` (`ensure_ticket_acknowledged_for_mutation`, `compute_ticket_assignment_key`), returning HTTP `409` (`TICKET_ACKNOWLEDGMENT_REQUIRED`) for protected ticket and RCA mutations by pending assignees while preserving authorized governance over other users' tickets.
+
+*Note: Comprehensive browser-level manual testing across merged batches remains pending until after Batch 14.*
+
+- **Batch 9 — Email Validation & Authentication Security Audit (Completed):**
+  - **Backend Email Validation & Normalization:** Added `backend/app/utils/email_validation.py` (`ValidatedEmailStr`, `OptionalValidatedEmailStr`, `TrimmedEmailStr`, `normalize_email_for_lookup`, `suggest_email_domain_typo`) using `email-validator` (`check_deliverability=False`, TLD >= 2 chars / valid punycode, leading/trailing whitespace trimming, lowercase normalization preserving `+tag` and local-part dots). Applied across `schemas.py`, `auth.py`, `users.py`, and `projects.py` with `func.lower(User.email)` lookups for legacy compatibility.
+  - **Frontend Email Validation & Typo Suggestions:** Added `frontend/src/utils/emailValidation.js` and `EmailTypoSuggestion.jsx` across `RegisterPage.jsx`, `LoginPage.jsx`, `ForgotPasswordPage.jsx`, `InviteMemberModal.jsx` (replaced misleading `"Verified"` badge and `"Domain policy enforced"` copy), and `ManageMembersModal.jsx`. Suggestions are strictly non-blocking and require explicit user click.
+  - **DNS & Email Ownership Decisions:** Live DNS lookups (`dnspython`) and email ownership verification (Brevo OTP/links) remain **deferred**. Syntax validity, domain mail-routing capability (MX / A / AAAA / Null MX), and verified email ownership are distinct levels; syntax or DNS checks must never be treated as ownership verification.
+  - **Authentication Security Audit Summary:**
+    - *Critical:* (1) `POST /auth/register` attaches new users as `owner` to an existing organization if `organization_name` slug matches (`auth.py:148-165`); (2) `resend-verification` encodes `email` in `sub` while `verify-email` queries `User.id == sub` (`auth.py:490-515`); (3) hardcoded fallback `SECRET_KEY` / `JWT_SECRET` in `config.py:18-19` with no production startup guard.
+    - *High:* Stateless refresh/access tokens lack revocation/rotation state (`User.refresh_token_hash` unused; no `/auth/logout`; 24h access TTL); `forgot-password` returns `reset_token` when `ENVIRONMENT=="development"` (the default) or `DEBUG=True`; `users/invite` lacks global email check, hashes/acceptance endpoint, and creates legacy `User.organization_id` pre-provisioned rows; tokens stored in `localStorage`.
+    - *Medium/Low:* Registration race condition (`IntegrityError` 500) and email enumeration; `RateLimitMiddleware` trusts spoofable `X-Forwarded-For`/`CF-Connecting-IP`, disables under `DEBUG`, and omits `/auth/refresh-token`/`verify-email`; `/users/{id}/avatar` accepts non-access JWTs; `resend-verification`/`forgot-password` claim email dispatch without Brevo.
+  - **Proposed Batch 10 Scope:** Fix `register` org-slug takeover; fix `verify-email` / `resend-verification` token subject & claims; enforce non-default `JWT_SECRET`/`SECRET_KEY` in production; implement server-side refresh token rotation/revocation (`User.refresh_token_hash`), `/auth/logout`, password-change/reset session invalidation, and shorter access token TTL + HttpOnly cookie/CSRF migration; complete invitation acceptance/revocation & remove legacy membership fallback; harden `RateLimitMiddleware` proxy trust and `/users/{id}/avatar` token type checks.
+  - **Batch 11 Database Integrity Concerns:** Add case-insensitive unique email index (`LOWER(email)`) after auditing legacy duplicates, `IntegrityError` handling on registration/invitations, `UserInvitation` token hashing/expiry enforcement, and cleanup of unused/unpopulated `User.refresh_token_hash` / `reset_token_hash` / `verification_token_hash` workflows.
+
+---
+
+## 3. Deferred Integrations
+
+Do **not** implement fake workarounds, request credentials, or start these integrations unless explicitly approved:
+- **AWS / Neon S3-Compatible Object Storage:** Storage adapter/connectivity and task attachment binary upload/download are deferred; local file storage remains in use.
+- **Brevo Email Delivery:** Email sending, OTP/verification-link ownership confirmation, and email notifications are deferred; never fake email delivery.
+- **Redis:** Distributed WebSocket and multi-worker pub/sub are deferred; preserve single-process real-time sync and polling fallbacks.
+- **DNS Mail-Routing Checks:** Deferred (`dnspython` not installed; non-blocking cached MX/A/AAAA check with Null MX rejection and transient DNS failure tolerance recommended only when approved).
+
+---
+
+## 4. Remaining Development Roadmap
+
+### Phase 1 (Pending Batches — Do Not Start Until Prompted)
+- **Batch 10 — Authentication & Membership Security Improvements:** Address Batch 9 audit findings (register org-slug takeover, email verification token mismatch, production secret guards, refresh/session revocation, HttpOnly cookie/CSRF migration, legacy membership fallback removal, invitation lifecycle, rate limiter proxy hardening).
+- **Batch 11 — Database Optimization & Integrity:** Case-insensitive email uniqueness index, registration race-condition handling, and token/invitation DB integrity.
+- **Batch 12 — Automatic Background SLA Processing**
+- **Batch 13 — Remaining Approved V1 Functionality**
+- **Batch 14 — Application Security & Performance Improvements**
+- **Post-Batch 14:** Combined comprehensive manual testing, consolidated bug reporting, and targeted bug fixes.
+- **Batch 15 — Complete Functional & Regression Testing**
+
+### Phase 2 & Phase 3
+- **Phase 2:** Deferred external integrations (S3-compatible object storage, Brevo, Redis), subject to approval and availability.
+- **Phase 3:** Final integration testing, documentation, and development handover.
