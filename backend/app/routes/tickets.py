@@ -101,7 +101,7 @@ from backend.app.schemas import (
     TicketActivityRead,
     TicketHandoffRead,
 )
-from backend.app.core.websockets import ws_manager, authenticate_ws, revalidate_ws_membership
+from backend.app.core.websockets import ws_manager, authenticate_ws, revalidate_ws_membership, open_ws_db_session, ws_no_db
 from backend.app.services.membership_auth import (
     get_authorized_org_ids_sync,
     get_user_org_role_sync,
@@ -137,33 +137,35 @@ ALLOWED_ATTACHMENT_EXTENSIONS = set(getattr(settings, "ATTACHMENT_ALLOWED_EXTENS
 async def tickets_websocket_endpoint(
     websocket: WebSocket,
     workspace_id: str,
-    db: AsyncSession = Depends(get_db)
+    db: Optional[AsyncSession] = Depends(ws_no_db)
 ):
     """Authenticated and workspace-scoped WebSocket endpoint for real-time ticket events."""
-    user = await authenticate_ws(websocket, None, db, required_workspace_id=workspace_id)
-    if not user:
-        return
+    async with open_ws_db_session(websocket, db) as auth_db:
+        user = await authenticate_ws(websocket, None, auth_db, required_workspace_id=workspace_id)
+        if not user:
+            return
+        user_id = user.id
+        target_ws = user.organization_id or workspace_id
 
-    target_ws = user.organization_id or workspace_id
-    await ws_manager.connect(websocket, target_ws, user_id=user.id)
+    await ws_manager.connect(websocket, target_ws, user_id=user_id)
     try:
         while True:
             try:
                 await asyncio.wait_for(websocket.receive_text(), timeout=45.0)
             except asyncio.TimeoutError:
                 if not await revalidate_ws_membership(
-                    websocket, user.id, target_ws, db, min_interval_seconds=45
+                    websocket, user_id, target_ws, db, min_interval_seconds=45
                 ):
                     break
                 continue
-            if not await revalidate_ws_membership(websocket, user.id, target_ws, db):
+            if not await revalidate_ws_membership(websocket, user_id, target_ws, db):
                 break
     except WebSocketDisconnect:
         pass
     except Exception:
         pass
     finally:
-        ws_manager.disconnect(websocket, target_ws, user_id=user.id)
+        ws_manager.disconnect(websocket, target_ws, user_id=user_id)
 
 
 # =========================================================================

@@ -349,7 +349,7 @@ async def refresh_access_token(
     cookie_refresh = request.cookies.get(settings.AUTH_COOKIE_REFRESH_NAME)
     raw_refresh = cookie_refresh
     if not raw_refresh and payload and payload.refresh_token:
-        raw_refresh = payload.refresh_token
+        raw_refresh = payload.refresh_token.strip() or None
 
     if not raw_refresh:
         err_resp = build_http_exception_response(

@@ -17,7 +17,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fastapi import APIRouter, Depends, Query, WebSocket, WebSocketDisconnect, status, Response, HTTPException
 from pydantic import BaseModel
-from sqlalchemy import select, func, desc, or_, and_, distinct, case
+from sqlalchemy import select, func, desc, or_, and_, distinct, case, update
 from sqlalchemy.orm import noload, selectinload
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -53,7 +53,7 @@ from backend.app.services.metrics import (
     get_open_tickets_count,
     get_work_in_progress_count,
 )
-from backend.app.core.websockets import ws_manager, authenticate_ws, revalidate_ws_membership
+from backend.app.core.websockets import ws_manager, authenticate_ws, revalidate_ws_membership, open_ws_db_session, ws_no_db
 from backend.app.services.project_auth import get_accessible_project_ids
 from backend.app.services.workforce import get_organization_workforce_data
 
@@ -1828,17 +1828,21 @@ async def export_workspace_summary(
 async def dashboard_websocket_endpoint(
     websocket: WebSocket,
     workspace_id: Optional[str] = None,
-    db: AsyncSession = Depends(get_db),
+    db: Optional[AsyncSession] = Depends(ws_no_db),
 ):
     """
     Authenticated real-time dashboard events stream.
+    Releases DB pool sessions between initial auth and throttled revalidation ticks.
     """
-    user = await authenticate_ws(websocket, None, db, required_workspace_id=workspace_id)
-    if not user:
-        return
+    async with open_ws_db_session(websocket, db) as auth_db:
+        user = await authenticate_ws(websocket, None, auth_db, required_workspace_id=workspace_id)
+        if not user:
+            return
+        user_id = user.id
+        target_ws = user.organization_id
+        last_active_dt = user.last_active_at
 
-    target_ws = user.organization_id
-    await ws_manager.connect(websocket, target_ws, user_id=user.id)
+    await ws_manager.connect(websocket, target_ws, user_id=user_id)
     await websocket.send_text(
         json.dumps({"type": "CONNECTION_ESTABLISHED", "payload": {"workspace_id": target_ws}})
     )
@@ -1848,48 +1852,52 @@ async def dashboard_websocket_endpoint(
                 raw_data = await asyncio.wait_for(websocket.receive_text(), timeout=45.0)
             except asyncio.TimeoutError:
                 if not await revalidate_ws_membership(
-                    websocket, user.id, target_ws, db, min_interval_seconds=45
+                    websocket, user_id, target_ws, db, min_interval_seconds=45
                 ):
                     break
                 continue
-            if not await revalidate_ws_membership(websocket, user.id, target_ws, db):
+            if not await revalidate_ws_membership(websocket, user_id, target_ws, db):
                 break
             now = datetime.now(timezone.utc)
-            ws_manager.touch_user_activity(user.id, now)
+            ws_manager.touch_user_activity(user_id, now)
 
             should_update_dt = False
-            if not user.last_active_at:
+            if not last_active_dt:
                 should_update_dt = True
             else:
-                last_dt = user.last_active_at if user.last_active_at.tzinfo else user.last_active_at.replace(tzinfo=timezone.utc)
+                last_dt = last_active_dt if last_active_dt.tzinfo else last_active_dt.replace(tzinfo=timezone.utc)
                 if (now - last_dt).total_seconds() >= 60:
                     should_update_dt = True
 
             if should_update_dt:
-                user.last_active_at = now
-                try:
-                    await db.commit()
-                except Exception:
-                    await db.rollback()
+                async with open_ws_db_session(websocket, db) as write_db:
+                    try:
+                        await write_db.execute(
+                            update(User).where(User.id == user_id).values(last_active_at=now)
+                        )
+                        await write_db.commit()
+                        last_active_dt = now
+                    except Exception:
+                        await write_db.rollback()
 
             try:
                 msg = json.loads(raw_data)
                 ev = (msg.get("event") or msg.get("type") or "").lower()
                 if ev in ("heartbeat", "ping"):
-                    if not await revalidate_ws_membership(websocket, user.id, target_ws, db):
+                    if not await revalidate_ws_membership(websocket, user_id, target_ws, db):
                         break
                     await websocket.send_text(json.dumps({"type": "PONG", "event": "pong", "timestamp": now.isoformat()}))
                 elif ev in ("presence", "set_presence"):
                     new_pres = (msg.get("presence") or msg.get("status") or "").lower()
                     if new_pres in ("online", "away", "busy", "offline"):
-                        ws_manager.set_user_status(user.id, new_pres)
+                        ws_manager.set_user_status(user_id, new_pres)
                         await ws_manager.broadcast(
                             target_ws,
                             "presence_updated",
                             {
-                                "user_id": user.id,
+                                "user_id": user_id,
                                 "presence": new_pres,
-                                "last_active_at": user.last_active_at.isoformat() if user.last_active_at else None,
+                                "last_active_at": last_active_dt.isoformat() if last_active_dt else None,
                             }
                         )
                 else:
@@ -1897,6 +1905,6 @@ async def dashboard_websocket_endpoint(
             except Exception:
                 await websocket.send_text(json.dumps({"type": "PONG", "payload": {"received": raw_data}}))
     except WebSocketDisconnect:
-        ws_manager.disconnect(websocket, target_ws, user_id=user.id)
+        ws_manager.disconnect(websocket, target_ws, user_id=user_id)
     except Exception:
-        ws_manager.disconnect(websocket, target_ws, user_id=user.id)
+        ws_manager.disconnect(websocket, target_ws, user_id=user_id)

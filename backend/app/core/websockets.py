@@ -1,5 +1,6 @@
 import json
 import logging
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import Dict, Set, Optional, Tuple
 from urllib.parse import urlparse
@@ -10,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import joinedload
 from sqlalchemy.orm.attributes import set_committed_value
 from backend.app.core.config import settings
+from backend.app.database import get_db
 from backend.app.models import Membership, Organization, User
 from backend.app.enums import PresenceStatus
 from backend.app.services.auth_sessions import is_auth_session_active
@@ -391,11 +393,43 @@ async def authenticate_ws(
     return user
 
 
+def ws_no_db() -> Optional[AsyncSession]:
+    """FastAPI dependency returning None so WebSocket handlers do not hold pooled DB connections while idle."""
+    return None
+
+
+@asynccontextmanager
+async def open_ws_db_session(
+    websocket: Optional[WebSocket] = None,
+    existing_db: Optional[AsyncSession] = None,
+):
+    """Acquire a short-lived DB session for WebSocket auth/revalidation and release immediately."""
+    if existing_db is not None and hasattr(existing_db, "execute"):
+        yield existing_db
+        return
+
+    dep = get_db
+    app_obj = getattr(websocket, "app", None)
+    if app_obj is not None and hasattr(app_obj, "dependency_overrides"):
+        dep = app_obj.dependency_overrides.get(get_db, get_db)
+
+    agen = dep()
+    try:
+        session = await agen.__anext__()
+    except Exception:
+        await agen.aclose()
+        raise
+    try:
+        yield session
+    finally:
+        await agen.aclose()
+
+
 async def revalidate_ws_membership(
     websocket: WebSocket,
     user_id: str,
     workspace_id: str,
-    db: AsyncSession,
+    db: Optional[AsyncSession] = None,
     *,
     min_interval_seconds: int = 60,
 ) -> bool:
@@ -427,31 +461,32 @@ async def revalidate_ws_membership(
         return True
 
     ws_manager._last_revalidated[websocket] = now
-    res = await db.execute(
-        select(User)
-        .options(joinedload(User.memberships).joinedload(Membership.organization))
-        .where(User.id == user_id)
-    )
-    user = res.unique().scalars().first()
-    if not user or int(getattr(user, "token_version", 0) or 0) != bound_tv or not await is_auth_session_active(db, sid, user_id):
-        try:
-            await websocket.close(code=status.WS_1008_POLICY_VIOLATION, reason="Session expired or revoked")
-        except Exception:
-            pass
-        ws_manager.disconnect(websocket, workspace_id, user_id=user_id)
-        return False
-
-    auth_ctx = await resolve_user_membership_context(
-        user,
-        db=db,
-        target_org_id=workspace_id,
-        check_pending_invite=True,
-    )
-    if not auth_ctx.authorized:
-        await ws_manager.revoke_user_workspace_sessions(
-            user_id=user_id,
-            workspace_id=workspace_id,
-            reason=auth_ctx.reason_code or "membership_suspended",
+    async with open_ws_db_session(websocket, db) as ws_db:
+        res = await ws_db.execute(
+            select(User)
+            .options(joinedload(User.memberships).joinedload(Membership.organization))
+            .where(User.id == user_id)
         )
-        return False
+        user = res.unique().scalars().first()
+        if not user or int(getattr(user, "token_version", 0) or 0) != bound_tv or not await is_auth_session_active(ws_db, sid, user_id):
+            try:
+                await websocket.close(code=status.WS_1008_POLICY_VIOLATION, reason="Session expired or revoked")
+            except Exception:
+                pass
+            ws_manager.disconnect(websocket, workspace_id, user_id=user_id)
+            return False
+
+        auth_ctx = await resolve_user_membership_context(
+            user,
+            db=ws_db,
+            target_org_id=workspace_id,
+            check_pending_invite=True,
+        )
+        if not auth_ctx.authorized:
+            await ws_manager.revoke_user_workspace_sessions(
+                user_id=user_id,
+                workspace_id=workspace_id,
+                reason=auth_ctx.reason_code or "membership_suspended",
+            )
+            return False
     return True

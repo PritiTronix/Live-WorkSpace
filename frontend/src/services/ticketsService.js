@@ -345,16 +345,14 @@ export const createTicketsWebSocket = (workspaceId, onEvent, onStatusChange) => 
             if (!isDisposed && ok) {
               scheduleReconnect();
             } else {
-              isDisposed = true;
-              clearExistingTimer();
+              cleanup();
             }
           });
           return;
         }
         // Do not reconnect on normal closure (1000) or authentication / policy violation (1008)
         if (event && (event.code === 1000 || event.code === 1008 || event.code === 1003)) {
-          isDisposed = true;
-          clearExistingTimer();
+          cleanup();
           if (isWsWorkspaceRevocationClose(event)) {
             notifyWorkspaceAccessRevoked({
               code: event.reason,
@@ -395,8 +393,9 @@ export const createTicketsWebSocket = (workspaceId, onEvent, onStatusChange) => 
     }
     if (typeof onStatusChange === 'function') onStatusChange(false);
     if (ws) {
-      safeCloseWebSocket(ws);
+      const closingWs = ws;
       ws = null;
+      safeCloseWebSocket(closingWs);
     }
   }
 

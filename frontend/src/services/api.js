@@ -120,7 +120,7 @@ export const apiClient = axios.create({
   headers: {
     'Content-Type': 'application/json',
   },
-  timeout: 15000,
+  timeout: 25000,
 });
 
 apiClient.interceptors.request.use(
@@ -183,8 +183,11 @@ apiClient.interceptors.response.use(
         await authService.refreshToken();
         return apiClient(originalRequest);
       } catch (refreshError) {
-        clearWorkspaceAuthCache();
-        dispatchAuthSessionExpired();
+        const refreshStatus = refreshError?.response?.status || refreshError?.status;
+        if (refreshStatus === 401 || refreshStatus === 403 || refreshStatus === 422) {
+          clearWorkspaceAuthCache();
+          dispatchAuthSessionExpired();
+        }
         return Promise.reject(refreshError);
       }
     }
@@ -421,7 +424,7 @@ export const authService = {
     inMemoryUser = user || null;
   },
   getCsrfTokenSync: () => inMemoryCsrfToken || getCookieValue('lw_csrf_token'),
-  bootstrapCsrf: async ({ force = false } = {}) => {
+  bootstrapCsrf: async ({ force = false, throwOnTransientError = false } = {}) => {
     if (!force && inMemoryCsrfToken) {
       return inMemoryCsrfToken;
     }
@@ -429,21 +432,31 @@ export const authService = {
       return inFlightCsrfPromise;
     }
 
-    inFlightCsrfPromise = axios
+    const promise = axios
       .get(`${API_BASE_URL}/auth/csrf`, {
         withCredentials: true,
-        timeout: 10000,
+        timeout: 25000,
       })
       .then((response) => syncCsrfFromResponse(response))
-      .catch(() => {
-        inMemoryCsrfToken = null;
+      .catch((err) => {
+        const status = err?.response?.status;
+        const isTransient = !err?.response || (status >= 500 && status <= 599);
+        if (isTransient && throwOnTransientError) {
+          throw err;
+        }
+        if (!isTransient) {
+          inMemoryCsrfToken = null;
+        }
         return null;
       })
       .finally(() => {
-        inFlightCsrfPromise = null;
+        if (inFlightCsrfPromise === promise) {
+          inFlightCsrfPromise = null;
+        }
       });
 
-    return inFlightCsrfPromise;
+    inFlightCsrfPromise = promise;
+    return promise;
   },
   login: async (credentials) => {
     inFlightMePromise = null;
@@ -469,7 +482,7 @@ export const authService = {
 
       let csrfToken = inMemoryCsrfToken || getCookieValue('lw_csrf_token');
       if (!csrfToken) {
-        csrfToken = await authService.bootstrapCsrf({ force: true });
+        csrfToken = await authService.bootstrapCsrf({ force: true, throwOnTransientError: true });
       }
       if (!csrfToken) {
         clearWorkspaceAuthCache();
@@ -483,9 +496,10 @@ export const authService = {
       try {
         const response = await axios.post(
           `${API_BASE_URL}/auth/refresh-token`,
-          {},
+          undefined,
           {
             withCredentials: true,
+            timeout: 25000,
             headers: { 'X-CSRF-Token': csrfToken },
           }
         );
@@ -502,8 +516,9 @@ export const authService = {
         });
         return response.data;
       } catch (err) {
-        clearWorkspaceAuthCache();
-        if (err?.response?.status === 401 || err?.response?.status === 403) {
+        const errStatus = err?.response?.status || err?.status;
+        if (errStatus === 401 || errStatus === 403 || errStatus === 422) {
+          clearWorkspaceAuthCache();
           broadcastAuthEvent({ type: 'logged_out', ts: Date.now() });
           dispatchAuthSessionExpired();
         }
@@ -864,13 +879,34 @@ export const dashboardService = {
 
 // WebSocket Lifecycle Helpers (cookie-authenticated; URL building delegated to authCookieHelpers)
 export const safeCloseWebSocket = (ws) => {
-  if (!ws || typeof ws.close !== 'function') return;
+  if (!ws) return;
 
   // Guard against re-entrancy / infinite recursion
   if (ws._isClosing) return;
+
+  // Functional cleanup contract (e.g., createTicketsWebSocket)
+  if (typeof ws === 'function') {
+    ws._isClosing = true;
+    try {
+      ws();
+    } catch (_) {}
+    return;
+  }
+
+  if (typeof ws.close !== 'function') return;
+
+  // Controller wrapper contract (connectDashboardWebSocket, connectNotificationsWebSocket, connectTasksWebSocket)
+  if (ws._isWsController || typeof ws.addEventListener !== 'function') {
+    ws._isClosing = true;
+    try {
+      ws.close(1000, 'Normal component unmount');
+    } catch (_) {}
+    return;
+  }
+
   ws._isClosing = true;
 
-  // Run the socket's disposal callback once to disable handlers & state updates
+  // Run the native socket's disposal callback once to disable handlers & state updates
   if (typeof ws._dispose === 'function') {
     const disposeFn = ws._dispose;
     ws._dispose = null;
@@ -879,18 +915,23 @@ export const safeCloseWebSocket = (ws) => {
     } catch (_) {}
   }
 
-  if (ws.readyState === WebSocket.CLOSING || ws.readyState === WebSocket.CLOSED) {
+  const closingState = typeof WebSocket !== 'undefined' ? WebSocket.CLOSING : 2;
+  const closedState = typeof WebSocket !== 'undefined' ? WebSocket.CLOSED : 3;
+  const openState = typeof WebSocket !== 'undefined' ? WebSocket.OPEN : 1;
+  const connectingState = typeof WebSocket !== 'undefined' ? WebSocket.CONNECTING : 0;
+
+  if (ws.readyState === closingState || ws.readyState === closedState) {
     return;
   }
 
-  if (ws.readyState === WebSocket.OPEN) {
+  if (ws.readyState === openState) {
     try {
       ws.close(1000, 'Normal component unmount');
     } catch (_) {}
     return;
   }
 
-  if (ws.readyState === WebSocket.CONNECTING) {
+  if (ws.readyState === connectingState && typeof ws.addEventListener === 'function') {
     const handleOpen = () => {
       try {
         ws.close(1000, 'Normal component unmount');
@@ -900,7 +941,9 @@ export const safeCloseWebSocket = (ws) => {
     ws.addEventListener('open', handleOpen, { once: true });
 
     const handleCleanup = () => {
-      ws.removeEventListener('open', handleOpen);
+      if (typeof ws.removeEventListener === 'function') {
+        ws.removeEventListener('open', handleOpen);
+      }
     };
     ws.addEventListener('error', handleCleanup, { once: true });
     ws.addEventListener('close', handleCleanup, { once: true });
@@ -1043,14 +1086,14 @@ export const connectDashboardWebSocket = (onMessage, onError, onStatusChange) =>
               if (!isDisposed && ok) {
                 scheduleReconnect();
               } else {
-                isDisposed = true;
+                controller._dispose();
                 onStatusChange?.('offline');
               }
             });
             return;
           }
           // Authentication / tenant policy failure — do not spin reconnect loop
-          isDisposed = true;
+          controller._dispose();
           onStatusChange?.('offline');
           if (isWsWorkspaceRevocationClose(closeEvent)) {
             notifyWorkspaceAccessRevoked({
@@ -1074,32 +1117,22 @@ export const connectDashboardWebSocket = (onMessage, onError, onStatusChange) =>
   };
 
   const controller = {
+    _isWsController: true,
     get readyState() {
       return currentWs ? currentWs.readyState : WebSocket.CLOSED;
     },
     close(code = 1000, reason = 'Normal component unmount') {
-      isDisposed = true;
-      clearTimers();
-      if (typeof window !== 'undefined') {
-        window.removeEventListener('workspace-access-revoked', handleRevoked);
-      }
+      controller._dispose();
       if (currentWs) {
-        try {
-          if (currentWs.readyState === WebSocket.OPEN) {
-            currentWs.close(code, reason);
-          } else if (currentWs.readyState === WebSocket.CONNECTING) {
-            const closingWs = currentWs;
-            closingWs.addEventListener(
-              'open',
-              () => {
-                try {
-                  closingWs.close(code, reason);
-                } catch (_) {}
-              },
-              { once: true }
-            );
-          }
-        } catch (_) {}
+        const closingWs = currentWs;
+        currentWs = null;
+        if (closingWs.readyState === WebSocket.OPEN) {
+          try {
+            closingWs.close(code, reason);
+          } catch (_) {}
+        } else {
+          safeCloseWebSocket(closingWs);
+        }
       }
     },
     addEventListener(type, listener, options) {
@@ -1244,13 +1277,13 @@ export const connectNotificationsWebSocket = (onMessage, onError, onStatusChange
                 connect();
               }, 250);
             } else {
-              isDisposed = true;
+              controller._dispose();
             }
           });
           return;
         }
         if (closeEvent?.code === 1008) {
-          isDisposed = true;
+          controller._dispose();
           if (isWsWorkspaceRevocationClose(closeEvent)) {
             notifyWorkspaceAccessRevoked({
               code: closeEvent.reason,
@@ -1267,15 +1300,12 @@ export const connectNotificationsWebSocket = (onMessage, onError, onStatusChange
   };
 
   const controller = {
+    _isWsController: true,
     get readyState() {
       return currentWs ? currentWs.readyState : WebSocket.CLOSED;
     },
     close(code = 1000, reason = 'Normal component unmount') {
-      isDisposed = true;
-      clearTimer();
-      if (typeof window !== 'undefined') {
-        window.removeEventListener('workspace-access-revoked', handleRevoked);
-      }
+      controller._dispose();
       if (onStatusChange) onStatusChange('closed');
       if (currentWs) {
         const closingWs = currentWs;
@@ -1288,6 +1318,12 @@ export const connectNotificationsWebSocket = (onMessage, onError, onStatusChange
           safeCloseWebSocket(closingWs);
         }
       }
+    },
+    addEventListener(type, listener, options) {
+      currentWs?.addEventListener(type, listener, options);
+    },
+    removeEventListener(type, listener, options) {
+      currentWs?.removeEventListener(type, listener, options);
     },
     _dispose() {
       isDisposed = true;

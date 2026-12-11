@@ -24,7 +24,7 @@ from backend.app.models import (
     TicketHandoff, AuditLog, Membership, ProjectMember
 )
 from backend.app.enums import TaskStatus, TaskPriority, TaskType
-from backend.app.core.websockets import ws_manager, authenticate_ws, revalidate_ws_membership
+from backend.app.core.websockets import ws_manager, authenticate_ws, revalidate_ws_membership, open_ws_db_session, ws_no_db
 from backend.app.services.membership_auth import normalize_org_role
 from backend.app.utils.db_errors import is_unique_constraint_violation
 from backend.app.services.project_auth import (
@@ -1883,32 +1883,34 @@ async def get_task_activity(
 async def tasks_ws(
     websocket: WebSocket,
     workspace_id: Optional[str] = None,
-    db: AsyncSession = Depends(get_db),
+    db: Optional[AsyncSession] = Depends(ws_no_db),
 ):
     """
     Authenticated real-time task event stream scoped to user's organization workspace.
     """
-    user = await authenticate_ws(websocket, None, db, required_workspace_id=workspace_id)
-    if not user:
-        return
+    async with open_ws_db_session(websocket, db) as auth_db:
+        user = await authenticate_ws(websocket, None, auth_db, required_workspace_id=workspace_id)
+        if not user:
+            return
+        user_id = user.id
+        target_ws = user.organization_id or workspace_id
 
-    target_ws = user.organization_id or workspace_id
-    await ws_manager.connect(websocket, target_ws, user_id=user.id)
+    await ws_manager.connect(websocket, target_ws, user_id=user_id)
     try:
         while True:
             try:
                 await asyncio.wait_for(websocket.receive_text(), timeout=45.0)
             except asyncio.TimeoutError:
                 if not await revalidate_ws_membership(
-                    websocket, user.id, target_ws, db, min_interval_seconds=45
+                    websocket, user_id, target_ws, db, min_interval_seconds=45
                 ):
                     break
                 continue
-            if not await revalidate_ws_membership(websocket, user.id, target_ws, db):
+            if not await revalidate_ws_membership(websocket, user_id, target_ws, db):
                 break
     except WebSocketDisconnect:
         pass
     except Exception:
         pass
     finally:
-        ws_manager.disconnect(websocket, target_ws, user_id=user.id)
+        ws_manager.disconnect(websocket, target_ws, user_id=user_id)

@@ -179,20 +179,11 @@ export const DashboardLayout = () => {
       if (orgName) setWorkspaceName(orgName);
     });
 
-    const handleWorkspaceSettingsUpdated = (e) => {
-      if (e.detail?.name) {
-        setWorkspaceName(e.detail.name);
-      }
-    };
-    const handleAuthUserUpdated = (e) => {
-      const u = e.detail;
-      const orgName = u?.organization?.name || u?.organization_summary?.name || u?.memberships?.[0]?.name || u?.memberships?.[0]?.organization_name;
-      if (orgName) setWorkspaceName(orgName);
-    };
-    window.addEventListener('workspace-settings-updated', handleWorkspaceSettingsUpdated);
-    window.addEventListener('auth-user-updated', handleAuthUserUpdated);
+    let activeOrgId = authService.getCurrentUserSync()?.organization_id || null;
+    let ws = null;
+    let notifWs = null;
 
-    const ws = connectDashboardWebSocket((event) => {
+    const handleDashboardWsEvent = (event) => {
       const evName = (event?.event || event?.type || '').toLowerCase();
       if (
         evName === 'metrics_update' ||
@@ -213,9 +204,9 @@ export const DashboardLayout = () => {
       ) {
         scheduleRefreshBadges();
       }
-    });
+    };
 
-    const notifWs = connectNotificationsWebSocket((event) => {
+    const handleNotifWsEvent = (event) => {
       if (
         event?.event === 'init' ||
         event?.event === 'new_notification' ||
@@ -224,7 +215,35 @@ export const DashboardLayout = () => {
       ) {
         scheduleRefreshBadges();
       }
-    });
+    };
+
+    const startSockets = () => {
+      if (ws) safeCloseWebSocket(ws);
+      if (notifWs) safeCloseWebSocket(notifWs);
+      ws = connectDashboardWebSocket(handleDashboardWsEvent);
+      notifWs = connectNotificationsWebSocket(handleNotifWsEvent);
+    };
+
+    const handleWorkspaceSettingsUpdated = (e) => {
+      if (e.detail?.name) {
+        setWorkspaceName(e.detail.name);
+      }
+    };
+    const handleAuthUserUpdated = (e) => {
+      const u = e.detail;
+      const orgName = u?.organization?.name || u?.organization_summary?.name || u?.memberships?.[0]?.name || u?.memberships?.[0]?.organization_name;
+      if (orgName) setWorkspaceName(orgName);
+      const nextOrgId = u?.organization_id || null;
+      if (nextOrgId && nextOrgId !== activeOrgId) {
+        activeOrgId = nextOrgId;
+        startSockets();
+        scheduleRefreshBadges();
+      }
+    };
+    window.addEventListener('workspace-settings-updated', handleWorkspaceSettingsUpdated);
+    window.addEventListener('auth-user-updated', handleAuthUserUpdated);
+
+    startSockets();
 
     const handleNotifUpdate = () => {
       scheduleRefreshBadges();

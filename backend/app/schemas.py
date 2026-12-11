@@ -306,7 +306,7 @@ class Token(BaseSchema):
 
 
 class TokenRefreshRequest(BaseSchema):
-    refresh_token: str
+    refresh_token: Optional[str] = None
 
 
 class OnboardingCompleteResponse(BaseSchema):

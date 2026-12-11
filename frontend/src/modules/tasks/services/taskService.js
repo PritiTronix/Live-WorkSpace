@@ -218,13 +218,13 @@ export const connectTasksWebSocket = (onMessage, workspaceId) => {
                 connect();
               }, 250);
             } else {
-              isDisposed = true;
+              controller._dispose();
             }
           });
           return;
         }
         if (event?.code === 1008) {
-          isDisposed = true;
+          controller._dispose();
           if (isWsWorkspaceRevocationClose(event)) {
             notifyWorkspaceAccessRevoked({
               code: event.reason,
@@ -239,15 +239,12 @@ export const connectTasksWebSocket = (onMessage, workspaceId) => {
   };
 
   const controller = {
+    _isWsController: true,
     get readyState() {
       return currentWs ? currentWs.readyState : WebSocket.CLOSED;
     },
     close(code = 1000, reason = 'Normal component unmount') {
-      isDisposed = true;
-      clearTimer();
-      if (typeof window !== 'undefined') {
-        window.removeEventListener('workspace-access-revoked', handleRevoked);
-      }
+      controller._dispose();
       if (currentWs) {
         const closingWs = currentWs;
         currentWs = null;
@@ -259,6 +256,12 @@ export const connectTasksWebSocket = (onMessage, workspaceId) => {
           safeCloseWebSocket(closingWs);
         }
       }
+    },
+    addEventListener(type, listener, options) {
+      currentWs?.addEventListener(type, listener, options);
+    },
+    removeEventListener(type, listener, options) {
+      currentWs?.removeEventListener(type, listener, options);
     },
     _dispose() {
       isDisposed = true;

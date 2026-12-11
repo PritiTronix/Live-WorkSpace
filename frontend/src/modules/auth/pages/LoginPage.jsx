@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
 import { Link, useNavigate, useLocation } from 'react-router-dom';
 import { Lock, Mail, Eye, EyeOff, AlertCircle, ArrowRight, Zap, Ticket, Users, ShieldCheck, BarChart3 } from 'lucide-react';
-import { authService } from '../../../services/api';
+import { authService, getApiErrorMessage } from '../../../services/api';
 import { useAuth } from '../../../context/AuthContext';
 import { useToast } from '../../../context/ToastContext';
 import AuthBrandShowcase from '../components/AuthBrandShowcase';
@@ -82,8 +82,13 @@ export const LoginPage = () => {
         navigate('/onboarding', { replace: true });
       }
     } catch (err) {
-      // Security requirement: Error messages stay generic and never reveal whether an account exists
-      const errMsg = !err.response ? AUTH_TEXT.networkError : AUTH_TEXT.genericError;
+      // Security requirement: Error messages stay generic for credential failures and never reveal account existence
+      let errMsg = AUTH_TEXT.genericError;
+      if (!err.response) {
+        errMsg = AUTH_TEXT.networkError;
+      } else if (err.response.status === 503) {
+        errMsg = getApiErrorMessage(err, 'Service temporarily unavailable. Please retry.');
+      }
       setErrorMessage(errMsg);
       toast.error(errMsg, { dedupeKey: 'auth-login-error' });
     } finally {

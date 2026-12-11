@@ -23,7 +23,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from backend.app.database import get_db
 from backend.app.dependencies import get_current_active_user
 from backend.app.models import Notification, User, Membership, Ticket, Project, Task, Discussion, RCARecord
-from backend.app.core.websockets import ws_manager, authenticate_ws, revalidate_ws_membership
+from backend.app.core.websockets import ws_manager, authenticate_ws, revalidate_ws_membership, open_ws_db_session, ws_no_db
 from backend.app.services.membership_auth import get_loaded_memberships_sync
 from backend.app.services.project_auth import get_accessible_project_ids
 
@@ -793,32 +793,36 @@ async def mark_all_notifications_read(
 async def notifications_ws(
     websocket: WebSocket,
     workspace_id: Optional[str] = None,
-    db: AsyncSession = Depends(get_db),
+    db: Optional[AsyncSession] = Depends(ws_no_db),
 ):
     """
     Authenticated WebSocket endpoint for real-time notification events.
-    Strictly isolated per-user connection.
+    Strictly isolated per-user connection; releases DB pool connections while idle.
     """
-    user = await authenticate_ws(websocket, None, db, required_workspace_id=workspace_id)
-    if not user:
-        return
+    async with open_ws_db_session(websocket, db) as auth_db:
+        user = await authenticate_ws(websocket, None, auth_db, required_workspace_id=workspace_id)
+        if not user:
+            return
 
-    user_org_id = _get_user_org_id(user)
-    target_ws = workspace_id or user_org_id
-    await ws_manager.connect(websocket, target_ws, user_id=user.id)
+        user_id = user.id
+        user_org_id = _get_user_org_id(user)
+        target_ws = workspace_id or user_org_id
+        last_active_dt = user.last_active_at
 
-    # Send current unread count on connect (filtered for restricted project visibility)
-    unread_res = await db.execute(
-        select(Notification).where(
-            Notification.user_id == user.id,
-            Notification.organization_id == user_org_id,
-            Notification.is_read.is_(False),
+        # Send current unread count on connect (filtered for restricted project visibility)
+        unread_res = await auth_db.execute(
+            select(Notification).where(
+                Notification.user_id == user_id,
+                Notification.organization_id == user_org_id,
+                Notification.is_read.is_(False),
+            )
         )
-    )
-    visible_unread, _ = await _filter_accessible_notifications(
-        db, user, unread_res.scalars().all(), user_org_id
-    )
-    unread = len(visible_unread)
+        visible_unread, _ = await _filter_accessible_notifications(
+            auth_db, user, unread_res.scalars().all(), user_org_id
+        )
+        unread = len(visible_unread)
+
+    await ws_manager.connect(websocket, target_ws, user_id=user_id)
     await websocket.send_text(json.dumps({"event": "init", "unread_count": unread}))
 
     try:
@@ -827,42 +831,46 @@ async def notifications_ws(
                 raw_data = await asyncio.wait_for(websocket.receive_text(), timeout=45.0)
             except asyncio.TimeoutError:
                 if not await revalidate_ws_membership(
-                    websocket, user.id, user_org_id, db, min_interval_seconds=45
+                    websocket, user_id, user_org_id, db, min_interval_seconds=45
                 ):
                     break
                 continue
-            if not await revalidate_ws_membership(websocket, user.id, user_org_id, db):
+            if not await revalidate_ws_membership(websocket, user_id, user_org_id, db):
                 break
             now = datetime.now(timezone.utc)
-            ws_manager.touch_user_activity(user.id, now)
+            ws_manager.touch_user_activity(user_id, now)
 
             # Throttle last_active_at update to at most once per minute
             should_update_dt = False
-            if not user.last_active_at:
+            if not last_active_dt:
                 should_update_dt = True
             else:
-                last_dt = user.last_active_at if user.last_active_at.tzinfo else user.last_active_at.replace(tzinfo=timezone.utc)
+                last_dt = last_active_dt if last_active_dt.tzinfo else last_active_dt.replace(tzinfo=timezone.utc)
                 if (now - last_dt).total_seconds() >= 60:
                     should_update_dt = True
 
             if should_update_dt:
-                user.last_active_at = now
-                try:
-                    await db.commit()
-                except Exception:
-                    await db.rollback()
+                async with open_ws_db_session(websocket, db) as write_db:
+                    try:
+                        await write_db.execute(
+                            update(User).where(User.id == user_id).values(last_active_at=now)
+                        )
+                        await write_db.commit()
+                        last_active_dt = now
+                    except Exception:
+                        await write_db.rollback()
 
             try:
                 msg = json.loads(raw_data)
                 ev = (msg.get("event") or msg.get("type") or "").lower()
                 if ev in ("heartbeat", "ping"):
-                    if not await revalidate_ws_membership(websocket, user.id, user_org_id, db):
+                    if not await revalidate_ws_membership(websocket, user_id, user_org_id, db):
                         break
                     await websocket.send_text(json.dumps({"event": "pong", "timestamp": now.isoformat()}))
                 elif ev in ("presence", "set_presence"):
                     new_pres = (msg.get("presence") or msg.get("status") or "").lower()
                     if new_pres in ("online", "away", "busy", "offline"):
-                        ws_manager.set_user_status(user.id, new_pres)
+                        ws_manager.set_user_status(user_id, new_pres)
                         await ws_manager.broadcast(
                             target_ws,
                             "presence_updated",

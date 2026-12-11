@@ -12,6 +12,9 @@ export const useNotifications = ({ autoConnect = true, inboxOnly = false } = {})
   const [error, setError] = useState(null);
   const wsRef = useRef(null);
   const currentUserId = authService.getCurrentUserSync()?.id;
+  const [activeOrgId, setActiveOrgId] = useState(
+    () => authService.getCurrentUserSync()?.organization_id || null
+  );
 
   const fetchNotifications = useCallback(async (params = {}) => {
     setLoading(true);
@@ -101,11 +104,27 @@ export const useNotifications = ({ autoConnect = true, inboxOnly = false } = {})
   }, [currentUserId, inboxOnly]);
 
   useEffect(() => {
+    if (typeof window === 'undefined') return undefined;
+    const handleAuthUserUpdated = (e) => {
+      const nextOrgId = e.detail?.organization_id || null;
+      if (nextOrgId && nextOrgId !== activeOrgId) {
+        setActiveOrgId(nextOrgId);
+      }
+    };
+    window.addEventListener('auth-user-updated', handleAuthUserUpdated);
+    return () => window.removeEventListener('auth-user-updated', handleAuthUserUpdated);
+  }, [activeOrgId]);
+
+  useEffect(() => {
     fetchNotifications();
-  }, [fetchNotifications]);
+  }, [fetchNotifications, activeOrgId]);
 
   useEffect(() => {
     if (!autoConnect) return;
+    if (wsRef.current) {
+      safeCloseWebSocket(wsRef.current);
+      wsRef.current = null;
+    }
     wsRef.current = connectNotificationsWebSocket(handleWsMessage);
     return () => {
       if (wsRef.current) {
@@ -113,7 +132,7 @@ export const useNotifications = ({ autoConnect = true, inboxOnly = false } = {})
         wsRef.current = null;
       }
     };
-  }, [autoConnect, handleWsMessage]);
+  }, [autoConnect, handleWsMessage, activeOrgId]);
 
   return {
     notifications,

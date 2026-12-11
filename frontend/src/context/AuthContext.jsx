@@ -71,8 +71,9 @@ export const AuthProvider = ({ children }) => {
       }
       return user;
     } catch (err) {
-      const is401 = err?.response?.status === 401 || err?.status === 401 || err?.cause === '401';
-      if (is401) {
+      const errStatus = err?.response?.status || err?.status;
+      const isAuthFailure = errStatus === 401 || errStatus === 403 || errStatus === 422 || err?.cause === '401';
+      if (isAuthFailure) {
         authService.setCurrentUserCache(null);
         if (isMountedRef.current) {
           autoRetryCountRef.current = 0;
