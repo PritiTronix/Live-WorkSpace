@@ -1,6 +1,7 @@
 import hashlib
 import hmac
 import re
+import secrets
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Optional, Union
@@ -77,16 +78,57 @@ def verify_password_fingerprint(stored_hash: str, token_fingerprint: str) -> boo
     return hmac.compare_digest(current_fp, token_fingerprint)
 
 
+def generate_opaque_token(nbytes: int = 32) -> str:
+    """Generate a high-entropy URL-safe opaque token."""
+    return secrets.token_urlsafe(nbytes)
+
+
+def hash_token_sha256(raw_token: str) -> str:
+    """Compute SHA-256 hex digest of an opaque refresh or invitation token."""
+    return hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+
+
+def generate_session_csrf_token(session_id: str) -> str:
+    """Generate a session-bound CSRF token (`nonce.hmac`) keyed by SECRET_KEY and AuthSession.id."""
+    if not session_id:
+        raise ValueError("session_id is required to generate a session-bound CSRF token.")
+    nonce = secrets.token_hex(16)
+    sig = hmac.new(
+        settings.SECRET_KEY.encode("utf-8"),
+        f"csrf:{session_id}:{nonce}".encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()[:32]
+    return f"{nonce}.{sig}"
+
+
+def verify_session_csrf_token(token: Optional[str], session_id: Optional[str]) -> bool:
+    """Verify in constant time that a CSRF token was bound to the given AuthSession.id."""
+    if not token or not session_id or "." not in token:
+        return False
+    nonce, sig = token.split(".", 1)
+    if not nonce or not sig:
+        return False
+    expected = hmac.new(
+        settings.SECRET_KEY.encode("utf-8"),
+        f"csrf:{session_id}:{nonce}".encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()[:32]
+    return hmac.compare_digest(sig, expected)
+
+
 def create_access_token(
     subject: Union[str, Any],
     role: Optional[str] = None,
     org_id: Optional[str] = None,
     email: Optional[str] = None,
     expires_delta: Optional[timedelta] = None,
+    session_id: Optional[str] = None,
+    token_version: Optional[int] = None,
 ) -> str:
     """
     Create a cryptographically signed JWT access token.
-    Includes jti (unique ID), iat, nbf, subject, role, and organization context.
+    Includes jti, iat, nbf, exp, subject, session_id (sid), token_version (tv),
+    role, and organization context.
     """
     now = datetime.now(timezone.utc)
     if expires_delta:
@@ -102,6 +144,10 @@ def create_access_token(
         "sub": str(subject),
         "type": "access",
     }
+    if session_id:
+        to_encode["sid"] = str(session_id)
+    if token_version is not None:
+        to_encode["tv"] = int(token_version)
     if role:
         to_encode["role"] = str(role)
     if org_id:
@@ -180,19 +226,23 @@ def create_password_reset_token(
 
 def create_email_verification_token(
     subject: Union[str, Any],
+    email: Optional[str] = None,
     expires_delta: Optional[timedelta] = None,
 ) -> str:
-    """Generate an email verification token."""
+    """Generate an email verification token bound to user ID and normalized email."""
     now = datetime.now(timezone.utc)
     if expires_delta:
         expire = now + expires_delta
     else:
         expire = now + timedelta(days=1)
-    to_encode = {
+    to_encode: Dict[str, Any] = {
         "jti": uuid.uuid4().hex,
         "iat": int(now.timestamp()),
+        "nbf": int(now.timestamp()),
         "exp": expire,
         "sub": str(subject),
         "type": "email_verification",
     }
+    if email:
+        to_encode["email"] = email.strip().lower()
     return jwt.encode(to_encode, settings.JWT_SECRET, algorithm=settings.ALGORITHM)

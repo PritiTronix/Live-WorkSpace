@@ -7,7 +7,8 @@ from pydantic import (
     field_validator, model_validator, ValidationInfo, field_serializer
 )
 from backend.app.core.security import validate_password_strength
-from backend.app.utils.address_builder import build_public_url
+from backend.app.utils.address_builder import build_public_url, refresh_avatar_url
+from backend.app.utils.email_validation import OptionalValidatedEmailStr, ValidatedEmailStr
 from backend.app.utils.user_prefs import extract_user_bio, extract_user_appearance
 
 
@@ -48,7 +49,7 @@ class UserBase(BaseSchema):
         if v and isinstance(v, str):
             if "dicebear.com" in v.lower():
                 return None
-            return build_public_url(v)
+            return refresh_avatar_url(v)
         return v
 
 
@@ -57,7 +58,7 @@ class UserUpdateRole(BaseSchema):
 
 
 class UserCreate(BaseSchema):
-    email: EmailStr
+    email: ValidatedEmailStr
     password: str
     full_name: str
     display_name: Optional[str] = None
@@ -288,7 +289,7 @@ class UserChangePassword(BaseSchema):
 
 
 class UserInviteRequest(BaseSchema):
-    email: EmailStr
+    email: ValidatedEmailStr
     role: str = "member"
     project_id: Optional[str] = None
     note: Optional[str] = None
@@ -305,7 +306,7 @@ class Token(BaseSchema):
 
 
 class TokenRefreshRequest(BaseSchema):
-    refresh_token: str
+    refresh_token: Optional[str] = None
 
 
 class OnboardingCompleteResponse(BaseSchema):
@@ -418,7 +419,7 @@ class JoinRequestUser(BaseSchema):
         if v and isinstance(v, str):
             if "dicebear.com" in v.lower():
                 return None
-            return build_public_url(v)
+            return refresh_avatar_url(v)
         return v
 
 
@@ -475,7 +476,7 @@ class ProjectMemberBase(BaseSchema):
 
 class ProjectMemberCreate(BaseSchema):
     user_id: Optional[str] = None
-    email: Optional[EmailStr] = None
+    email: OptionalValidatedEmailStr = None
     role: str = "developer"
     access_scope: Optional[str] = "Full Repository Write Access"
 
@@ -499,7 +500,7 @@ class ProjectInvitationBase(BaseSchema):
 
 
 class ProjectInvitationCreate(ProjectInvitationBase):
-    pass
+    email: ValidatedEmailStr
 
 
 class ProjectInvitationRead(ProjectInvitationBase):
@@ -1661,7 +1662,7 @@ class EmployeeWorkloadItem(BaseSchema):
         if v and isinstance(v, str):
             if "dicebear.com" in v.lower():
                 return None
-            return build_public_url(v)
+            return refresh_avatar_url(v)
         return v
 
 
@@ -1677,13 +1678,77 @@ class AnalyticsDashboardResponse(BaseSchema):
 
 
 class AnalyticsExportRequest(BaseSchema):
-    format: str = "csv"  # Only csv is currently supported
-    time_horizon: Optional[str] = "30d"
+    format: str = "csv"  # csv, xlsx, pdf
+    report_type: Optional[str] = "full"  # full, tickets, sla_rca, workload
+    time_horizon: Optional[str] = "30d"  # today, 7d, 30d, month, all
+    date_from: Optional[datetime] = None
+    date_to: Optional[datetime] = None
     project_id: Optional[str] = "all"
     severity: Optional[str] = "all"
     include_sla_audit: bool = True
     include_rca_breakdown: bool = True
     include_workload_charts: bool = True
+
+
+# --- Batch 13: Team / Squad Schemas ---
+
+class TeamMemberUserSummary(BaseSchema):
+    id: str
+    full_name: str
+    display_name: Optional[str] = None
+    email: str
+    avatar_url: Optional[str] = None
+    role: str = "member"
+    title: Optional[str] = None
+    department: Optional[str] = None
+    presence: Optional[str] = "offline"
+
+    @field_validator("avatar_url", mode="before")
+    @classmethod
+    def sanitize_avatar(cls, v: Optional[str]) -> Optional[str]:
+        if v and isinstance(v, str):
+            if "dicebear.com" in v.lower():
+                return None
+            return refresh_avatar_url(v)
+        return v
+
+
+class TeamMemberRead(BaseSchema):
+    id: str
+    team_id: str
+    user_id: str
+    created_at: datetime
+    user: Optional[TeamMemberUserSummary] = None
+
+
+class TeamCreate(BaseSchema):
+    name: str
+    description: Optional[str] = None
+    lead_id: Optional[str] = None
+    member_ids: List[str] = Field(default_factory=list)
+
+
+class TeamUpdate(BaseSchema):
+    name: Optional[str] = None
+    description: Optional[str] = None
+    lead_id: Optional[str] = None
+
+
+class TeamMemberAddRequest(BaseSchema):
+    user_ids: List[str] = Field(default_factory=list)
+
+
+class TeamRead(BaseSchema):
+    id: str
+    organization_id: str
+    name: str
+    description: Optional[str] = None
+    lead_id: Optional[str] = None
+    lead: Optional[TeamMemberUserSummary] = None
+    member_count: int = 0
+    members: List[TeamMemberRead] = Field(default_factory=list)
+    created_at: datetime
+    updated_at: Optional[datetime] = None
 
 
 # --- Batch 05: System Activity & Audit Log Schemas (Screens 02 & 03) ---

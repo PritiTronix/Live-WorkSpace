@@ -1,7 +1,7 @@
 import uuid
 from datetime import datetime, timezone
 from typing import Optional
-from sqlalchemy import CheckConstraint, String, Text, Boolean, Integer, DateTime, ForeignKey, Index, text, UniqueConstraint, JSON
+from sqlalchemy import CheckConstraint, String, Text, Boolean, Integer, DateTime, ForeignKey, Index, text, UniqueConstraint, JSON, func
 from sqlalchemy.orm import Mapped, mapped_column, relationship, synonym
 from backend.app.database import Base
 
@@ -62,6 +62,7 @@ class User(Base):
     reset_token_hash: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
     reset_token_expires_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     refresh_token_hash: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    token_version: Mapped[int] = mapped_column(Integer, default=0, server_default=text("0"), nullable=False)
     organization_id: Mapped[Optional[str]] = mapped_column(String(36), ForeignKey("organizations.id"), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
 
@@ -69,6 +70,10 @@ class User(Base):
     memberships: Mapped[list["Membership"]] = relationship(back_populates="user", cascade="all, delete-orphan")
     project_memberships: Mapped[list["ProjectMember"]] = relationship(back_populates="user", cascade="all, delete-orphan")
     led_projects: Mapped[list["Project"]] = relationship("Project", back_populates="lead", foreign_keys="[Project.lead_id]")
+
+    __table_args__ = (
+        Index("uq_users_email_lower", func.lower(email), unique=True),
+    )
 
 
 class Project(Base):
@@ -109,6 +114,11 @@ class Project(Base):
         "ProjectSLAPolicy", back_populates="project", uselist=False, cascade="all, delete-orphan"
     )
 
+    __table_args__ = (
+        Index("ix_projects_org_archived_updated", "organization_id", "is_archived", "updated_at"),
+        Index("ix_projects_org_visibility", "organization_id", "visibility"),
+    )
+
 
 class ProjectMember(Base):
     __tablename__ = "project_members"
@@ -119,6 +129,11 @@ class ProjectMember(Base):
     role: Mapped[str] = mapped_column(String(50), default="developer")  # owner, lead, maintainer, developer, qa, viewer, admin
     access_scope: Mapped[str] = mapped_column(String(100), default="Full Repository Write Access")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+    __table_args__ = (
+        UniqueConstraint("project_id", "user_id", name="uq_project_members_project_user"),
+        Index("ix_project_members_user_id", "user_id"),
+    )
 
     project: Mapped["Project"] = relationship(back_populates="members")
     user: Mapped["User"] = relationship(back_populates="project_memberships")
@@ -221,6 +236,13 @@ class Ticket(Base):
         "TicketSLAAlertEvent", back_populates="ticket", cascade="all, delete-orphan"
     )
 
+    __table_args__ = (
+        Index("ix_tickets_assignee_ack_status", "assignee_id", "ack_status", "status"),
+        Index("ix_tickets_project_created_at", "project_id", "created_at"),
+        Index("ix_tickets_deadline", "deadline"),
+        Index("ix_tickets_reporter_id", "reporter_id"),
+    )
+
     @property
     def is_breached(self) -> bool:
         from backend.app.services.sla import is_active_sla_breach
@@ -269,6 +291,10 @@ class TicketComment(Base):
     ticket: Mapped["Ticket"] = relationship(back_populates="comments")
     author: Mapped["User"] = relationship("User")
     attachments: Mapped[list["TicketAttachment"]] = relationship("TicketAttachment", back_populates="comment", lazy="selectin")
+
+    __table_args__ = (
+        Index("ix_ticket_comments_ticket_created", "ticket_id", "created_at"),
+    )
 
 
 class TicketAttachment(Base):
@@ -346,6 +372,10 @@ class TicketActivity(Base):
     ticket: Mapped["Ticket"] = relationship(back_populates="activities")
     actor: Mapped["User"] = relationship("User")
 
+    __table_args__ = (
+        Index("ix_ticket_activities_ticket_created", "ticket_id", "created_at"),
+    )
+
 
 class Discussion(Base):
     __tablename__ = "discussions"
@@ -362,6 +392,10 @@ class Discussion(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
     updated_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), onupdate=utc_now)
 
+    __table_args__ = (
+        Index("ix_discussions_project_pinned_created", "project_id", "is_pinned", "created_at"),
+    )
+
     project: Mapped["Project"] = relationship("Project")
     author: Mapped["User"] = relationship("User")
     comments: Mapped[list["DiscussionComment"]] = relationship(back_populates="discussion", cascade="all, delete-orphan")
@@ -376,6 +410,10 @@ class DiscussionComment(Base):
     author_id: Mapped[str] = mapped_column(String(36), ForeignKey("users.id"), nullable=False)
     content: Mapped[str] = mapped_column(Text, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+    __table_args__ = (
+        Index("ix_discussion_comments_disc_created", "discussion_id", "created_at"),
+    )
 
     discussion: Mapped["Discussion"] = relationship(back_populates="comments")
     author: Mapped["User"] = relationship("User")
@@ -457,6 +495,11 @@ class Task(Base):
     activities: Mapped[list["TaskActivity"]] = relationship(back_populates="task", cascade="all, delete-orphan")
     tickets: Mapped[list["Ticket"]] = relationship(back_populates="task")
 
+    __table_args__ = (
+        Index("ix_tasks_org_assignee_status", "organization_id", "assignee_id", "status"),
+        Index("ix_tasks_org_created_at", "organization_id", "created_at"),
+    )
+
 
 class TaskActivity(Base):
     __tablename__ = "task_activities"
@@ -494,6 +537,10 @@ class TaskComment(Base):
     task: Mapped["Task"] = relationship(back_populates="comments")
     author: Mapped["User"] = relationship("User")
 
+    __table_args__ = (
+        Index("ix_task_comments_task_created", "task_id", "created_at"),
+    )
+
 
 class TaskAttachment(Base):
     __tablename__ = "task_attachments"
@@ -506,6 +553,10 @@ class TaskAttachment(Base):
     task_id: Mapped[str] = mapped_column(String(36), ForeignKey("tasks.id"), nullable=False)
     uploader_id: Mapped[str] = mapped_column(String(36), ForeignKey("users.id"), nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+    __table_args__ = (
+        Index("ix_task_attachments_task_created", "task_id", "created_at"),
+    )
 
     task: Mapped["Task"] = relationship(back_populates="attachments")
     uploader: Mapped["User"] = relationship("User")
@@ -534,6 +585,10 @@ class Notification(Base):
     user: Mapped["User"] = relationship("User", foreign_keys=[user_id])
     actor: Mapped[Optional["User"]] = relationship("User", foreign_keys=[actor_id])
 
+    __table_args__ = (
+        Index("ix_notifications_user_org_read_created", "user_id", "organization_id", "is_read", "created_at"),
+    )
+
 
 class WorkspaceSetting(Base):
     __tablename__ = "workspace_settings"
@@ -560,14 +615,29 @@ class UserInvitation(Base):
     email: Mapped[str] = mapped_column(String(255), nullable=False, index=True)
     organization_id: Mapped[str] = mapped_column(String(36), ForeignKey("organizations.id"), nullable=False, index=True)
     role: Mapped[str] = mapped_column(String(50), default="member")
-    token: Mapped[str] = mapped_column(String(128), unique=True, index=True, nullable=False)
+    token: Mapped[Optional[str]] = mapped_column(String(128), unique=True, index=True, nullable=True)
+    token_hash: Mapped[Optional[str]] = mapped_column(String(64), unique=True, index=True, nullable=True)
     invited_by_id: Mapped[str] = mapped_column(String(36), ForeignKey("users.id"), nullable=False)
     status: Mapped[str] = mapped_column(String(50), default="pending")  # pending, accepted, expired, revoked
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    accepted_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    accepted_by_user_id: Mapped[Optional[str]] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    revoked_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    revoked_by_id: Mapped[Optional[str]] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    project_id: Mapped[Optional[str]] = mapped_column(
+        String(36), ForeignKey("projects.id", ondelete="SET NULL"), nullable=True
+    )
+    note: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
 
     organization: Mapped["Organization"] = relationship("Organization")
     invited_by: Mapped["User"] = relationship("User", foreign_keys=[invited_by_id])
+    accepted_by: Mapped[Optional["User"]] = relationship("User", foreign_keys=[accepted_by_user_id])
+    revoked_by: Mapped[Optional["User"]] = relationship("User", foreign_keys=[revoked_by_id])
 
 
 class RCARecord(Base):
@@ -679,6 +749,7 @@ class Membership(Base):
 
     __table_args__ = (
         UniqueConstraint("user_id", "organization_id", name="uq_memberships_user_org"),
+        Index("ix_memberships_org_status", "organization_id", "status"),
     )
 
     user: Mapped["User"] = relationship("User", back_populates="memberships")
@@ -791,4 +862,105 @@ class TicketSLAAlertEvent(Base):
 
     ticket: Mapped["Ticket"] = relationship("Ticket", back_populates="sla_alert_events")
     organization: Mapped["Organization"] = relationship("Organization")
+
+
+class AuthSession(Base):
+    __tablename__ = "auth_sessions"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=generate_uuid)
+    user_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    device_label: Mapped[Optional[str]] = mapped_column(String(120), nullable=True)
+    ip_hash: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
+    last_used_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, index=True)
+    revoked_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True, index=True)
+    revoked_reason: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+
+    user: Mapped["User"] = relationship("User")
+    refresh_tokens: Mapped[list["AuthRefreshToken"]] = relationship(
+        "AuthRefreshToken", back_populates="session", cascade="all, delete-orphan"
+    )
+
+
+class AuthRefreshToken(Base):
+    __tablename__ = "auth_refresh_tokens"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=generate_uuid)
+    session_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("auth_sessions.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    user_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    token_hash: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, index=True)
+    consumed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    revoked_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
+
+    session: Mapped["AuthSession"] = relationship("AuthSession", back_populates="refresh_tokens")
+    user: Mapped["User"] = relationship("User")
+
+
+class Team(Base):
+    __tablename__ = "teams"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=generate_uuid)
+    organization_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("organizations.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    name: Mapped[str] = mapped_column(String(120), nullable=False)
+    description: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    lead_id: Mapped[Optional[str]] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    created_by_id: Mapped[Optional[str]] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
+    updated_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), default=utc_now, onupdate=utc_now, nullable=True
+    )
+
+    organization: Mapped["Organization"] = relationship("Organization")
+    lead: Mapped[Optional["User"]] = relationship("User", foreign_keys=[lead_id])
+    members: Mapped[list["TeamMember"]] = relationship(
+        "TeamMember", back_populates="team", cascade="all, delete-orphan"
+    )
+
+    __table_args__ = (
+        Index("uq_teams_org_name_lower", "organization_id", func.lower(name), unique=True),
+        Index("ix_teams_org_created_at", "organization_id", "created_at"),
+    )
+
+
+class TeamMember(Base):
+    __tablename__ = "team_members"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=generate_uuid)
+    team_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("teams.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    user_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    organization_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("organizations.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    added_by_id: Mapped[Optional[str]] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
+
+    team: Mapped["Team"] = relationship("Team", back_populates="members")
+    user: Mapped["User"] = relationship("User", foreign_keys=[user_id])
+
+    __table_args__ = (
+        UniqueConstraint("team_id", "user_id", name="uq_team_members_team_user"),
+        Index("ix_team_members_org_user", "organization_id", "user_id"),
+    )
+
 

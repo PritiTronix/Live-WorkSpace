@@ -14,6 +14,7 @@ from sqlalchemy.orm import selectinload
 from sqlalchemy.ext.asyncio import AsyncSession
 from backend.app.core.config import settings
 from backend.app.core.websockets import ws_manager
+from backend.app.routes.files import _safe_header_filename
 from backend.app.services.membership_auth import (
     get_authorized_org_ids_sync,
     load_user_memberships,
@@ -567,6 +568,11 @@ async def list_discussions(
         s = f"%{search.strip()}%"
         filters.append(Discussion.title.ilike(s) | Discussion.content.ilike(s))
 
+    clean_topic = (topic or "").strip().lstrip("#").lower()
+    if clean_topic and clean_topic != "all":
+        tag_pat = f"%#{clean_topic}%"
+        filters.append(Discussion.title.ilike(tag_pat) | Discussion.content.ilike(tag_pat))
+
     query = (
         select(Discussion)
         .options(
@@ -581,17 +587,20 @@ async def list_discussions(
         .order_by(desc(Discussion.is_pinned), desc(Discussion.created_at))
     )
 
-    res = await db.execute(query)
-    discussions = res.scalars().all()
-
-    clean_topic = (topic or "").strip().lstrip("#").lower()
-    if clean_topic and clean_topic != "all":
-        discussions = [d for d in discussions if clean_topic in _extract_tags(d.title, d.content)]
-
-    if offset:
-        discussions = discussions[offset:]
-    if limit is not None:
-        discussions = discussions[:limit]
+    if not clean_topic or clean_topic == "all":
+        if offset:
+            query = query.offset(offset)
+        if limit is not None:
+            query = query.limit(limit)
+        res = await db.execute(query)
+        discussions = res.scalars().all()
+    else:
+        res = await db.execute(query)
+        discussions = [d for d in res.scalars().all() if clean_topic in _extract_tags(d.title, d.content)]
+        if offset:
+            discussions = discussions[offset:]
+        if limit is not None:
+            discussions = discussions[:limit]
 
     return await _serialize_discussions(discussions, current_user, db)
 
@@ -1469,7 +1478,7 @@ async def download_discussion_attachment(
             detail={"code": "not_found", "message": "Attachment file not found on storage"}
         )
 
-    filename = att.original_name or att.filename
+    filename = _safe_header_filename(att.original_name or att.filename)
     return FileResponse(
         path=candidate_path,
         filename=filename,
@@ -1508,7 +1517,7 @@ async def preview_discussion_attachment(
             detail={"code": "not_found", "message": "Attachment file not found on storage"}
         )
 
-    filename = att.original_name or att.filename
+    filename = _safe_header_filename(att.original_name or att.filename)
     return FileResponse(
         path=candidate_path,
         filename=filename,

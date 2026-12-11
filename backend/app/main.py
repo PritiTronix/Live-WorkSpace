@@ -11,11 +11,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from backend.app.core.config import settings
 from backend.app.routes import api_router
 from backend.app.database import engine, Base, AsyncSessionLocal, get_db
+from backend.app.services.sla_scheduler import sla_scheduler
 from backend.app.middleware import (
     SecurityHeadersMiddleware,
     RateLimitMiddleware,
     DevQueryLoggingMiddleware,
     CatchAllErrorMiddleware,
+    CSRFMiddleware,
 )
 
 logger = logging.getLogger(__name__)
@@ -23,10 +25,16 @@ logger = logging.getLogger(__name__)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    sla_scheduler.configure_from_settings()
+    if settings.SLA_BACKGROUND_MONITOR_ENABLED and not settings.is_testing:
+        sla_scheduler.start()
     logger.info("Application startup completed.")
-    yield
-    # Shutdown tasks: dispose engine pool
-    await engine.dispose()
+    try:
+        yield
+    finally:
+        await sla_scheduler.stop()
+        # Shutdown tasks: dispose engine pool after background tasks exit cleanly
+        await engine.dispose()
 
 
 def create_application() -> FastAPI:
@@ -39,6 +47,9 @@ def create_application() -> FastAPI:
         lifespan=lifespan,
     )
 
+    # CSRF double-submit & trusted origin middleware (inside CORS)
+    application.add_middleware(CSRFMiddleware)
+
     # CORS Configuration
     if settings.BACKEND_CORS_ORIGINS:
         application.add_middleware(
@@ -47,6 +58,7 @@ def create_application() -> FastAPI:
             allow_credentials=True,
             allow_methods=["*"],
             allow_headers=["*"],
+            expose_headers=["X-CSRF-Token"],
         )
 
     # Catch-all Error Handling Middleware (inside CORS middleware)

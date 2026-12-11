@@ -14,7 +14,7 @@ import {
   Loader2,
   FileText,
 } from 'lucide-react';
-import { apiClient, getApiErrorMessage } from '../../services/api';
+import { apiClient, authService, getApiErrorMessage } from '../../services/api';
 import { settingsService } from '../../services/settingsService';
 import { useAuth } from '../../context/AuthContext';
 import { useToast } from '../../context/ToastContext';
@@ -249,11 +249,7 @@ export const CompleteProfilePage = () => {
         avatar_url: finalAvatarUrl !== undefined ? finalAvatarUrl : updated.avatar_url,
       };
 
-      try {
-        localStorage.setItem('user', JSON.stringify(mergedUser));
-      } catch {
-        // ignore storage errors
-      }
+      authService.setCurrentUserCache(mergedUser);
       window.dispatchEvent(new CustomEvent('user-profile-updated', { detail: mergedUser }));
       window.dispatchEvent(new CustomEvent('auth-user-updated', { detail: mergedUser }));
       await refreshUser({ force: true, silent: true });

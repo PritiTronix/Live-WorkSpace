@@ -25,6 +25,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.exc import IntegrityError
 from backend.app.core.config import settings
 from backend.app.database import get_db
+from backend.app.utils.db_errors import is_unique_constraint_violation
 from backend.app.dependencies import get_current_active_user
 from backend.app.services.sla import (
     _as_utc,
@@ -42,6 +43,7 @@ from backend.app.services.sla import (
     resolve_effective_sla_policy_for_ticket,
 )
 from backend.app.services.sla_alerts import evaluate_and_dispatch_sla_alerts
+from backend.app.routes.files import _safe_header_filename
 from backend.app.routes.sla import DEFAULT_POLICIES
 from backend.app.routes.notifications import (
     create_in_app_notifications,
@@ -99,7 +101,7 @@ from backend.app.schemas import (
     TicketActivityRead,
     TicketHandoffRead,
 )
-from backend.app.core.websockets import ws_manager, authenticate_ws, revalidate_ws_membership
+from backend.app.core.websockets import ws_manager, authenticate_ws, revalidate_ws_membership, open_ws_db_session, ws_no_db
 from backend.app.services.membership_auth import (
     get_authorized_org_ids_sync,
     get_user_org_role_sync,
@@ -135,34 +137,35 @@ ALLOWED_ATTACHMENT_EXTENSIONS = set(getattr(settings, "ATTACHMENT_ALLOWED_EXTENS
 async def tickets_websocket_endpoint(
     websocket: WebSocket,
     workspace_id: str,
-    token: Optional[str] = Query(None),
-    db: AsyncSession = Depends(get_db)
+    db: Optional[AsyncSession] = Depends(ws_no_db)
 ):
     """Authenticated and workspace-scoped WebSocket endpoint for real-time ticket events."""
-    user = await authenticate_ws(websocket, token, db, required_workspace_id=workspace_id)
-    if not user:
-        return
+    async with open_ws_db_session(websocket, db) as auth_db:
+        user = await authenticate_ws(websocket, None, auth_db, required_workspace_id=workspace_id)
+        if not user:
+            return
+        user_id = user.id
+        target_ws = user.organization_id or workspace_id
 
-    target_ws = user.organization_id or workspace_id
-    await ws_manager.connect(websocket, target_ws, user_id=user.id)
+    await ws_manager.connect(websocket, target_ws, user_id=user_id)
     try:
         while True:
             try:
                 await asyncio.wait_for(websocket.receive_text(), timeout=45.0)
             except asyncio.TimeoutError:
                 if not await revalidate_ws_membership(
-                    websocket, user.id, target_ws, db, min_interval_seconds=45
+                    websocket, user_id, target_ws, db, min_interval_seconds=45
                 ):
                     break
                 continue
-            if not await revalidate_ws_membership(websocket, user.id, target_ws, db):
+            if not await revalidate_ws_membership(websocket, user_id, target_ws, db):
                 break
     except WebSocketDisconnect:
         pass
     except Exception:
         pass
     finally:
-        ws_manager.disconnect(websocket, target_ws, user_id=user.id)
+        ws_manager.disconnect(websocket, target_ws, user_id=user_id)
 
 
 # =========================================================================
@@ -284,6 +287,8 @@ async def get_ticket_stats(
             noload(Ticket.handoffs),
             noload(Ticket.assignee),
             noload(Ticket.reporter),
+            noload(Ticket.assigner),
+            noload(Ticket.task),
         )
         .join(Ticket.project)
         .where(*accessible_project_filter(current_user, allow_org_admin=False))
@@ -1018,8 +1023,11 @@ async def create_ticket(
                 await db.flush()
                 break
         except IntegrityError as exc:
-            err_str = str(exc.orig).lower() if hasattr(exc, "orig") else str(exc).lower()
-            if "ticket_number" in err_str or "unique constraint" in err_str or "unique" in err_str:
+            if is_unique_constraint_violation(
+                exc,
+                constraint_names=("tickets_ticket_number_key", "ix_tickets_ticket_number", "uq_tickets_ticket_number"),
+                column_tokens=("tickets.ticket_number", "ticket_number"),
+            ):
                 if attempt == MAX_RETRIES - 1:
                     raise HTTPException(
                         status_code=status.HTTP_409_CONFLICT,
@@ -2730,7 +2738,7 @@ async def download_ticket_attachment(
     if not candidate_path or not os.path.exists(candidate_path) or not os.path.isfile(candidate_path):
         raise HTTPException(status_code=404, detail={"code": "not_found", "message": "Attachment file not found on storage"})
 
-    filename = att.original_name or att.filename
+    filename = _safe_header_filename(att.original_name or att.filename)
     return FileResponse(
         path=candidate_path,
         filename=filename,
@@ -2776,7 +2784,7 @@ async def preview_ticket_attachment(
     if not candidate_path or not os.path.exists(candidate_path) or not os.path.isfile(candidate_path):
         raise HTTPException(status_code=404, detail={"code": "not_found", "message": "Attachment file not found on storage"})
 
-    filename = att.original_name or att.filename
+    filename = _safe_header_filename(att.original_name or att.filename)
     return FileResponse(
         path=candidate_path,
         filename=filename,

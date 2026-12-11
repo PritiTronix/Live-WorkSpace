@@ -596,7 +596,9 @@ async def test_tenant_isolation_restricted_projects_viewer_and_revoked_membershi
             json={"organization_id": test_env["org2_id"]},
         )
         assert r_switch.status_code == 200
-        org2_token = r_switch.json()["access_token"]
+        org2_token = r_switch.cookies.get("lw_access_token") or r_switch.json().get("access_token")
+        assert org2_token
+        client.cookies.clear()
 
         r_u1_org2 = await client.get(
             "/api/v1/tickets/pending-acknowledgments",

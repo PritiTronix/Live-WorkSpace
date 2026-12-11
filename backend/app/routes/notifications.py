@@ -5,6 +5,7 @@ strictly scoped to current user and tenant organization.
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 from datetime import datetime, timezone
@@ -16,12 +17,13 @@ from fastapi import APIRouter, Depends, HTTPException, Query, WebSocket, WebSock
 from pydantic import BaseModel
 from sqlalchemy import select, func, desc, update, or_
 from sqlalchemy.orm import selectinload
+from sqlalchemy.orm.attributes import set_committed_value
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.app.database import get_db
 from backend.app.dependencies import get_current_active_user
 from backend.app.models import Notification, User, Membership, Ticket, Project, Task, Discussion, RCARecord
-from backend.app.core.websockets import ws_manager, authenticate_ws, revalidate_ws_membership
+from backend.app.core.websockets import ws_manager, authenticate_ws, revalidate_ws_membership, open_ws_db_session, ws_no_db
 from backend.app.services.membership_auth import get_loaded_memberships_sync
 from backend.app.services.project_auth import get_accessible_project_ids
 
@@ -475,6 +477,9 @@ async def list_notifications(
 ):
     """Return paginated notifications strictly scoped to the authenticated user within their organization."""
     user_org_id = _get_user_org_id(current_user)
+    if not user_org_id:
+        return NotificationListResponse(items=[], total=0, unread_count=0, page=page, page_size=page_size)
+
     base_filter = [
         Notification.user_id == current_user.id,
         Notification.organization_id == user_org_id,
@@ -484,26 +489,69 @@ async def list_notifications(
     if type and type.lower() != "all":
         base_filter.append(Notification.type == type.lower())
 
-    all_res = await db.execute(
-        select(Notification)
-        .options(selectinload(Notification.actor))
-        .where(*base_filter)
-        .order_by(desc(Notification.created_at))
+    accessible_project_ids = set(
+        await get_accessible_project_ids(db, current_user, organization_id=user_org_id)
     )
-    all_stream_notifs = all_res.scalars().all()
-    accessible_stream_notifs, accessible_project_ids = await _filter_accessible_notifications(
-        db, current_user, all_stream_notifs, user_org_id
-    )
+    inaccessible_stmt = select(Project.id).where(Project.organization_id == user_org_id)
+    if accessible_project_ids:
+        inaccessible_stmt = inaccessible_stmt.where(~Project.id.in_(accessible_project_ids))
+    has_excluded_projects = bool((await db.execute(inaccessible_stmt.limit(1))).first())
 
-    unread_count = sum(1 for n in accessible_stream_notifs if not n.is_read)
-    filtered_notifs = (
-        [n for n in accessible_stream_notifs if not n.is_read]
-        if unread_only
-        else accessible_stream_notifs
-    )
-    total = len(filtered_notifs)
-    start_idx = (page - 1) * page_size
-    notifications = filtered_notifs[start_idx : start_idx + page_size]
+    if not has_excluded_projects:
+        unread_count = (
+            await db.execute(
+                select(func.count(Notification.id)).where(*base_filter, Notification.is_read.is_(False))
+            )
+        ).scalar_one() or 0
+        list_filter = [*base_filter, Notification.is_read.is_(False)] if unread_only else base_filter
+        total = (
+            unread_count
+            if unread_only
+            else ((await db.execute(select(func.count(Notification.id)).where(*list_filter))).scalar_one() or 0)
+        )
+        page_res = await db.execute(
+            select(Notification)
+            .options(selectinload(Notification.actor))
+            .where(*list_filter)
+            .order_by(desc(Notification.created_at))
+            .offset((page - 1) * page_size)
+            .limit(page_size)
+        )
+        notifications = page_res.scalars().all()
+    else:
+        all_res = await db.execute(
+            select(Notification)
+            .where(*base_filter)
+            .order_by(desc(Notification.created_at))
+        )
+        all_stream_notifs = all_res.scalars().all()
+        accessible_stream_notifs, accessible_project_ids = await _filter_accessible_notifications(
+            db,
+            current_user,
+            all_stream_notifs,
+            user_org_id,
+            accessible_project_ids=accessible_project_ids,
+        )
+
+        unread_count = sum(1 for n in accessible_stream_notifs if not n.is_read)
+        filtered_notifs = (
+            [n for n in accessible_stream_notifs if not n.is_read]
+            if unread_only
+            else accessible_stream_notifs
+        )
+        total = len(filtered_notifs)
+        start_idx = (page - 1) * page_size
+        notifications = filtered_notifs[start_idx : start_idx + page_size]
+
+        actor_ids = {n.actor_id for n in notifications if n.actor_id}
+        if actor_ids:
+            actors_res = await db.execute(select(User).where(User.id.in_(actor_ids)))
+            actors_by_id = {u.id: u for u in actors_res.scalars().all()}
+            for n in notifications:
+                set_committed_value(n, "actor", actors_by_id.get(n.actor_id) if n.actor_id else None)
+        else:
+            for n in notifications:
+                set_committed_value(n, "actor", None)
 
     user_ids = {
         n.target_id
@@ -745,68 +793,84 @@ async def mark_all_notifications_read(
 async def notifications_ws(
     websocket: WebSocket,
     workspace_id: Optional[str] = None,
-    token: Optional[str] = Query(None),
-    db: AsyncSession = Depends(get_db),
+    db: Optional[AsyncSession] = Depends(ws_no_db),
 ):
     """
     Authenticated WebSocket endpoint for real-time notification events.
-    Strictly isolated per-user connection.
+    Strictly isolated per-user connection; releases DB pool connections while idle.
     """
-    user = await authenticate_ws(websocket, token, db, required_workspace_id=workspace_id)
-    if not user:
-        return
+    async with open_ws_db_session(websocket, db) as auth_db:
+        user = await authenticate_ws(websocket, None, auth_db, required_workspace_id=workspace_id)
+        if not user:
+            return
 
-    user_org_id = _get_user_org_id(user)
-    target_ws = workspace_id or user_org_id
-    await ws_manager.connect(websocket, target_ws, user_id=user.id)
+        user_id = user.id
+        user_org_id = _get_user_org_id(user)
+        target_ws = workspace_id or user_org_id
+        last_active_dt = user.last_active_at
 
-    # Send current unread count on connect (filtered for restricted project visibility)
-    unread_res = await db.execute(
-        select(Notification).where(
-            Notification.user_id == user.id,
-            Notification.organization_id == user_org_id,
-            Notification.is_read.is_(False),
+        # Send current unread count on connect (filtered for restricted project visibility)
+        unread_res = await auth_db.execute(
+            select(Notification).where(
+                Notification.user_id == user_id,
+                Notification.organization_id == user_org_id,
+                Notification.is_read.is_(False),
+            )
         )
-    )
-    visible_unread, _ = await _filter_accessible_notifications(
-        db, user, unread_res.scalars().all(), user_org_id
-    )
-    unread = len(visible_unread)
+        visible_unread, _ = await _filter_accessible_notifications(
+            auth_db, user, unread_res.scalars().all(), user_org_id
+        )
+        unread = len(visible_unread)
+
+    await ws_manager.connect(websocket, target_ws, user_id=user_id)
     await websocket.send_text(json.dumps({"event": "init", "unread_count": unread}))
 
     try:
         while True:
-            raw_data = await websocket.receive_text()
+            try:
+                raw_data = await asyncio.wait_for(websocket.receive_text(), timeout=45.0)
+            except asyncio.TimeoutError:
+                if not await revalidate_ws_membership(
+                    websocket, user_id, user_org_id, db, min_interval_seconds=45
+                ):
+                    break
+                continue
+            if not await revalidate_ws_membership(websocket, user_id, user_org_id, db):
+                break
             now = datetime.now(timezone.utc)
-            ws_manager.touch_user_activity(user.id, now)
+            ws_manager.touch_user_activity(user_id, now)
 
             # Throttle last_active_at update to at most once per minute
             should_update_dt = False
-            if not user.last_active_at:
+            if not last_active_dt:
                 should_update_dt = True
             else:
-                last_dt = user.last_active_at if user.last_active_at.tzinfo else user.last_active_at.replace(tzinfo=timezone.utc)
+                last_dt = last_active_dt if last_active_dt.tzinfo else last_active_dt.replace(tzinfo=timezone.utc)
                 if (now - last_dt).total_seconds() >= 60:
                     should_update_dt = True
 
             if should_update_dt:
-                user.last_active_at = now
-                try:
-                    await db.commit()
-                except Exception:
-                    await db.rollback()
+                async with open_ws_db_session(websocket, db) as write_db:
+                    try:
+                        await write_db.execute(
+                            update(User).where(User.id == user_id).values(last_active_at=now)
+                        )
+                        await write_db.commit()
+                        last_active_dt = now
+                    except Exception:
+                        await write_db.rollback()
 
             try:
                 msg = json.loads(raw_data)
                 ev = (msg.get("event") or msg.get("type") or "").lower()
                 if ev in ("heartbeat", "ping"):
-                    if not await revalidate_ws_membership(websocket, user.id, user_org_id, db):
+                    if not await revalidate_ws_membership(websocket, user_id, user_org_id, db):
                         break
                     await websocket.send_text(json.dumps({"event": "pong", "timestamp": now.isoformat()}))
                 elif ev in ("presence", "set_presence"):
                     new_pres = (msg.get("presence") or msg.get("status") or "").lower()
                     if new_pres in ("online", "away", "busy", "offline"):
-                        ws_manager.set_user_status(user.id, new_pres)
+                        ws_manager.set_user_status(user_id, new_pres)
                         await ws_manager.broadcast(
                             target_ws,
                             "presence_updated",

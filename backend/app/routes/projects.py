@@ -6,11 +6,14 @@ from datetime import datetime, timezone
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import select, or_, and_, desc, func, delete, case
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import selectinload, joinedload, noload
 from sqlalchemy.ext.asyncio import AsyncSession
 from backend.app.database import get_db
 from backend.app.dependencies import get_current_active_user, get_current_user_id, require_roles
 from backend.app.core.websockets import ws_manager
+from backend.app.utils.db_errors import is_unique_constraint_violation
+from backend.app.utils.email_validation import normalize_email_for_lookup
 from backend.app.services.membership_auth import (
     get_user_org_role_sync,
     normalize_org_role,
@@ -233,42 +236,93 @@ async def list_projects(
 
     project_ids = [p.id for p in projects]
 
-    # Batch load tasks and tickets across projects in 2 queries to eliminate N+1 problem, strictly tenant-scoped
-    tasks_res = await db.execute(
-        select(Task).where(
+    # Batch compute task and ticket metrics in SQL (avoids loading full ORM graphs & Ticket selectin relationships)
+    task_stats_res = await db.execute(
+        select(
+            Task.project_id,
+            func.count(Task.id).label("total_tasks"),
+            func.coalesce(
+                func.sum(
+                    case(
+                        (func.lower(Task.status).in_(["done", "completed", "resolved"]), 1),
+                        else_=0,
+                    )
+                ),
+                0,
+            ).label("completed_tasks"),
+        )
+        .where(
             Task.project_id.in_(project_ids),
             Task.organization_id == current_user.organization_id,
         )
+        .group_by(Task.project_id)
     )
-    all_tasks = tasks_res.scalars().all()
-    tasks_by_proj: Dict[str, list] = {pid: [] for pid in project_ids}
-    for t in all_tasks:
-        if t.project_id in tasks_by_proj:
-            tasks_by_proj[t.project_id].append(t)
+    task_stats_by_proj = {
+        row.project_id: (int(row.total_tasks or 0), int(row.completed_tasks or 0))
+        for row in task_stats_res.all()
+    }
 
-    tickets_res = await db.execute(
-        select(Ticket).where(
-            Ticket.project_id.in_(project_ids),
+    ticket_stats_res = await db.execute(
+        select(
+            Ticket.project_id,
+            func.coalesce(
+                func.sum(
+                    case(
+                        (~func.lower(Ticket.status).in_(["closed", "resolved"]), 1),
+                        else_=0,
+                    )
+                ),
+                0,
+            ).label("open_tickets"),
+            func.coalesce(
+                func.sum(
+                    case(
+                        (
+                            and_(
+                                func.lower(Ticket.severity) == "blocker",
+                                func.lower(Ticket.status) != "closed",
+                            ),
+                            1,
+                        ),
+                        else_=0,
+                    )
+                ),
+                0,
+            ).label("blocker_tickets"),
+            func.coalesce(
+                func.sum(
+                    case(
+                        (
+                            and_(
+                                func.lower(Ticket.severity) == "critical",
+                                func.lower(Ticket.status) != "closed",
+                            ),
+                            1,
+                        ),
+                        else_=0,
+                    )
+                ),
+                0,
+            ).label("critical_tickets"),
         )
+        .where(Ticket.project_id.in_(project_ids))
+        .group_by(Ticket.project_id)
     )
-    all_tickets = tickets_res.scalars().all()
-    tickets_by_proj: Dict[str, list] = {pid: [] for pid in project_ids}
-    for tk in all_tickets:
-        if tk.project_id in tickets_by_proj:
-            tickets_by_proj[tk.project_id].append(tk)
+    ticket_stats_by_proj = {
+        row.project_id: (
+            int(row.open_tickets or 0),
+            int(row.blocker_tickets or 0),
+            int(row.critical_tickets or 0),
+        )
+        for row in ticket_stats_res.all()
+    }
 
     response_list = []
     for proj in projects:
-        p_tasks = tasks_by_proj.get(proj.id, [])
-        p_tickets = tickets_by_proj.get(proj.id, [])
-
-        total_tasks = len(p_tasks)
-        completed_tasks = sum(1 for t in p_tasks if (t.status or "").lower() in ("done", "completed", "resolved"))
+        total_tasks, completed_tasks = task_stats_by_proj.get(proj.id, (0, 0))
         sprint_progress = round((completed_tasks / total_tasks * 100)) if total_tasks > 0 else 0
 
-        open_tickets = sum(1 for tk in p_tickets if (tk.status or "").lower() not in ("closed", "resolved"))
-        blocker_tickets = sum(1 for tk in p_tickets if (tk.severity or "").lower() == "blocker" and (tk.status or "").lower() != "closed")
-        critical_tickets = sum(1 for tk in p_tickets if (tk.severity or "").lower() == "critical" and (tk.status or "").lower() != "closed")
+        open_tickets, blocker_tickets, critical_tickets = ticket_stats_by_proj.get(proj.id, (0, 0, 0))
 
         attention_severity = None
         attention_text = None
@@ -312,9 +366,55 @@ async def create_project(
     if not org_id:
         raise HTTPException(status_code=400, detail="User must belong to an organization to create projects")
 
-    key = project_in.key
-    if not key or not key.strip():
-        key = generate_key_from_name(project_in.name)
+    raw_key = (project_in.key or "").strip()
+    if raw_key:
+        key = raw_key.upper()
+        if len(key) > 20:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail={"code": "invalid_project_key", "message": "Project key must be at most 20 characters."},
+            )
+        dup_key = (
+            await db.execute(
+                select(Project.id)
+                .where(
+                    Project.organization_id == org_id,
+                    func.lower(Project.key) == key.lower(),
+                )
+                .limit(1)
+            )
+        ).first()
+        if dup_key:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={
+                    "code": "duplicate_project_key",
+                    "message": f"A project with key '{key}' already exists in this organization.",
+                },
+            )
+    else:
+        base_key = (generate_key_from_name(project_in.name) or "PROJ")[:20]
+        existing_keys = {
+            (k or "").lower()
+            for k in (
+                await db.execute(
+                    select(Project.key).where(
+                        Project.organization_id == org_id,
+                        func.lower(Project.key).like(f"{base_key.lower()}%"),
+                    )
+                )
+            ).scalars().all()
+        }
+        key = base_key
+        if key.lower() in existing_keys:
+            suffix_num = 2
+            while True:
+                suffix = str(suffix_num)
+                candidate = f"{base_key[: max(1, 20 - len(suffix))]}{suffix}"
+                if candidate.lower() not in existing_keys:
+                    key = candidate
+                    break
+                suffix_num += 1
 
     lead_id = project_in.lead_id or current_user.id
     now = datetime.now(timezone.utc)
@@ -349,10 +449,12 @@ async def create_project(
     )
     db.add(owner_member)
 
-    # Add other contributors if specified
+    # Add other contributors if specified (deduplicated to respect uq_project_members_project_user)
     if project_in.contributor_ids:
+        seen_member_ids = {lead_id}
         for user_id in project_in.contributor_ids:
-            if user_id != lead_id:
+            if user_id and user_id not in seen_member_ids:
+                seen_member_ids.add(user_id)
                 member = ProjectMember(
                     project_id=new_project.id,
                     user_id=user_id,
@@ -1016,6 +1118,41 @@ async def update_project(
     contributor_ids = update_data.pop("contributor_ids", None)
     visibility_changed = "visibility" in update_data and update_data.get("visibility") != project.visibility
 
+    if "key" in update_data:
+        raw_new_key = (update_data.get("key") or "").strip()
+        if not raw_new_key:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail={"code": "invalid_project_key", "message": "Project key cannot be empty."},
+            )
+        new_key = raw_new_key.upper()
+        if len(new_key) > 20:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail={"code": "invalid_project_key", "message": "Project key must be at most 20 characters."},
+            )
+        if new_key.lower() != (project.key or "").lower():
+            dup_key = (
+                await db.execute(
+                    select(Project.id)
+                    .where(
+                        Project.organization_id == project.organization_id,
+                        func.lower(Project.key) == new_key.lower(),
+                        Project.id != project.id,
+                    )
+                    .limit(1)
+                )
+            ).first()
+            if dup_key:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail={
+                        "code": "duplicate_project_key",
+                        "message": f"A project with key '{new_key}' already exists in this organization.",
+                    },
+                )
+        update_data["key"] = new_key
+
     for field, val in update_data.items():
         setattr(project, field, val)
 
@@ -1316,13 +1453,20 @@ async def add_project_member(
         if not target_user:
             raise HTTPException(status_code=404, detail="User not found in organization")
     elif member_in.email:
+        email_clean = normalize_email_for_lookup(str(member_in.email))
         u_res = await db.execute(
             select(User).where(
-                User.email == str(member_in.email).lower(),
+                func.lower(User.email) == email_clean,
                 User.organization_id == current_user.organization_id
             )
         )
-        target_user = u_res.scalars().first()
+        matched_users = u_res.scalars().all()
+        if len(matched_users) > 1:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Multiple legacy account records share this normalized email.",
+            )
+        target_user = matched_users[0] if matched_users else None
 
     now = datetime.now(timezone.utc)
     normalized_role = (member_in.role or "developer").lower()
@@ -1352,7 +1496,20 @@ async def add_project_member(
             created_at=now,
         )
         db.add(new_member)
-        await db.commit()
+        try:
+            await db.commit()
+        except IntegrityError as exc:
+            await db.rollback()
+            if is_unique_constraint_violation(
+                exc,
+                constraint_names=("uq_project_members_project_user",),
+                column_tokens=("project_members.project_id", "project_members.user_id"),
+            ):
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="User is already a member of this project.",
+                )
+            raise
 
         res = await db.execute(
             select(ProjectMember)
@@ -1362,9 +1519,10 @@ async def add_project_member(
         return ProjectMemberRead.model_validate(res.scalars().first())
 
     elif member_in.email:
+        email_clean = normalize_email_for_lookup(str(member_in.email))
         inv = ProjectInvitation(
             project_id=project_id,
-            email=str(member_in.email).lower(),
+            email=email_clean,
             role=normalized_role,
             invited_by_id=current_user.id,
             status="pending",

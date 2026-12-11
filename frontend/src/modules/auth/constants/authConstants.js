@@ -73,7 +73,7 @@ export const AUTH_TEXT = {
   networkError: 'Unable to connect to the server. Please check your connection.',
   termsRequiredError: 'You must agree to the Terms of Service and Privacy Policy.',
   nameRequiredError: 'Please enter your full name.',
-  emailInvalidError: 'Please enter a valid work email address.',
+  emailInvalidError: 'Please enter a valid email address (e.g., name@company.com).',
   duplicateEmailError: 'A user with this email address already exists.',
 };
 

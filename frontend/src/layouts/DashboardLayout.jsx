@@ -10,6 +10,7 @@ import { taskService } from '../modules/tasks/services/taskService';
 import CreateTicketModal from '../modules/tickets/components/CreateTicketModal';
 import CreateProjectModal from '../modules/projects/CreateProjectModal';
 import InviteMemberModal from '../modules/members/components/InviteMemberModal';
+import CreateEditTeamModal from '../modules/members/components/CreateEditTeamModal';
 import FileUploadModal from '../modules/files/components/FileUploadModal';
 import CreateDiscussionModal from '../modules/discussions/components/CreateDiscussionModal';
 import KeyboardShortcutsModal from '../components/modals/KeyboardShortcutsModal';
@@ -51,6 +52,7 @@ export const DashboardLayout = () => {
   const [isCreateTicketModalOpen, setIsCreateTicketModalOpen] = useState(false);
   const [isCreateProjectModalOpen, setIsCreateProjectModalOpen] = useState(false);
   const [isInviteMemberModalOpen, setIsInviteMemberModalOpen] = useState(false);
+  const [isCreateTeamModalOpen, setIsCreateTeamModalOpen] = useState(false);
   const [isFileUploadModalOpen, setIsFileUploadModalOpen] = useState(false);
   const [isCreateDiscussionModalOpen, setIsCreateDiscussionModalOpen] = useState(false);
   const [isShortcutsOpen, setIsShortcutsOpen] = useState(false);
@@ -177,20 +179,11 @@ export const DashboardLayout = () => {
       if (orgName) setWorkspaceName(orgName);
     });
 
-    const handleWorkspaceSettingsUpdated = (e) => {
-      if (e.detail?.name) {
-        setWorkspaceName(e.detail.name);
-      }
-    };
-    const handleAuthUserUpdated = (e) => {
-      const u = e.detail;
-      const orgName = u?.organization?.name || u?.organization_summary?.name || u?.memberships?.[0]?.name || u?.memberships?.[0]?.organization_name;
-      if (orgName) setWorkspaceName(orgName);
-    };
-    window.addEventListener('workspace-settings-updated', handleWorkspaceSettingsUpdated);
-    window.addEventListener('auth-user-updated', handleAuthUserUpdated);
+    let activeOrgId = authService.getCurrentUserSync()?.organization_id || null;
+    let ws = null;
+    let notifWs = null;
 
-    const ws = connectDashboardWebSocket((event) => {
+    const handleDashboardWsEvent = (event) => {
       const evName = (event?.event || event?.type || '').toLowerCase();
       if (
         evName === 'metrics_update' ||
@@ -211,9 +204,9 @@ export const DashboardLayout = () => {
       ) {
         scheduleRefreshBadges();
       }
-    });
+    };
 
-    const notifWs = connectNotificationsWebSocket((event) => {
+    const handleNotifWsEvent = (event) => {
       if (
         event?.event === 'init' ||
         event?.event === 'new_notification' ||
@@ -222,7 +215,35 @@ export const DashboardLayout = () => {
       ) {
         scheduleRefreshBadges();
       }
-    });
+    };
+
+    const startSockets = () => {
+      if (ws) safeCloseWebSocket(ws);
+      if (notifWs) safeCloseWebSocket(notifWs);
+      ws = connectDashboardWebSocket(handleDashboardWsEvent);
+      notifWs = connectNotificationsWebSocket(handleNotifWsEvent);
+    };
+
+    const handleWorkspaceSettingsUpdated = (e) => {
+      if (e.detail?.name) {
+        setWorkspaceName(e.detail.name);
+      }
+    };
+    const handleAuthUserUpdated = (e) => {
+      const u = e.detail;
+      const orgName = u?.organization?.name || u?.organization_summary?.name || u?.memberships?.[0]?.name || u?.memberships?.[0]?.organization_name;
+      if (orgName) setWorkspaceName(orgName);
+      const nextOrgId = u?.organization_id || null;
+      if (nextOrgId && nextOrgId !== activeOrgId) {
+        activeOrgId = nextOrgId;
+        startSockets();
+        scheduleRefreshBadges();
+      }
+    };
+    window.addEventListener('workspace-settings-updated', handleWorkspaceSettingsUpdated);
+    window.addEventListener('auth-user-updated', handleAuthUserUpdated);
+
+    startSockets();
 
     const handleNotifUpdate = () => {
       scheduleRefreshBadges();
@@ -432,6 +453,8 @@ export const DashboardLayout = () => {
       setIsCreateTicketModalOpen(true);
     } else if (actionType === 'INVITE_MEMBER') {
       setIsInviteMemberModalOpen(true);
+    } else if (actionType === 'CREATE_TEAM') {
+      setIsCreateTeamModalOpen(true);
     } else if (actionType === 'UPLOAD_DOC') {
       setIsFileUploadModalOpen(true);
     } else if (actionType === 'POST_ANNOUNCEMENT') {
@@ -638,6 +661,16 @@ export const DashboardLayout = () => {
         onMemberInvited={() => {
           setIsInviteMemberModalOpen(false);
           toast.success('Workspace invitation sent.');
+        }}
+      />
+
+      <CreateEditTeamModal
+        isOpen={isCreateTeamModalOpen}
+        onClose={() => setIsCreateTeamModalOpen(false)}
+        onSaved={(created) => {
+          setIsCreateTeamModalOpen(false);
+          window.dispatchEvent(new CustomEvent('team-updated', { detail: created }));
+          toast.success(`Squad "${created.name}" created successfully.`);
         }}
       />
 

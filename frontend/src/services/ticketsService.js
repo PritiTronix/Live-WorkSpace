@@ -3,9 +3,14 @@ import {
   authService,
   buildWebSocketUrl,
   notifyWorkspaceAccessRevoked,
+  refreshAuthSessionForWebSocket,
   safeCloseWebSocket,
   resolveApiUrl,
 } from './api';
+import {
+  isWsWorkspaceRevocationClose,
+  shouldAttemptWsAuthRefresh,
+} from '../utils/authCookieHelpers';
 
 /**
  * Tickets API Service
@@ -217,22 +222,11 @@ export const ticketsService = {
 export const getAuthenticatedWorkspaceId = (explicitWorkspaceId) => {
   // Authoritative tenant identity from authenticated session
   const user = authService.getCurrentUserSync();
-  const authenticatedOrgId =
+  const authoritativeOrgId =
     user?.organization_id ||
     user?.organization?.id ||
     user?.workspace_id ||
     null;
-
-  let storedUserOrgId = null;
-  try {
-    const userStr = localStorage.getItem('user');
-    if (userStr) {
-      const parsed = JSON.parse(userStr);
-      storedUserOrgId = parsed?.organization_id || parsed?.organization?.id || parsed?.workspace_id || null;
-    }
-  } catch {}
-
-  const authoritativeOrgId = authenticatedOrgId || storedUserOrgId;
 
   // Validate explicit workspace ID against authenticated tenant identity
   if (
@@ -261,22 +255,23 @@ export const getAuthenticatedWorkspaceId = (explicitWorkspaceId) => {
  * Real-time WebSocket connection for ticket events scoped strictly to authenticated workspace.
  */
 export const createTicketsWebSocket = (workspaceId, onEvent, onStatusChange) => {
-  const token = localStorage.getItem('access_token');
+  const user = authService.getCurrentUserSync();
   const resolvedWorkspaceId = getAuthenticatedWorkspaceId(workspaceId);
 
-  // If token or workspace ID is missing, safely transition to disconnected state without connecting
-  if (!token || !resolvedWorkspaceId) {
+  // If user session or workspace ID is missing, transition to disconnected state without connecting
+  if (!user?.id || !resolvedWorkspaceId) {
     if (typeof onStatusChange === 'function') onStatusChange(false);
     const noopCleanup = () => {};
     noopCleanup.close = noopCleanup;
     return noopCleanup;
   }
 
-  const wsUrl = buildWebSocketUrl(`/api/v1/tickets/ws/${encodeURIComponent(resolvedWorkspaceId)}`, token);
+  const wsUrl = buildWebSocketUrl(`/api/v1/tickets/ws/${encodeURIComponent(resolvedWorkspaceId)}`);
 
   let ws = null;
   let retryTimer = null;
   let isDisposed = false;
+  let authRefreshAttempted = false;
 
   const clearExistingTimer = () => {
     if (retryTimer) {
@@ -315,6 +310,7 @@ export const createTicketsWebSocket = (workspaceId, onEvent, onStatusChange) => 
           ws = null;
           return;
         }
+        authRefreshAttempted = false;
         if (typeof onStatusChange === 'function') onStatusChange(true);
       };
 
@@ -343,11 +339,21 @@ export const createTicketsWebSocket = (workspaceId, onEvent, onStatusChange) => 
       ws.onclose = (event) => {
         if (isDisposed) return;
         if (typeof onStatusChange === 'function') onStatusChange(false);
+        if (shouldAttemptWsAuthRefresh(event, authRefreshAttempted)) {
+          authRefreshAttempted = true;
+          refreshAuthSessionForWebSocket().then((ok) => {
+            if (!isDisposed && ok) {
+              scheduleReconnect();
+            } else {
+              cleanup();
+            }
+          });
+          return;
+        }
         // Do not reconnect on normal closure (1000) or authentication / policy violation (1008)
         if (event && (event.code === 1000 || event.code === 1008 || event.code === 1003)) {
-          isDisposed = true;
-          clearExistingTimer();
-          if (event.code === 1008 && event.reason && !event.reason.includes('token')) {
+          cleanup();
+          if (isWsWorkspaceRevocationClose(event)) {
             notifyWorkspaceAccessRevoked({
               code: event.reason,
               message: 'Your workspace access has been suspended or revoked.',
@@ -387,8 +393,9 @@ export const createTicketsWebSocket = (workspaceId, onEvent, onStatusChange) => 
     }
     if (typeof onStatusChange === 'function') onStatusChange(false);
     if (ws) {
-      safeCloseWebSocket(ws);
+      const closingWs = ws;
       ws = null;
+      safeCloseWebSocket(closingWs);
     }
   }
 

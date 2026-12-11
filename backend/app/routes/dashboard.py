@@ -5,6 +5,7 @@ strictly scoped to current user's organization.
 """
 from __future__ import annotations
 
+import asyncio
 import csv
 import io
 import json
@@ -16,8 +17,8 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fastapi import APIRouter, Depends, Query, WebSocket, WebSocketDisconnect, status, Response, HTTPException
 from pydantic import BaseModel
-from sqlalchemy import select, func, desc, or_, and_, distinct, case
-from sqlalchemy.orm import selectinload
+from sqlalchemy import select, func, desc, or_, and_, distinct, case, update
+from sqlalchemy.orm import noload, selectinload
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from reportlab.lib import colors
@@ -33,6 +34,7 @@ from reportlab.platypus import (
 from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
 from reportlab.pdfgen import canvas
 
+from backend.app.core.config import settings
 from backend.app.database import get_db
 from backend.app.dependencies import get_current_active_user
 from backend.app.models import Project, ProjectMember, Task, Ticket, ProjectActivity, User, Organization, Membership, WorkspaceSetting
@@ -51,7 +53,7 @@ from backend.app.services.metrics import (
     get_open_tickets_count,
     get_work_in_progress_count,
 )
-from backend.app.core.websockets import ws_manager, authenticate_ws, revalidate_ws_membership
+from backend.app.core.websockets import ws_manager, authenticate_ws, revalidate_ws_membership, open_ws_db_session, ws_no_db
 from backend.app.services.project_auth import get_accessible_project_ids
 from backend.app.services.workforce import get_organization_workforce_data
 
@@ -376,40 +378,80 @@ async def get_dashboard_metrics(
     total_projects = int(proj_row.total or 0)
     projects_this_month = int(proj_row.this_month or 0)
 
-    # 2. Load filtered tasks for accessible projects in the organization
-    tasks_q = select(Task).where(
+    # 2. Aggregate task KPIs in SQL (avoids loading full Task ORM graph into memory)
+    task_filters = [
         Task.organization_id == org_id,
         or_(Task.project_id.is_(None), Task.project_id.in_(accessible_project_ids)),
-    )
+    ]
     if eff_project_id:
-        tasks_q = tasks_q.where(Task.project_id == eff_project_id)
+        task_filters.append(Task.project_id == eff_project_id)
     if period_start:
-        tasks_q = tasks_q.where(Task.created_at >= period_start)
+        task_filters.append(Task.created_at >= period_start)
+
+    tasks_agg_q = select(
+        func.count(Task.id).label("total_tasks"),
+        func.coalesce(
+            func.sum(case((func.lower(Task.status) == "done", 1), else_=0)),
+            0,
+        ).label("done_tasks"),
+        func.coalesce(
+            func.sum(case((Task.assignee_id == current_user.id, 1), else_=0)),
+            0,
+        ).label("my_tasks"),
+        func.coalesce(
+            func.sum(
+                case(
+                    (
+                        and_(
+                            Task.assignee_id == current_user.id,
+                            Task.due_date.isnot(None),
+                            Task.due_date >= today_start,
+                            Task.due_date <= today_end,
+                        ),
+                        1,
+                    ),
+                    else_=0,
+                )
+            ),
+            0,
+        ).label("my_tasks_due_today"),
+    ).where(*task_filters)
     if eff_department:
-        tasks_q = tasks_q.join(User, Task.assignee_id == User.id).where(
+        tasks_agg_q = tasks_agg_q.join(User, Task.assignee_id == User.id).where(
             User.organization_id == org_id,
             User.department.ilike(eff_department),
         )
-    task_res = await db.execute(tasks_q)
-    tasks = task_res.scalars().all()
+    task_agg = (await db.execute(tasks_agg_q)).one()
 
-    total_tasks = len(tasks)
-    done_tasks_count = sum(1 for tk in tasks if (tk.status or "").lower() == "done")
+    total_tasks = int(task_agg.total_tasks or 0)
+    done_tasks_count = int(task_agg.done_tasks or 0)
     tasks_completion_rate = round((done_tasks_count / total_tasks) * 100.0, 1) if total_tasks > 0 else None
+    my_tasks = int(task_agg.my_tasks or 0)
+    my_tasks_due_today = int(task_agg.my_tasks_due_today or 0)
 
-    my_tasks_list = [tk for tk in tasks if tk.assignee_id == current_user.id]
-    my_tasks = len(my_tasks_list)
-    my_tasks_due_today = 0
-    for tk in my_tasks_list:
-        if tk.due_date:
-            due_dt = tk.due_date if tk.due_date.tzinfo else tk.due_date.replace(tzinfo=timezone.utc)
-            if today_start <= due_dt <= today_end:
-                my_tasks_due_today += 1
+    in_prog_task_proj_q = select(Task.project_id).distinct().where(
+        *task_filters,
+        Task.project_id.isnot(None),
+        func.lower(Task.status) == "in_progress",
+    )
+    if eff_department:
+        in_prog_task_proj_q = in_prog_task_proj_q.join(User, Task.assignee_id == User.id).where(
+            User.organization_id == org_id,
+            User.department.ilike(eff_department),
+        )
+    in_prog_task_project_ids = set((await db.execute(in_prog_task_proj_q)).scalars().all())
 
-    # 3. Load filtered tickets scoped to accessible projects in organization
+    # 3. Load filtered tickets scoped to accessible projects in organization (noload unused lazy='selectin' relations)
     tickets_q = (
         select(Ticket)
         .options(
+            noload(Ticket.assignee),
+            noload(Ticket.reporter),
+            noload(Ticket.assigner),
+            noload(Ticket.task),
+            noload(Ticket.comments),
+            noload(Ticket.attachments),
+            noload(Ticket.handoffs),
             selectinload(Ticket.activities),
             selectinload(Ticket.project).selectinload(Project.sla_policy),
         )
@@ -456,13 +498,10 @@ async def get_dashboard_metrics(
                 my_tickets_pending_ack += 1
 
     # Active teams count: distinct active projects with WIP items
-    active_project_ids = set()
+    active_project_ids = set(in_prog_task_project_ids)
     for t in tickets:
         if (t.status or "").lower() in ("open", "wip"):
             active_project_ids.add(t.project_id)
-    for tk in tasks:
-        if (tk.status or "").lower() == "in_progress" and tk.project_id:
-            active_project_ids.add(tk.project_id)
     active_teams_count = len(active_project_ids) if active_project_ids else (1 if work_in_progress > 0 else 0)
 
     ws_res = await db.execute(
@@ -1364,11 +1403,22 @@ async def export_workspace_summary(
             .where(Membership.organization_id == org_id, Membership.status == "active")
         )
     ).scalars().all()
-    leg_u = (await db.execute(select(User).where(User.organization_id == org_id))).scalars().all()
     assignee_map = {u.id: u for u in mem_u}
-    for u in leg_u:
-        if u.id not in assignee_map:
-            assignee_map[u.id] = u
+    if getattr(settings, "LEGACY_MEMBERSHIP_FALLBACK_ENABLED", False):
+        non_active_ids = set(
+            (
+                await db.execute(
+                    select(Membership.user_id).where(
+                        Membership.organization_id == org_id,
+                        Membership.status != "active",
+                    )
+                )
+            ).scalars().all()
+        )
+        leg_u = (await db.execute(select(User).where(User.organization_id == org_id))).scalars().all()
+        for u in leg_u:
+            if u.id not in assignee_map and u.id not in non_active_ids:
+                assignee_map[u.id] = u
     org_users = sorted(assignee_map.values(), key=lambda u: (u.full_name or "").lower())
 
     assignee_breakdown = []
@@ -1778,60 +1828,76 @@ async def export_workspace_summary(
 async def dashboard_websocket_endpoint(
     websocket: WebSocket,
     workspace_id: Optional[str] = None,
-    token: Optional[str] = Query(None),
-    db: AsyncSession = Depends(get_db),
+    db: Optional[AsyncSession] = Depends(ws_no_db),
 ):
     """
     Authenticated real-time dashboard events stream.
+    Releases DB pool sessions between initial auth and throttled revalidation ticks.
     """
-    user = await authenticate_ws(websocket, token, db, required_workspace_id=workspace_id)
-    if not user:
-        return
+    async with open_ws_db_session(websocket, db) as auth_db:
+        user = await authenticate_ws(websocket, None, auth_db, required_workspace_id=workspace_id)
+        if not user:
+            return
+        user_id = user.id
+        target_ws = user.organization_id
+        last_active_dt = user.last_active_at
 
-    target_ws = user.organization_id
-    await ws_manager.connect(websocket, target_ws, user_id=user.id)
+    await ws_manager.connect(websocket, target_ws, user_id=user_id)
     await websocket.send_text(
         json.dumps({"type": "CONNECTION_ESTABLISHED", "payload": {"workspace_id": target_ws}})
     )
     try:
         while True:
-            raw_data = await websocket.receive_text()
+            try:
+                raw_data = await asyncio.wait_for(websocket.receive_text(), timeout=45.0)
+            except asyncio.TimeoutError:
+                if not await revalidate_ws_membership(
+                    websocket, user_id, target_ws, db, min_interval_seconds=45
+                ):
+                    break
+                continue
+            if not await revalidate_ws_membership(websocket, user_id, target_ws, db):
+                break
             now = datetime.now(timezone.utc)
-            ws_manager.touch_user_activity(user.id, now)
+            ws_manager.touch_user_activity(user_id, now)
 
             should_update_dt = False
-            if not user.last_active_at:
+            if not last_active_dt:
                 should_update_dt = True
             else:
-                last_dt = user.last_active_at if user.last_active_at.tzinfo else user.last_active_at.replace(tzinfo=timezone.utc)
+                last_dt = last_active_dt if last_active_dt.tzinfo else last_active_dt.replace(tzinfo=timezone.utc)
                 if (now - last_dt).total_seconds() >= 60:
                     should_update_dt = True
 
             if should_update_dt:
-                user.last_active_at = now
-                try:
-                    await db.commit()
-                except Exception:
-                    await db.rollback()
+                async with open_ws_db_session(websocket, db) as write_db:
+                    try:
+                        await write_db.execute(
+                            update(User).where(User.id == user_id).values(last_active_at=now)
+                        )
+                        await write_db.commit()
+                        last_active_dt = now
+                    except Exception:
+                        await write_db.rollback()
 
             try:
                 msg = json.loads(raw_data)
                 ev = (msg.get("event") or msg.get("type") or "").lower()
                 if ev in ("heartbeat", "ping"):
-                    if not await revalidate_ws_membership(websocket, user.id, target_ws, db):
+                    if not await revalidate_ws_membership(websocket, user_id, target_ws, db):
                         break
                     await websocket.send_text(json.dumps({"type": "PONG", "event": "pong", "timestamp": now.isoformat()}))
                 elif ev in ("presence", "set_presence"):
                     new_pres = (msg.get("presence") or msg.get("status") or "").lower()
                     if new_pres in ("online", "away", "busy", "offline"):
-                        ws_manager.set_user_status(user.id, new_pres)
+                        ws_manager.set_user_status(user_id, new_pres)
                         await ws_manager.broadcast(
                             target_ws,
                             "presence_updated",
                             {
-                                "user_id": user.id,
+                                "user_id": user_id,
                                 "presence": new_pres,
-                                "last_active_at": user.last_active_at.isoformat() if user.last_active_at else None,
+                                "last_active_at": last_active_dt.isoformat() if last_active_dt else None,
                             }
                         )
                 else:
@@ -1839,6 +1905,6 @@ async def dashboard_websocket_endpoint(
             except Exception:
                 await websocket.send_text(json.dumps({"type": "PONG", "payload": {"received": raw_data}}))
     except WebSocketDisconnect:
-        ws_manager.disconnect(websocket, target_ws, user_id=user.id)
+        ws_manager.disconnect(websocket, target_ws, user_id=user_id)
     except Exception:
-        ws_manager.disconnect(websocket, target_ws, user_id=user.id)
+        ws_manager.disconnect(websocket, target_ws, user_id=user_id)

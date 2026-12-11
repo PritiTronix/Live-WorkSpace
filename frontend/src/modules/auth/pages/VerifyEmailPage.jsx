@@ -72,16 +72,9 @@ export const VerifyEmailPage = () => {
           <div className="p-4 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-800 flex items-start gap-3">
             <CheckCircle2 className="w-5 h-5 text-emerald-600 flex-shrink-0 mt-0.5" />
             <div className="font-body-sm text-body-sm">
-              <span className="font-semibold block">Cryptographic Verification Success</span>
+              <span className="font-semibold block">Email Address Verified</span>
               <span>{verificationResult.message}</span>
             </div>
-          </div>
-
-          <div className="p-3.5 rounded-lg bg-canvas-main border border-border-subtle/80 flex items-start gap-2.5 text-xs text-text-secondary font-body-sm">
-            <Info className="w-4 h-4 text-primary flex-shrink-0 mt-0.5" />
-            <span>
-              Architecture Notice: Verification signature was cryptographically validated against JWT secret. Full persistence is marked pending schema migration.
-            </span>
           </div>
 
           <Link
@@ -102,10 +95,11 @@ export const VerifyEmailPage = () => {
             </div>
           )}
 
-          <div className="p-4 rounded-xl bg-canvas-main border border-border-subtle/80 text-center">
-            <p className="font-body-sm text-body-sm text-text-secondary mb-2">
-              If you received a verification token from your administrator or security link, enter it below to confirm:
-            </p>
+          <div className="p-4 rounded-xl bg-amber-50 border border-amber-200 text-amber-800 flex items-start gap-2.5 text-xs font-body-sm">
+            <Info className="w-4 h-4 text-amber-600 flex-shrink-0 mt-0.5" />
+            <span>
+              Automated verification email delivery is currently unavailable in this environment. If you have a valid verification token, enter it below.
+            </span>
           </div>
 
           <div>

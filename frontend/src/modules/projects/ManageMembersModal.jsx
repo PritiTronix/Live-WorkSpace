@@ -4,7 +4,13 @@ import { useNavigate } from 'react-router-dom';
 import { projectsService } from '../../services/projectsService';
 import { authService } from '../../services/api';
 import Avatar from '../../components/common/Avatar';
+import EmailTypoSuggestion from '../../components/common/EmailTypoSuggestion';
 import { lockScroll, unlockScroll } from '../../utils/scrollLock';
+import {
+  getEmailTypoSuggestion,
+  normalizeEmail,
+  validateEmail,
+} from '../../utils/emailValidation';
 import {
   PROJECT_ROLES,
   ASSIGNABLE_PROJECT_ROLES,
@@ -128,19 +134,29 @@ export const ManageMembersModal = ({ project, isOpen, onClose, onMembersUpdated 
   const handleSendInvite = async (e) => {
     e?.preventDefault();
     if (!canManage) return;
-    if (!inviteEmail.trim()) return;
+
+    const emailCheck = validateEmail(inviteEmail, {
+      requiredMessage: 'Please enter an email address to invite.',
+      invalidMessage: 'Please enter a valid email address.',
+    });
+    if (!emailCheck.valid) {
+      setInviteMessage({ text: emailCheck.error, type: 'error' });
+      return;
+    }
+
+    const cleanEmail = normalizeEmail(inviteEmail);
 
     try {
       setIsInviting(true);
       setInviteMessage(null);
 
       const existingUser = users.find(
-        (u) => u.email?.toLowerCase() === inviteEmail.trim().toLowerCase()
+        (u) => normalizeEmail(u.email || '') === cleanEmail
       );
 
       const payload = {
         user_id: existingUser ? existingUser.id : null,
-        email: inviteEmail.trim().toLowerCase(),
+        email: cleanEmail,
         role: inviteRole.toLowerCase(),
         access_scope: getRoleAccessScope(inviteRole),
       };
@@ -299,7 +315,10 @@ export const ManageMembersModal = ({ project, isOpen, onClose, onMembersUpdated 
                     className="w-full h-10 pl-9 pr-4 rounded-lg bg-surface-card text-text-primary placeholder:text-text-muted font-body-sm text-body-sm focus:outline-none focus:ring-2 focus:ring-primary/20 shadow-sm border border-border-subtle"
                     placeholder="name@company.com"
                     value={inviteEmail}
-                    onChange={(e) => setInviteEmail(e.target.value)}
+                    onChange={(e) => {
+                      setInviteEmail(e.target.value);
+                      if (inviteMessage) setInviteMessage(null);
+                    }}
                   />
                 </div>
                 <div className="relative w-full sm:w-48">
@@ -329,6 +348,13 @@ export const ManageMembersModal = ({ project, isOpen, onClose, onMembersUpdated 
                   <span>{isInviting ? 'Inviting...' : '+ Send Invite'}</span>
                 </button>
               </form>
+              <EmailTypoSuggestion
+                suggestion={getEmailTypoSuggestion(inviteEmail)}
+                onAccept={(suggested) => {
+                  setInviteEmail(suggested);
+                  if (inviteMessage) setInviteMessage(null);
+                }}
+              />
               {inviteMessage && (
                 <div
                   className={`text-xs px-2.5 py-1.5 rounded ${

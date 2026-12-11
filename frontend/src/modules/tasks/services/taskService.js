@@ -6,8 +6,13 @@ import {
   apiClient,
   buildWebSocketUrl,
   notifyWorkspaceAccessRevoked,
+  refreshAuthSessionForWebSocket,
   safeCloseWebSocket,
 } from '../../../services/api';
+import {
+  isWsWorkspaceRevocationClose,
+  shouldAttemptWsAuthRefresh,
+} from '../../../utils/authCookieHelpers';
 
 const BASE = '/tasks';
 
@@ -134,77 +139,139 @@ export const taskService = {
 };
 
 export const connectTasksWebSocket = (onMessage, workspaceId) => {
-  const token = localStorage.getItem('access_token');
-  if (!token) return null;
-
   const endpoint = workspaceId ? `/api/v1/tasks/ws/${encodeURIComponent(workspaceId)}` : '/api/v1/tasks/ws';
-  const wsUrl = buildWebSocketUrl(endpoint, token);
+  const wsUrl = buildWebSocketUrl(endpoint);
 
   let isDisposed = false;
-  let ws = null;
+  let currentWs = null;
+  let reconnectTimer = null;
+  let authRefreshAttempted = false;
+
+  const clearTimer = () => {
+    if (reconnectTimer) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+  };
+
   const handleRevoked = () => {
-    isDisposed = true;
-    if (ws) safeCloseWebSocket(ws);
+    controller.close(1000, 'Workspace access revoked');
   };
   if (typeof window !== 'undefined') {
     window.addEventListener('workspace-access-revoked', handleRevoked);
   }
 
-  try {
-    ws = new WebSocket(wsUrl);
+  const connect = () => {
+    if (isDisposed) return;
+    clearTimer();
+    if (currentWs) {
+      const prevWs = currentWs;
+      currentWs = null;
+      safeCloseWebSocket(prevWs);
+    }
 
-    ws.onopen = () => {
-      if (isDisposed) {
-        safeCloseWebSocket(ws);
-      }
-    };
+    try {
+      const socket = new WebSocket(wsUrl);
+      currentWs = socket;
+      socket._dispose = () => {};
 
-    ws.onmessage = (event) => {
-      if (isDisposed) return;
-      try {
-        const parsed = JSON.parse(event.data);
-        if (parsed?.event === 'workspace_access_revoked') {
-          isDisposed = true;
-          safeCloseWebSocket(ws);
-          notifyWorkspaceAccessRevoked({
-            code: parsed?.data?.code || 'membership_suspended',
-            message: 'Your workspace access has been suspended or revoked.',
+      socket.onopen = () => {
+        if (isDisposed || currentWs !== socket) {
+          safeCloseWebSocket(socket);
+          return;
+        }
+        authRefreshAttempted = false;
+      };
+
+      socket.onmessage = (event) => {
+        if (isDisposed || currentWs !== socket) return;
+        try {
+          const parsed = JSON.parse(event.data);
+          if (parsed?.event === 'workspace_access_revoked') {
+            isDisposed = true;
+            clearTimer();
+            safeCloseWebSocket(socket);
+            notifyWorkspaceAccessRevoked({
+              code: parsed?.data?.code || 'membership_suspended',
+              message: 'Your workspace access has been suspended or revoked.',
+            });
+            return;
+          }
+          onMessage?.(parsed);
+        } catch {}
+      };
+
+      socket.onerror = (err) => {
+        if (isDisposed || currentWs !== socket) return;
+        if (socket.readyState === WebSocket.CLOSING || socket.readyState === WebSocket.CLOSED) return;
+        console.warn('Tasks WebSocket error:', err);
+      };
+
+      socket.onclose = (event) => {
+        if (isDisposed || currentWs !== socket) return;
+        if (shouldAttemptWsAuthRefresh(event, authRefreshAttempted)) {
+          authRefreshAttempted = true;
+          refreshAuthSessionForWebSocket().then((ok) => {
+            if (!isDisposed && ok) {
+              reconnectTimer = setTimeout(() => {
+                reconnectTimer = null;
+                connect();
+              }, 250);
+            } else {
+              controller._dispose();
+            }
           });
           return;
         }
-        onMessage?.(parsed);
-      } catch {}
-    };
+        if (event?.code === 1008) {
+          controller._dispose();
+          if (isWsWorkspaceRevocationClose(event)) {
+            notifyWorkspaceAccessRevoked({
+              code: event.reason,
+              message: 'Your workspace access has been suspended or revoked.',
+            });
+          }
+        }
+      };
+    } catch (err) {
+      console.warn('Tasks WebSocket initialization failed:', err);
+    }
+  };
 
-    ws.onerror = (err) => {
-      if (isDisposed || ws.readyState === WebSocket.CLOSING || ws.readyState === WebSocket.CLOSED) return;
-      console.warn('Tasks WebSocket error:', err);
-    };
-
-    ws.onclose = (event) => {
-      if (typeof window !== 'undefined') {
-        window.removeEventListener('workspace-access-revoked', handleRevoked);
+  const controller = {
+    _isWsController: true,
+    get readyState() {
+      return currentWs ? currentWs.readyState : WebSocket.CLOSED;
+    },
+    close(code = 1000, reason = 'Normal component unmount') {
+      controller._dispose();
+      if (currentWs) {
+        const closingWs = currentWs;
+        currentWs = null;
+        if (closingWs.readyState === WebSocket.OPEN) {
+          try {
+            closingWs.close(code, reason);
+          } catch (_) {}
+        } else {
+          safeCloseWebSocket(closingWs);
+        }
       }
-      if (isDisposed) return;
-      if (event?.code === 1008 && event?.reason && !event.reason.includes('token')) {
-        isDisposed = true;
-        notifyWorkspaceAccessRevoked({
-          code: event.reason,
-          message: 'Your workspace access has been suspended or revoked.',
-        });
-      }
-    };
-
-    ws._dispose = () => {
+    },
+    addEventListener(type, listener, options) {
+      currentWs?.addEventListener(type, listener, options);
+    },
+    removeEventListener(type, listener, options) {
+      currentWs?.removeEventListener(type, listener, options);
+    },
+    _dispose() {
       isDisposed = true;
+      clearTimer();
       if (typeof window !== 'undefined') {
         window.removeEventListener('workspace-access-revoked', handleRevoked);
       }
-    };
+    },
+  };
 
-    return ws;
-  } catch (err) {
-    console.warn('Tasks WebSocket initialization failed:', err);
-    return null;
-  }
+  connect();
+  return controller;
 };

@@ -5,6 +5,12 @@ import { authService } from '../../../services/api';
 import AuthBrandShowcase from '../components/AuthBrandShowcase';
 import SocialAuthButtons from '../components/SocialAuthButtons';
 import AppLogo from '../components/AppLogo';
+import EmailTypoSuggestion from '../../../components/common/EmailTypoSuggestion';
+import {
+  getEmailTypoSuggestion,
+  normalizeEmail,
+  validateEmail,
+} from '../../../utils/emailValidation';
 import {
   AUTH_TEXT,
   AUTH_FEATURES,
@@ -56,6 +62,7 @@ export const RegisterPage = () => {
   // Calculate password strength live
   const passwordStrength = calculatePasswordStrength(password);
   const passwordsMatch = Boolean(password && confirmPassword && password === confirmPassword);
+  const emailTypoSuggestion = getEmailTypoSuggestion(email);
 
   const getFeatureIcon = (icon) => {
     switch (icon) {
@@ -170,12 +177,12 @@ export const RegisterPage = () => {
     }
 
     // Email validation
-    const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-    if (!email.trim()) {
-      errors.email = AUTH_TEXT.emailInvalidError;
-      isValid = false;
-    } else if (!emailRegex.test(email.trim())) {
-      errors.email = AUTH_TEXT.emailInvalidError;
+    const emailValidation = validateEmail(email, {
+      requiredMessage: AUTH_TEXT.emailInvalidError,
+      invalidMessage: AUTH_TEXT.emailInvalidError,
+    });
+    if (!emailValidation.valid) {
+      errors.email = emailValidation.error;
       isValid = false;
     }
 
@@ -222,7 +229,7 @@ export const RegisterPage = () => {
     try {
       await authService.register({
         full_name: fullName.trim(),
-        email: email.trim().toLowerCase(),
+        email: normalizeEmail(email),
         password: password,
       });
 
@@ -489,6 +496,13 @@ export const RegisterPage = () => {
                     {fieldErrors.email}
                   </p>
                 )}
+                <EmailTypoSuggestion
+                  suggestion={emailTypoSuggestion}
+                  onAccept={(suggested) => {
+                    setEmail(suggested);
+                    setFieldErrors((prev) => ({ ...prev, email: '' }));
+                  }}
+                />
               </div>
 
               {/* Field 3: Password */}

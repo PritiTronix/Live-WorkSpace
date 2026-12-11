@@ -1,3 +1,4 @@
+import html
 import os
 import io
 import uuid
@@ -7,19 +8,21 @@ import logging
 import secrets
 from datetime import datetime, timezone, timedelta
 from typing import List, Dict, Any, Optional
-from fastapi import APIRouter, Depends, HTTPException, status, UploadFile, File, Query
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status, UploadFile, File, Query
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
-from sqlalchemy import select, func, or_, and_
-from sqlalchemy.orm import selectinload
+from sqlalchemy import select, func, or_, and_, update as sa_update
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import joinedload, selectinload
 from sqlalchemy.orm.attributes import set_committed_value
 from sqlalchemy.ext.asyncio import AsyncSession
-from jose import jwt
 
 from backend.app.core.config import settings
+from backend.app.utils.db_errors import is_unique_constraint_violation
 from backend.app.database import get_db
 from backend.app.dependencies import get_current_active_user, get_current_user_id, require_roles, oauth2_scheme
-from backend.app.core.security import verify_password, get_password_hash
+from backend.app.core.security import decode_jwt_token, verify_password, get_password_hash, generate_opaque_token, hash_token_sha256
+from backend.app.services.auth_sessions import clear_auth_cookies, is_auth_session_active, revoke_all_user_sessions
 from backend.app.models import (
     AuditLog, User, Ticket, Task, ProjectMember, Project, UserInvitation,
     ProjectActivity, Organization, RCARecord, Membership, WorkspaceSetting
@@ -41,7 +44,9 @@ from backend.app.utils.address_builder import (
     verify_avatar_signature,
     build_public_url,
     generate_org_logo_signed_url,
+    refresh_avatar_url,
 )
+from backend.app.utils.email_validation import normalize_email_for_lookup
 from backend.app.utils.image_validation import validate_image_signature
 from backend.app.utils.user_prefs import (
     extract_user_bio,
@@ -519,32 +524,116 @@ async def delete_user_avatar_by_id(
 @router.get("/{user_id}/avatar")
 async def get_user_avatar_file(
     user_id: str,
+    request: Request,
     sig: Optional[str] = None,
-    token: Optional[str] = None,
+    exp: Optional[int] = None,
     db: AsyncSession = Depends(get_db),
-    bearer_token: Optional[str] = Depends(oauth2_scheme)
+    bearer_token: Optional[str] = Depends(oauth2_scheme),
 ):
     """
-    Serve user avatar through an authenticated or signed URL with Content-Type set and X-Content-Type-Options: nosniff.
+    Serve user avatar through a valid access-token (Bearer header or HttpOnly cookie,
+    same user or active same-organization member) or an expiring HMAC-signed media URL.
+    Rejects refresh, password-reset, and email-verification tokens as credentials.
     """
     authorized = False
-    if sig and verify_avatar_signature(user_id, sig):
+    used_signed_url = False
+
+    cookie_token = request.cookies.get(settings.AUTH_COOKIE_ACCESS_NAME)
+    effective_token = bearer_token if (bearer_token and bearer_token not in ("null", "undefined")) else cookie_token
+
+    if sig and verify_avatar_signature(user_id, sig, exp=exp):
         authorized = True
-    elif bearer_token or token:
-        chk_token = bearer_token or token
+        used_signed_url = True
+    elif effective_token:
         try:
-            payload = jwt.decode(chk_token, settings.JWT_SECRET, algorithms=[settings.ALGORITHM])
-            if payload.get("sub"):
-                authorized = True
-        except Exception:
-            authorized = False
+            payload = decode_jwt_token(effective_token, expected_type="access")
+        except ValueError:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Authentication or valid signature required to access avatar",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+
+        caller_id = payload.get("sub")
+        if not caller_id:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Authentication or valid signature required to access avatar",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+
+        caller_res = await db.execute(
+            select(User)
+            .options(joinedload(User.memberships))
+            .where(User.id == caller_id)
+        )
+        caller = caller_res.unique().scalars().first()
+        if not caller or not caller.is_active:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Authentication or valid signature required to access avatar",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+
+        token_tv = payload.get("tv")
+        if token_tv is not None and int(token_tv) != int(getattr(caller, "token_version", 0) or 0):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Authentication or valid signature required to access avatar",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        sid = payload.get("sid")
+        if sid and not await is_auth_session_active(db, str(sid), caller.id):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Authentication or valid signature required to access avatar",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+
+        if caller.id == user_id:
+            authorized = True
+        else:
+            caller_ctx = await resolve_user_membership_context(caller, db=db, check_pending_invite=True)
+            if not caller_ctx.authorized or not caller_ctx.organization_id:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="You are not authorized to access this user's avatar.",
+                )
+
+            target_res = await db.execute(
+                select(User)
+                .options(joinedload(User.memberships))
+                .where(User.id == user_id)
+            )
+            target_user = target_res.unique().scalars().first()
+            if not target_user or not target_user.is_active:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Avatar image not found")
+
+            target_ctx = await resolve_user_membership_context(
+                target_user,
+                db=db,
+                target_org_id=caller_ctx.organization_id,
+                check_pending_invite=True,
+            )
+            if not target_ctx.authorized:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="You are not authorized to access avatars outside your active organization.",
+                )
+            authorized = True
 
     if not authorized:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Authentication or valid signature required to access avatar",
-            headers={"WWW-Authenticate": "Bearer"}
+            headers={"WWW-Authenticate": "Bearer"},
         )
+
+    if used_signed_url:
+        target_active_res = await db.execute(select(User.is_active).where(User.id == user_id))
+        target_active = target_active_res.scalar_one_or_none()
+        if not target_active:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Avatar image not found")
 
     # Locate avatar file
     prefix = f"avatar_{user_id}_"
@@ -645,10 +734,11 @@ async def update_user_appearance_by_id(
 @router.post("/change-password")
 async def change_password(
     payload: UserChangePassword,
+    response: Response,
     current_user: User = Depends(get_current_active_user),
     db: AsyncSession = Depends(get_db)
 ):
-    """Change authenticated user password."""
+    """Change authenticated user password and invalidate all active sessions."""
     if not verify_password(payload.current_password, current_user.hashed_password):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -662,8 +752,9 @@ async def change_password(
         )
 
     current_user.hashed_password = get_password_hash(payload.new_password)
-    await db.commit()
-    return {"success": True, "message": "Password credentials updated successfully"}
+    await revoke_all_user_sessions(db, current_user, reason="password_changed")
+    clear_auth_cookies(response)
+    return {"success": True, "message": "Password credentials updated successfully. Please sign in again."}
 
 
 async def _verify_caller_org_admin_or_owner(current_user: User, db: AsyncSession) -> tuple[str, str]:
@@ -702,6 +793,10 @@ async def _verify_caller_org_admin_or_owner(current_user: User, db: AsyncSession
     return org_id, caller_role
 
 
+class InvitationAcceptRequest(BaseModel):
+    token: str
+
+
 @router.post("/invite")
 async def invite_member(
     payload: UserInviteRequest,
@@ -709,111 +804,399 @@ async def invite_member(
     db: AsyncSession = Depends(get_db)
 ):
     """
-    Invite a new team member to the workspace.
-    Protected by RBAC: only owner and admin can invite members.
-    Generates single-use cryptographically secure invitation token and sets tenant organization.
+    Create a single-use, hashed workspace invitation.
+    Protected by RBAC: only active Owner or Admin can invite (and only Owner may invite Owner).
+    Outbound email delivery remains pending Brevo integration, and manual invitation links
+    remain disabled unless explicitly enabled by MANUAL_INVITATION_LINKS_ENABLED.
     """
     org_id, caller_role = await _verify_caller_org_admin_or_owner(current_user, db)
-    invite_role = (payload.role or "member").strip().lower()
+    raw_role = (payload.role or "member").strip().lower()
     allowed_invite_roles = {
         "owner", "admin", "manager", "lead", "member", "viewer",
         "employee", "developer", "project_manager",
     }
-    if invite_role not in allowed_invite_roles:
+    if raw_role not in allowed_invite_roles:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=f"Invalid invitation role '{payload.role}'.",
         )
+    invite_role = normalize_org_role(raw_role)
     if invite_role == "owner" and caller_role != "owner":
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Only workspace owners can invite members with the Owner role.",
         )
 
-    email_clean = str(payload.email).lower().strip()
-    u_res = await db.execute(
-        select(User).where(User.email == email_clean, User.organization_id == org_id)
-    )
-    existing_user = u_res.scalars().first()
-
+    email_clean = normalize_email_for_lookup(str(payload.email))
     now = datetime.now(timezone.utc)
-    invitation_token = secrets.token_urlsafe(32)
-    expires_at = now + timedelta(days=7)
 
-    # Record secure invitation in database
+    # Check duplicate active pending invitation in this organization
+    dup_inv_res = await db.execute(
+        select(UserInvitation).where(
+            UserInvitation.organization_id == org_id,
+            func.lower(UserInvitation.email) == email_clean,
+            UserInvitation.status == "pending",
+            UserInvitation.revoked_at.is_(None),
+            UserInvitation.expires_at > now,
+        )
+    )
+    if dup_inv_res.scalars().first():
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "code": "duplicate_pending_invitation",
+                "message": "An active pending invitation for this email address already exists in this organization.",
+            },
+        )
+
+    # Check existing user & membership state (never auto-reactivate revoked memberships)
+    u_res = await db.execute(select(User).where(func.lower(User.email) == email_clean))
+    matched_users = u_res.scalars().all()
+    if len(matched_users) > 1:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "code": "ambiguous_account_email",
+                "message": "Multiple legacy account records share this normalized email.",
+            },
+        )
+    existing_user = matched_users[0] if matched_users else None
+    if existing_user:
+        mem_res = await db.execute(
+            select(Membership).where(
+                Membership.user_id == existing_user.id,
+                Membership.organization_id == org_id,
+            )
+        )
+        existing_mem = mem_res.scalars().first()
+        if existing_mem:
+            mem_status = (existing_mem.status or "").strip().lower()
+            if mem_status == "revoked":
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail={
+                        "code": "membership_revoked",
+                        "message": "Revoked memberships cannot be reactivated through invitations.",
+                    },
+                )
+            if mem_status == "active":
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail={
+                        "code": "already_member",
+                        "message": "This user is already an active member of this organization.",
+                    },
+                )
+            if mem_status in ("suspended", "inactive"):
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail={
+                        "code": "membership_suspended",
+                        "message": "This user has a suspended membership in this organization.",
+                    },
+                )
+
+    validated_project_id: Optional[str] = None
+    if payload.project_id:
+        p_res = await db.execute(
+            select(Project).where(
+                Project.id == payload.project_id,
+                Project.organization_id == org_id,
+            )
+        )
+        proj = p_res.scalars().first()
+        if not proj:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Target project not found in this organization.",
+            )
+        validated_project_id = proj.id
+
+    if not getattr(settings, "MANUAL_INVITATION_LINKS_ENABLED", False):
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={
+                "code": "email_delivery_unavailable",
+                "message": "Outbound invitation email delivery is currently unavailable and manual invitation links are not enabled.",
+            },
+        )
+
+    raw_token = generate_opaque_token(32)
+    token_hash = hash_token_sha256(raw_token)
+    expires_at = now + timedelta(days=7)
+    clean_note = html.escape(payload.note.strip()[:500]) if payload.note and payload.note.strip() else None
+
     invitation = UserInvitation(
         email=email_clean,
         organization_id=org_id,
         role=invite_role,
-        token=invitation_token,
+        token=None,
+        token_hash=token_hash,
         invited_by_id=current_user.id,
         status="pending",
         expires_at=expires_at,
+        project_id=validated_project_id,
+        note=clean_note,
         created_at=now,
     )
     db.add(invitation)
-
-    if not existing_user:
-        # Pre-provision inactive member account linked to current organization
-        derived_name = email_clean.split("@")[0].replace(".", " ").title()
-        temp_random_secret = secrets.token_urlsafe(24)
-        new_user = User(
-            email=email_clean,
-            hashed_password=get_password_hash(temp_random_secret),
-            full_name=derived_name,
-            role=invite_role,
-            department="Engineering",
-            is_active=True,
-            email_verified=False,
+    db.add(
+        AuditLog(
+            id=f"aud_{uuid.uuid4().hex[:8]}",
             organization_id=org_id,
+            actor_id=current_user.id,
+            action="invitation_created",
+            details=f"Created invitation for {email_clean} with role '{invite_role}'",
             created_at=now,
         )
-        db.add(new_user)
-        await db.flush()
-        target_user = new_user
-    else:
-        target_user = existing_user
+    )
+    try:
+        await db.commit()
+    except IntegrityError as exc:
+        await db.rollback()
+        if is_unique_constraint_violation(
+            exc,
+            constraint_names=("uq_user_invitations_active_pending",),
+            column_tokens=("user_invitations.organization_id",),
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={
+                    "code": "duplicate_pending_invitation",
+                    "message": "An active pending invitation for this email address already exists in this organization.",
+                },
+            )
+        raise
+    await db.refresh(invitation)
 
-    if payload.project_id:
-        # Verify project belongs to current organization
+    return {
+        "success": True,
+        "delivery_mode": "manual_link",
+        "message": "Invitation created for manual sharing. Outbound email delivery is not configured.",
+        "invitation_id": invitation.id,
+        "manual_invite_token": raw_token,
+        "manual_invite_link": f"/auth/accept-invitation?token={raw_token}",
+        "expires_at": expires_at.isoformat(),
+        "email": email_clean,
+        "role": invite_role,
+    }
+
+
+@router.post("/invitations/accept")
+async def accept_invitation(
+    payload: InvitationAcceptRequest,
+    current_user: User = Depends(get_current_active_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Single-use acceptance of a hashed organization invitation by the authenticated matching recipient.
+    Does not auto-verify email addresses and does not reactivate revoked memberships.
+    """
+    raw_token = (payload.token or "").strip()
+    if not raw_token:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invitation token is required.",
+        )
+
+    now = datetime.now(timezone.utc)
+    token_hash = hash_token_sha256(raw_token)
+
+    inv_res = await db.execute(select(UserInvitation).where(UserInvitation.token_hash == token_hash))
+    inv = inv_res.scalars().first()
+    if not inv:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid or unknown invitation token.",
+        )
+
+    if inv.revoked_at is not None or (inv.status or "").strip().lower() == "revoked":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="This invitation has been revoked.",
+        )
+
+    if inv.accepted_at is not None or (inv.status or "").strip().lower() == "accepted":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="This invitation has already been used.",
+        )
+
+    exp_dt = inv.expires_at if inv.expires_at.tzinfo else inv.expires_at.replace(tzinfo=timezone.utc)
+    if exp_dt <= now:
+        inv.status = "expired"
+        await db.commit()
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="This invitation has expired.",
+        )
+
+    if normalize_email_for_lookup(current_user.email) != normalize_email_for_lookup(inv.email):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="This invitation was issued for a different email address.",
+        )
+
+    # Check existing membership in target org (never reactivate revoked/suspended)
+    mem_res = await db.execute(
+        select(Membership).where(
+            Membership.user_id == current_user.id,
+            Membership.organization_id == inv.organization_id,
+        )
+    )
+    existing_mem = mem_res.scalars().first()
+    if existing_mem:
+        mem_status = (existing_mem.status or "").strip().lower()
+        if mem_status == "revoked":
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Revoked memberships cannot be reactivated via invitations.",
+            )
+        if mem_status in ("suspended", "inactive"):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Suspended memberships cannot be reactivated via invitations.",
+            )
+        if mem_status == "active":
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="You are already an active member of this organization.",
+            )
+
+    # Atomic single-use update on UserInvitation
+    consume_res = await db.execute(
+        sa_update(UserInvitation)
+        .where(
+            UserInvitation.id == inv.id,
+            UserInvitation.status == "pending",
+            UserInvitation.accepted_at.is_(None),
+            UserInvitation.revoked_at.is_(None),
+        )
+        .values(
+            status="accepted",
+            accepted_at=now,
+            accepted_by_user_id=current_user.id,
+        )
+    )
+    if (consume_res.rowcount or 0) != 1:
+        await db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="This invitation is no longer available.",
+        )
+
+    canonical_role = normalize_org_role(inv.role)
+    if existing_mem:
+        existing_mem.status = "active"
+        existing_mem.role = canonical_role
+        existing_mem.joined_at = now
+    else:
+        db.add(
+            Membership(
+                id=f"mem_{uuid.uuid4().hex[:8]}",
+                user_id=current_user.id,
+                organization_id=inv.organization_id,
+                role=canonical_role,
+                status="active",
+                joined_at=now,
+            )
+        )
+
+    if not current_user.organization_id:
+        current_user.organization_id = inv.organization_id
+        current_user.role = canonical_role
+
+    if inv.project_id:
         p_res = await db.execute(
             select(Project).where(
-                Project.id == payload.project_id,
-                Project.organization_id == current_user.organization_id
+                Project.id == inv.project_id,
+                Project.organization_id == inv.organization_id,
             )
         )
         proj = p_res.scalars().first()
         if proj:
-            m_res = await db.execute(
+            pm_res = await db.execute(
                 select(ProjectMember).where(
-                    ProjectMember.project_id == payload.project_id,
-                    ProjectMember.user_id == target_user.id
+                    ProjectMember.project_id == proj.id,
+                    ProjectMember.user_id == current_user.id,
                 )
             )
-            existing_m = m_res.scalars().first()
-            if not existing_m:
-                new_m = ProjectMember(
-                    project_id=payload.project_id,
-                    user_id=target_user.id,
-                    role=payload.role.lower(),
-                    access_scope="Full Repository Access",
+            if not pm_res.scalars().first():
+                proj_role = "viewer" if canonical_role == "viewer" else "developer"
+                db.add(
+                    ProjectMember(
+                        project_id=proj.id,
+                        user_id=current_user.id,
+                        role=proj_role,
+                        access_scope="Read-Only Access" if proj_role == "viewer" else "Full Repository Access",
+                    )
                 )
-                db.add(new_m)
 
+    db.add(
+        AuditLog(
+            id=f"aud_{uuid.uuid4().hex[:8]}",
+            organization_id=inv.organization_id,
+            actor_id=current_user.id,
+            action="invitation_accepted",
+            details=f"Accepted invitation {inv.id} with role '{canonical_role}'",
+            created_at=now,
+        )
+    )
     await db.commit()
 
     return {
         "success": True,
-        "message": f"Invitation successfully dispatched to {email_clean}",
-        "invitation_token": invitation_token,
-        "expires_at": expires_at.isoformat(),
-        "user": {
-            "id": target_user.id,
-            "email": target_user.email,
-            "full_name": target_user.full_name,
-            "role": target_user.role,
-        }
+        "organization_id": inv.organization_id,
+        "role": canonical_role,
+        "email_verified": bool(current_user.email_verified),
+        "message": "Invitation accepted. Workspace membership is now active.",
     }
+
+
+@router.post("/invitations/{invitation_id}/revoke")
+async def revoke_invitation(
+    invitation_id: str,
+    current_user: User = Depends(require_roles(["owner", "admin"])),
+    db: AsyncSession = Depends(get_db),
+):
+    """Revoke a pending organization invitation within the caller's active organization."""
+    org_id, _ = await _verify_caller_org_admin_or_owner(current_user, db)
+    res = await db.execute(
+        select(UserInvitation).where(
+            UserInvitation.id == invitation_id,
+            UserInvitation.organization_id == org_id,
+        )
+    )
+    inv = res.scalars().first()
+    if not inv:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Invitation not found in this organization.",
+        )
+
+    if (inv.status or "").strip().lower() != "pending" or inv.revoked_at is not None or inv.accepted_at is not None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Cannot revoke invitation with status '{inv.status}'.",
+        )
+
+    now = datetime.now(timezone.utc)
+    inv.status = "revoked"
+    inv.revoked_at = now
+    inv.revoked_by_id = current_user.id
+
+    db.add(
+        AuditLog(
+            id=f"aud_{uuid.uuid4().hex[:8]}",
+            organization_id=org_id,
+            actor_id=current_user.id,
+            action="invitation_revoked",
+            details=f"Revoked invitation {inv.id} for {inv.email}",
+            created_at=now,
+        )
+    )
+    await db.commit()
+    return {"success": True, "invitation_id": inv.id, "status": "revoked"}
 
 
 async def get_organization_team_members(
@@ -845,12 +1228,23 @@ async def get_organization_team_members(
         if m_role:
             membership_roles[u.id] = m_role
 
-    # 2. Fetch users with users.organization_id == organization_id (not yet in memberships)
-    legacy_stmt = select(User).where(User.organization_id == organization_id)
-    legacy_res = await db.execute(legacy_stmt)
-    for u in legacy_res.scalars().all():
-        if u.id not in users_by_id:
-            users_by_id[u.id] = u
+    # 2. Optional legacy fallback (disabled by default post-027 migration)
+    if getattr(settings, "LEGACY_MEMBERSHIP_FALLBACK_ENABLED", False):
+        non_active_ids = set(
+            (
+                await db.execute(
+                    select(Membership.user_id).where(
+                        Membership.organization_id == organization_id,
+                        Membership.status != "active",
+                    )
+                )
+            ).scalars().all()
+        )
+        legacy_stmt = select(User).where(User.organization_id == organization_id)
+        legacy_res = await db.execute(legacy_stmt)
+        for u in legacy_res.scalars().all():
+            if u.id not in users_by_id and u.id not in non_active_ids:
+                users_by_id[u.id] = u
 
     # 3. Create user list reflecting active membership role (normalized for API without mutating DB)
     result_users = []
@@ -1070,14 +1464,17 @@ async def list_pending_invitations(
     current_user: User = Depends(get_current_active_user),
     db: AsyncSession = Depends(get_db)
 ):
-    """List pending invitations for the caller's organization."""
+    """List active non-expired pending invitations for the caller's organization."""
     if not current_user.organization_id:
         return []
 
+    now = datetime.now(timezone.utc)
     res = await db.execute(
         select(UserInvitation).where(
             UserInvitation.organization_id == current_user.organization_id,
-            UserInvitation.status == "pending"
+            UserInvitation.status == "pending",
+            UserInvitation.revoked_at.is_(None),
+            UserInvitation.expires_at > now,
         ).order_by(UserInvitation.created_at.desc())
     )
     invs = res.scalars().all()
@@ -1260,7 +1657,7 @@ async def get_user_member_detail(
         "role": user.role,
         "title": user.title,  # Real value or None, no demo fallbacks
         "department": user.department,  # Real value or None
-        "avatar_url": None if (user.avatar_url and "dicebear.com" in user.avatar_url.lower()) else user.avatar_url,
+        "avatar_url": None if (user.avatar_url and "dicebear.com" in user.avatar_url.lower()) else refresh_avatar_url(user.avatar_url),
         "is_active": is_active_account,
         "account_state": account_state,
         "presence": presence.value,

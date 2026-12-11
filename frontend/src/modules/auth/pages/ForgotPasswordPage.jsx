@@ -2,6 +2,12 @@ import React, { useState } from 'react';
 import { Link } from 'react-router-dom';
 import { Mail, KeyRound, ArrowLeft, AlertCircle, CheckCircle2, Info } from 'lucide-react';
 import { authService } from '../../../services/api';
+import EmailTypoSuggestion from '../../../components/common/EmailTypoSuggestion';
+import {
+  getEmailTypoSuggestion,
+  normalizeEmail,
+  validateEmail,
+} from '../../../utils/emailValidation';
 
 /**
  * Screen 8: Live Workspace - Forgot Password (Prompt 07)
@@ -19,14 +25,19 @@ export const ForgotPasswordPage = () => {
     setErrorMessage('');
     setStatusNotice(null);
 
-    if (!email.trim()) {
-      setErrorMessage('Please enter your registered work email address.');
+    const emailCheck = validateEmail(email, {
+      requiredMessage: 'Please enter your registered email address.',
+      invalidMessage: 'Please enter a valid email address.',
+      allowSingleCharTld: true,
+    });
+    if (!emailCheck.valid) {
+      setErrorMessage(emailCheck.error);
       return;
     }
 
     setIsLoading(true);
     try {
-      const response = await authService.forgotPassword(email.trim().toLowerCase());
+      const response = await authService.forgotPassword(normalizeEmail(email));
       setStatusNotice({
         type: 'success',
         title: 'Instructions Sent',
@@ -37,14 +48,16 @@ export const ForgotPasswordPage = () => {
       const detail = err.response?.data?.detail;
 
       if (status === 501 || status === 503) {
-        // Honest server message explaining SMTP provider is unconfigured
+        const unavailableMessage =
+          typeof detail === 'string'
+            ? detail
+            : detail?.message ||
+              err.response?.data?.error?.message ||
+              'Email delivery service is not configured in this environment. Password reset email cannot be dispatched.';
         setStatusNotice({
           type: 'warning',
-          title: 'Email Delivery Unavailable (BLOCKED)',
-          message:
-            typeof detail === 'string'
-              ? detail
-              : 'Email delivery service (SMTP) is not configured in this environment. Password reset email cannot be automatically dispatched.',
+          title: 'Password Recovery Unavailable',
+          message: unavailableMessage,
         });
       } else {
         setErrorMessage(
@@ -117,11 +130,21 @@ export const ForgotPasswordPage = () => {
               type="email"
               required
               value={email}
-              onChange={(e) => setEmail(e.target.value)}
+              onChange={(e) => {
+                setEmail(e.target.value);
+                if (errorMessage) setErrorMessage('');
+              }}
               placeholder="name@company.cloud"
               className="w-full pl-10 pr-4 py-2.5 rounded-lg border border-border-subtle bg-white text-text-primary placeholder:text-text-muted font-body-md text-body-md focus:outline-none focus:ring-2 focus:ring-primary/30 focus:border-btn-primary transition-all"
             />
           </div>
+          <EmailTypoSuggestion
+            suggestion={getEmailTypoSuggestion(email)}
+            onAccept={(suggested) => {
+              setEmail(suggested);
+              if (errorMessage) setErrorMessage('');
+            }}
+          />
         </div>
 
         <button

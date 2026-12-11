@@ -5,10 +5,12 @@ Usage:
     python -m backend.app.cli.evaluate_sla --batch-size 200 --max-batches 50
     python -m backend.app.cli.evaluate_sla --org-id <organization_id>
 
-Recommended Production Execution Interval:
-    Every 60 seconds via an external scheduler/cron worker (e.g., systemd timer,
-    Kubernetes CronJob, or platform scheduled task). No in-app scheduler is active;
-    zero-traffic automatic alerts remain pending until an external runner is wired.
+Notes:
+    In-app periodic SLA background monitoring now runs automatically during FastAPI
+    lifespan via `backend.app.services.sla_scheduler` (configured by
+    `SLA_BACKGROUND_MONITOR_ENABLED` and `SLA_MONITOR_INTERVAL_SECONDS`).
+    This CLI runner remains safe to invoke manually or via external cron because
+    alert persistence is atomically deduplicated in `ticket_sla_alert_events`.
 """
 from __future__ import annotations
 

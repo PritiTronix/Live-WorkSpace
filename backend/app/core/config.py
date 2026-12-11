@@ -1,11 +1,12 @@
 import re
 from typing import List, Optional, Union
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from pydantic import field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
-    ENVIRONMENT: str = "development"
+    ENVIRONMENT: str = "production"
     PROJECT_NAME: str = "Live Workspace SaaS API"
     DEBUG: bool = False
 
@@ -18,8 +19,20 @@ class Settings(BaseSettings):
     SECRET_KEY: str = "default_secret_key_change_in_production"
     JWT_SECRET: str = "default_jwt_secret_change_in_production"
     ALGORITHM: str = "HS256"
-    ACCESS_TOKEN_EXPIRE_MINUTES: int = 1440
+    ACCESS_TOKEN_EXPIRE_MINUTES: int = 15
     REFRESH_TOKEN_EXPIRE_DAYS: int = 7
+
+    # Cookie & CSRF Authentication
+    AUTH_COOKIE_ACCESS_NAME: str = "lw_access_token"
+    AUTH_COOKIE_REFRESH_NAME: str = "lw_refresh_token"
+    AUTH_COOKIE_CSRF_NAME: str = "lw_csrf_token"
+    AUTH_COOKIE_SAMESITE: str = "lax"
+    AUTH_COOKIE_SECURE: Optional[bool] = None
+    AUTH_COOKIE_DOMAIN: Optional[str] = None
+
+    # Feature / Rollout Controls
+    MANUAL_INVITATION_LINKS_ENABLED: bool = False
+    LEGACY_MEMBERSHIP_FALLBACK_ENABLED: bool = False
 
     # Organization Onboarding
     REQUIRE_EMAIL_VERIFICATION: bool = True
@@ -54,18 +67,30 @@ class Settings(BaseSettings):
     # Ticket Acknowledgment
     TICKET_ACK_DEFAULT_MINUTES: Optional[int] = None
 
+    # Automatic SLA Background Processing (Batch 12)
+    # Disabled by default so development/test backends sharing Neon never emit background SLA writes unless explicitly enabled.
+    SLA_BACKGROUND_MONITOR_ENABLED: bool = False
+    SLA_MONITOR_INTERVAL_SECONDS: int = 60
+    SLA_MONITOR_INITIAL_DELAY_SECONDS: float = 5.0
+    SLA_MONITOR_BATCH_SIZE: int = 200
+    SLA_MONITOR_MAX_BATCHES: int = 50
+    SLA_MONITOR_ADVISORY_LOCK_ENABLED: bool = True
+    SLA_MONITOR_LOCK_DATABASE_URL: Optional[str] = None
+    SLA_MONITOR_LOCK_TIMEOUT_SECONDS: float = 5.0
+
     # Realtime / Subscriptions
     NEON_REALTIME_URL: Optional[str] = None
     NEON_REALTIME_SECRET: Optional[str] = None
     NEON_AUTH_BASE_URL: Optional[str] = None
 
-    # CORS
+    # CORS & Trusted Proxies
     BACKEND_CORS_ORIGINS: List[str] = [
         "http://localhost:3000",
         "http://127.0.0.1:3000",
         "http://localhost:5173",
         "http://127.0.0.1:5173",
     ]
+    TRUSTED_PROXY_IPS: List[str] = []
 
     @field_validator("PUBLIC_API_BASE_URL", mode="before")
     @classmethod
@@ -75,14 +100,14 @@ class Settings(BaseSettings):
         cleaned = v.strip().rstrip("/")
         return cleaned if cleaned else None
 
-    @field_validator("BACKEND_CORS_ORIGINS", "ATTACHMENT_ALLOWED_EXTENSIONS", mode="before")
+    @field_validator("BACKEND_CORS_ORIGINS", "ATTACHMENT_ALLOWED_EXTENSIONS", "TRUSTED_PROXY_IPS", mode="before")
     @classmethod
     def assemble_cors_origins(cls, v: Union[str, List[str]]) -> List[str]:
         if isinstance(v, str) and not v.startswith("["):
             return [i.strip() for i in v.split(",") if i.strip()]
         return v
 
-    @field_validator("DATABASE_URL", "DATABASE_URL_POOLED", mode="before")
+    @field_validator("DATABASE_URL", "DATABASE_URL_POOLED", "SLA_MONITOR_LOCK_DATABASE_URL", mode="before")
     @classmethod
     def assemble_async_db_url(cls, v: Optional[str]) -> Optional[str]:
         if not v:
@@ -95,11 +120,22 @@ class Settings(BaseSettings):
         elif url.startswith("sqlite:///"):
             url = "sqlite+aiosqlite:///" + url[len("sqlite:///"):]
 
-        # For asyncpg, normalize ssl parameter
-        if "sslmode=require" in url and "ssl=" not in url:
-            url = url.replace("sslmode=require", "ssl=require")
-        # remove channel_binding if present since asyncpg url doesn't consume channel_binding
-        url = re.sub(r"[&?]channel_binding=[^&]*", "", url)
+        # For asyncpg, normalize ssl parameter and strip channel_binding safely without breaking '?'
+        if "?" in url:
+            parts = urlsplit(url)
+            kept_params = []
+            has_ssl = any(k.lower() == "ssl" for k, _ in parse_qsl(parts.query, keep_blank_values=True))
+            for k, val in parse_qsl(parts.query, keep_blank_values=True):
+                kl = k.lower()
+                if kl == "channel_binding":
+                    continue
+                if kl == "sslmode" and not has_ssl:
+                    kept_params.append(("ssl", val))
+                    has_ssl = True
+                    continue
+                kept_params.append((k, val))
+            new_query = urlencode(kept_params)
+            url = urlunsplit((parts.scheme, parts.netloc, parts.path, new_query, parts.fragment))
         return url
 
     @field_validator("SYNC_DATABASE_URL", mode="before")
@@ -137,16 +173,109 @@ class Settings(BaseSettings):
                 sync_url = sync_url.replace("ssl=require", "sslmode=require")
             self.SYNC_DATABASE_URL = sync_url
 
-        if not self.DATABASE_URL_POOLED:
+        if not (self.DATABASE_URL_POOLED or "").strip():
             self.DATABASE_URL_POOLED = self.DATABASE_URL
 
         return self
 
+    @property
+    def normalized_environment(self) -> str:
+        env = (self.ENVIRONMENT or "").strip().lower()
+        return env if env else "production"
+
+    @property
+    def is_explicit_dev_or_test(self) -> bool:
+        return self.normalized_environment in ("development", "dev", "local", "testing", "test")
+
+    @property
+    def is_testing(self) -> bool:
+        return self.normalized_environment in ("testing", "test")
+
+    @property
+    def is_production(self) -> bool:
+        return not self.is_explicit_dev_or_test
+
+    @property
+    def cookie_secure(self) -> bool:
+        if self.AUTH_COOKIE_SECURE is not None:
+            return bool(self.AUTH_COOKIE_SECURE)
+        return self.is_production
+
+    @model_validator(mode="after")
+    def validate_security_configuration(self) -> "Settings":
+        """
+        Fail-safe security validation:
+        Reject empty, placeholder, default, or weak SECRET_KEY / JWT_SECRET outside
+        explicitly configured development or testing environments.
+        Never logs or embeds secret values in error messages.
+        """
+        if self.ACCESS_TOKEN_EXPIRE_MINUTES <= 0:
+            raise ValueError("ACCESS_TOKEN_EXPIRE_MINUTES must be positive.")
+        if self.ACCESS_TOKEN_EXPIRE_MINUTES > 15:
+            self.ACCESS_TOKEN_EXPIRE_MINUTES = 15
+        if self.REFRESH_TOKEN_EXPIRE_DAYS <= 0:
+            raise ValueError("REFRESH_TOKEN_EXPIRE_DAYS must be positive.")
+        if self.REFRESH_TOKEN_EXPIRE_DAYS > 7:
+            self.REFRESH_TOKEN_EXPIRE_DAYS = 7
+
+        if self.SLA_MONITOR_INTERVAL_SECONDS < 5:
+            self.SLA_MONITOR_INTERVAL_SECONDS = 5
+        if self.SLA_MONITOR_INITIAL_DELAY_SECONDS < 0:
+            self.SLA_MONITOR_INITIAL_DELAY_SECONDS = 0.0
+        if self.SLA_MONITOR_BATCH_SIZE < 1:
+            self.SLA_MONITOR_BATCH_SIZE = 1
+        elif self.SLA_MONITOR_BATCH_SIZE > 500:
+            self.SLA_MONITOR_BATCH_SIZE = 500
+        if self.SLA_MONITOR_MAX_BATCHES < 1:
+            self.SLA_MONITOR_MAX_BATCHES = 1
+        if self.SLA_MONITOR_LOCK_TIMEOUT_SECONDS <= 0:
+            self.SLA_MONITOR_LOCK_TIMEOUT_SECONDS = 5.0
+
+        samesite_clean = (self.AUTH_COOKIE_SAMESITE or "lax").strip().lower()
+        if samesite_clean not in ("lax", "strict", "none"):
+            raise ValueError("AUTH_COOKIE_SAMESITE must be one of 'lax', 'strict', or 'none'.")
+        self.AUTH_COOKIE_SAMESITE = samesite_clean
+        if samesite_clean == "none" and self.is_production and not self.cookie_secure:
+            raise ValueError("AUTH_COOKIE_SECURE must be True when AUTH_COOKIE_SAMESITE is 'none' in production.")
+
+        if self.is_production and "*" in (self.BACKEND_CORS_ORIGINS or []):
+            raise ValueError("Wildcard '*' in BACKEND_CORS_ORIGINS is not permitted with credentialed cookie authentication.")
+        insecure_placeholders = {
+            "default_secret_key_change_in_production",
+            "default_jwt_secret_change_in_production",
+            "secret",
+            "jwt_secret",
+            "changeme",
+            "change-me",
+            "placeholder",
+            "your-secret-key",
+            "your_secret_key",
+        }
+        if not self.is_explicit_dev_or_test:
+            for field_name in ("SECRET_KEY", "JWT_SECRET"):
+                raw_val = getattr(self, field_name, "") or ""
+                cleaned = raw_val.strip()
+                lowered = cleaned.lower()
+                if (
+                    not cleaned
+                    or len(cleaned) < 32
+                    or lowered in insecure_placeholders
+                    or "default_" in lowered
+                    or "change_in_production" in lowered
+                ):
+                    raise ValueError(
+                        f"Invalid security configuration for '{field_name}' in environment "
+                        f"'{self.normalized_environment}': must be explicitly configured with a "
+                        f"strong non-default value of at least 32 characters."
+                    )
+        return self
+
     model_config = SettingsConfigDict(
-        env_file=(".env", "backend/.env", "../.env"),
+        env_file=(".env", "backend/.env", "../.env", "../../.env"),
         env_file_encoding="utf-8",
         case_sensitive=True,
-        extra="ignore"
+        extra="ignore",
+        hide_input_in_errors=True,
     )
 
 

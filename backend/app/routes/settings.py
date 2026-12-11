@@ -14,17 +14,18 @@ from datetime import datetime, timezone
 from typing import Optional, Dict, Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from fastapi import APIRouter, Depends, File, HTTPException, UploadFile, status
+from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile, status
 from fastapi.responses import FileResponse
-from jose import jwt
 from pydantic import BaseModel
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.app.core.config import settings
+from backend.app.core.security import decode_jwt_token
 from backend.app.database import get_db
 from backend.app.dependencies import get_current_active_user, oauth2_scheme, require_roles
 from backend.app.models import AuditLog, Membership, Organization, Project, ProjectMember, User, WorkspaceSetting
+from backend.app.services.auth_sessions import is_auth_session_active
 from backend.app.services.membership_auth import resolve_user_membership_context
 from backend.app.services.rbac_metadata import build_rbac_metadata_payload
 from backend.app.services.sla import parse_and_validate_sla_thresholds
@@ -484,33 +485,40 @@ async def delete_workspace_logo(
 @router.get("/workspace/logo/{org_id}")
 async def get_workspace_logo_file(
     org_id: str,
+    request: Request,
     sig: Optional[str] = None,
     exp: Optional[int] = None,
-    token: Optional[str] = None,
     bearer_token: Optional[str] = Depends(oauth2_scheme),
     db: AsyncSession = Depends(get_db),
 ):
-    """Serve organization logo through an expiring signed URL or active tenant-verified JWT."""
+    """Serve organization logo through an expiring signed URL or active tenant-verified access session."""
     authorized = False
+    cookie_token = request.cookies.get(settings.AUTH_COOKIE_ACCESS_NAME)
+    effective_token = bearer_token if (bearer_token and bearer_token not in ("null", "undefined")) else cookie_token
+
     if sig and verify_org_logo_signature(org_id, sig, exp=exp):
         authorized = True
-    elif bearer_token or token:
-        chk_token = bearer_token or token
+    elif effective_token:
         try:
-            payload = jwt.decode(chk_token, settings.JWT_SECRET, algorithms=[settings.ALGORITHM])
+            payload = decode_jwt_token(effective_token, expected_type="access")
             uid = payload.get("sub")
-            if uid and payload.get("type", "access") == "access":
+            if uid:
                 u_res = await db.execute(select(User).where(User.id == uid))
                 logo_user = u_res.scalars().first()
-                if logo_user:
-                    auth_ctx = await resolve_user_membership_context(
-                        logo_user,
-                        db=db,
-                        target_org_id=org_id,
-                        check_pending_invite=True,
-                    )
-                    if auth_ctx.authorized:
-                        authorized = True
+                if logo_user and logo_user.is_active:
+                    token_tv = payload.get("tv")
+                    sid = payload.get("sid")
+                    tv_ok = token_tv is None or int(token_tv) == int(getattr(logo_user, "token_version", 0) or 0)
+                    sid_ok = (not sid) or await is_auth_session_active(db, str(sid), logo_user.id)
+                    if tv_ok and sid_ok:
+                        auth_ctx = await resolve_user_membership_context(
+                            logo_user,
+                            db=db,
+                            target_org_id=org_id,
+                            check_pending_invite=True,
+                        )
+                        if auth_ctx.authorized:
+                            authorized = True
         except Exception:
             authorized = False
 

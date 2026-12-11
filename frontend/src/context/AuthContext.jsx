@@ -1,5 +1,5 @@
 import React, { createContext, useContext, useState, useEffect, useCallback, useRef } from 'react';
-import { authService, organizationService } from '../services/api';
+import { AUTH_SYNC_CHANNEL, authService, organizationService } from '../services/api';
 
 export const AuthContext = createContext(null);
 
@@ -32,22 +32,6 @@ export const AuthProvider = ({ children }) => {
    * - silent: updates context without flipping isLoading to true
    */
   const refreshUser = useCallback(async (options = {}) => {
-    const token = localStorage.getItem('access_token');
-    const refreshToken = localStorage.getItem('refresh_token');
-
-    if (!token && !refreshToken) {
-      if (isMountedRef.current) {
-        setAuthState({
-          isLoading: false,
-          isAuthenticated: false,
-          user: null,
-          hasPendingJoinRequest: false,
-          error: null,
-        });
-      }
-      return null;
-    }
-
     if (!options?.silent && !options?.isAutoRetry) {
       setAuthState((prev) => ({ ...prev, isLoading: true, error: null }));
     }
@@ -87,10 +71,10 @@ export const AuthProvider = ({ children }) => {
       }
       return user;
     } catch (err) {
-      const is401 = err?.response?.status === 401 || err?.status === 401 || err?.cause === '401';
-      if (is401) {
-        // Authoritative logout only on HTTP 401
-        authService.logout();
+      const errStatus = err?.response?.status || err?.status;
+      const isAuthFailure = errStatus === 401 || errStatus === 403 || errStatus === 422 || err?.cause === '401';
+      if (isAuthFailure) {
+        authService.setCurrentUserCache(null);
         if (isMountedRef.current) {
           autoRetryCountRef.current = 0;
           setAuthState({
@@ -127,8 +111,8 @@ export const AuthProvider = ({ children }) => {
     }
   }, []);
 
-  const logout = useCallback(() => {
-    authService.logout();
+  const logout = useCallback(async () => {
+    await authService.logout();
     if (isMountedRef.current) {
       autoRetryCountRef.current = 0;
       setAuthState({
@@ -207,12 +191,50 @@ export const AuthProvider = ({ children }) => {
       }
     };
 
+    let syncChannel = null;
+    if (typeof BroadcastChannel !== 'undefined') {
+      try {
+        syncChannel = new BroadcastChannel(AUTH_SYNC_CHANNEL);
+        syncChannel.onmessage = (msg) => {
+          if (msg?.data?.type === 'logged_out' && isMountedRef.current) {
+            setAuthState({
+              isLoading: false,
+              isAuthenticated: false,
+              user: null,
+              hasPendingJoinRequest: false,
+              revocationNotice: null,
+              error: null,
+            });
+          } else if (msg?.data?.type === 'refreshed' && isMountedRef.current) {
+            refreshUser({ force: true, silent: true });
+          }
+        };
+      } catch {}
+    }
+
+    const handleSessionExpired = () => {
+      if (isMountedRef.current) {
+        autoRetryCountRef.current = 0;
+        setAuthState({
+          isLoading: false,
+          isAuthenticated: false,
+          user: null,
+          hasPendingJoinRequest: false,
+          revocationNotice: null,
+          error: null,
+        });
+      }
+    };
+
     window.addEventListener('workspace-access-revoked', handleWorkspaceRevoked);
+    window.addEventListener('auth-session-expired', handleSessionExpired);
     window.addEventListener('user-profile-updated', handleUserSync);
     window.addEventListener('auth-user-updated', handleUserSync);
     return () => {
       isMountedRef.current = false;
+      syncChannel?.close();
       window.removeEventListener('workspace-access-revoked', handleWorkspaceRevoked);
+      window.removeEventListener('auth-session-expired', handleSessionExpired);
       window.removeEventListener('user-profile-updated', handleUserSync);
       window.removeEventListener('auth-user-updated', handleUserSync);
     };
