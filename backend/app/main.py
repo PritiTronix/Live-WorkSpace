@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from backend.app.core.config import settings
 from backend.app.routes import api_router
 from backend.app.database import engine, Base, AsyncSessionLocal, get_db
+from backend.app.services.sla_scheduler import sla_scheduler
 from backend.app.middleware import (
     SecurityHeadersMiddleware,
     RateLimitMiddleware,
@@ -24,10 +25,16 @@ logger = logging.getLogger(__name__)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    sla_scheduler.configure_from_settings()
+    if settings.SLA_BACKGROUND_MONITOR_ENABLED and not settings.is_testing:
+        sla_scheduler.start()
     logger.info("Application startup completed.")
-    yield
-    # Shutdown tasks: dispose engine pool
-    await engine.dispose()
+    try:
+        yield
+    finally:
+        await sla_scheduler.stop()
+        # Shutdown tasks: dispose engine pool after background tasks exit cleanly
+        await engine.dispose()
 
 
 def create_application() -> FastAPI:

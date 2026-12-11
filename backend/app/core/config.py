@@ -66,6 +66,17 @@ class Settings(BaseSettings):
     # Ticket Acknowledgment
     TICKET_ACK_DEFAULT_MINUTES: Optional[int] = None
 
+    # Automatic SLA Background Processing (Batch 12)
+    # Disabled by default so development/test backends sharing Neon never emit background SLA writes unless explicitly enabled.
+    SLA_BACKGROUND_MONITOR_ENABLED: bool = False
+    SLA_MONITOR_INTERVAL_SECONDS: int = 60
+    SLA_MONITOR_INITIAL_DELAY_SECONDS: float = 5.0
+    SLA_MONITOR_BATCH_SIZE: int = 200
+    SLA_MONITOR_MAX_BATCHES: int = 50
+    SLA_MONITOR_ADVISORY_LOCK_ENABLED: bool = True
+    SLA_MONITOR_LOCK_DATABASE_URL: Optional[str] = None
+    SLA_MONITOR_LOCK_TIMEOUT_SECONDS: float = 5.0
+
     # Realtime / Subscriptions
     NEON_REALTIME_URL: Optional[str] = None
     NEON_REALTIME_SECRET: Optional[str] = None
@@ -95,7 +106,7 @@ class Settings(BaseSettings):
             return [i.strip() for i in v.split(",") if i.strip()]
         return v
 
-    @field_validator("DATABASE_URL", "DATABASE_URL_POOLED", mode="before")
+    @field_validator("DATABASE_URL", "DATABASE_URL_POOLED", "SLA_MONITOR_LOCK_DATABASE_URL", mode="before")
     @classmethod
     def assemble_async_db_url(cls, v: Optional[str]) -> Optional[str]:
         if not v:
@@ -194,6 +205,19 @@ class Settings(BaseSettings):
             raise ValueError("REFRESH_TOKEN_EXPIRE_DAYS must be positive.")
         if self.REFRESH_TOKEN_EXPIRE_DAYS > 7:
             self.REFRESH_TOKEN_EXPIRE_DAYS = 7
+
+        if self.SLA_MONITOR_INTERVAL_SECONDS < 5:
+            self.SLA_MONITOR_INTERVAL_SECONDS = 5
+        if self.SLA_MONITOR_INITIAL_DELAY_SECONDS < 0:
+            self.SLA_MONITOR_INITIAL_DELAY_SECONDS = 0.0
+        if self.SLA_MONITOR_BATCH_SIZE < 1:
+            self.SLA_MONITOR_BATCH_SIZE = 1
+        elif self.SLA_MONITOR_BATCH_SIZE > 500:
+            self.SLA_MONITOR_BATCH_SIZE = 500
+        if self.SLA_MONITOR_MAX_BATCHES < 1:
+            self.SLA_MONITOR_MAX_BATCHES = 1
+        if self.SLA_MONITOR_LOCK_TIMEOUT_SECONDS <= 0:
+            self.SLA_MONITOR_LOCK_TIMEOUT_SECONDS = 5.0
 
         samesite_clean = (self.AUTH_COOKIE_SAMESITE or "lax").strip().lower()
         if samesite_clean not in ("lax", "strict", "none"):

@@ -21,6 +21,7 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from backend.app.core.config import settings
 from backend.app.models import (
     Membership,
     Notification,
@@ -182,17 +183,30 @@ async def _resolve_org_sla_recipients(
         if escalate_to_leadership and normalize_org_role(mem_role) in ("owner", "admin"):
             candidate_ids.add(user_obj.id)
 
-    legacy_res = await db.execute(
-        select(User).where(
-            User.is_active.is_(True),
-            User.organization_id == organization_id,
+    # Strictly honor suspended/revoked/pending Membership denials and only fall back
+    # to legacy User.organization_id when LEGACY_MEMBERSHIP_FALLBACK_ENABLED is explicitly True.
+    if getattr(settings, "LEGACY_MEMBERSHIP_FALLBACK_ENABLED", False):
+        non_active_ids = set(
+            (
+                await db.execute(
+                    select(Membership.user_id).where(
+                        Membership.organization_id == organization_id,
+                        Membership.status != "active",
+                    )
+                )
+            ).scalars().all()
         )
-    )
-    for user_obj in legacy_res.scalars().all():
-        if user_obj.id not in active_users_by_id:
-            active_users_by_id[user_obj.id] = user_obj
-            if escalate_to_leadership and normalize_org_role(user_obj.role) in ("owner", "admin"):
-                candidate_ids.add(user_obj.id)
+        legacy_res = await db.execute(
+            select(User).where(
+                User.is_active.is_(True),
+                User.organization_id == organization_id,
+            )
+        )
+        for user_obj in legacy_res.scalars().all():
+            if user_obj.id not in active_users_by_id and user_obj.id not in non_active_ids:
+                active_users_by_id[user_obj.id] = user_obj
+                if escalate_to_leadership and normalize_org_role(user_obj.role) in ("owner", "admin"):
+                    candidate_ids.add(user_obj.id)
 
     if proj and is_restricted_project(proj):
         restricted_allowed = set(
@@ -468,12 +482,13 @@ async def evaluate_and_dispatch_sla_alerts(
                     project=proj,
                 )
 
-                # Exclude recipients who already received this notification in the current cycle (pre-025 upgrade)
+                # Exclude recipients who already received this notification in cycle 1 (pre-025 upgrade)
                 deduped_recipients: List[str] = []
                 for uid in recipients:
-                    prev_ts = legacy_notified_users.get((ticket.id, uid, milestone, alert_level))
-                    if prev_ts is not None and (cycle_start is None or prev_ts >= cycle_start):
-                        continue
+                    if cycle_ver == 1:
+                        prev_ts = legacy_notified_users.get((ticket.id, uid, milestone, alert_level))
+                        if prev_ts is not None and (cycle_start is None or prev_ts >= cycle_start):
+                            continue
                     deduped_recipients.append(uid)
 
                 if not deduped_recipients:
@@ -659,7 +674,19 @@ async def run_bounded_sla_evaluation(
         "next_org_cursors": {},
     }
 
-    cursors: Dict[str, Optional[Tuple[datetime, str]]] = dict(org_cursors or {})
+    cursors: Dict[str, Optional[Tuple[datetime, str]]] = {}
+    for oid, raw_cur in (org_cursors or {}).items():
+        if not raw_cur or len(raw_cur) != 2:
+            continue
+        raw_dt, raw_tid = raw_cur
+        if isinstance(raw_dt, str):
+            parsed_dt = datetime.fromisoformat(raw_dt)
+            if not parsed_dt.tzinfo:
+                parsed_dt = parsed_dt.replace(tzinfo=timezone.utc)
+            cursors[oid] = (parsed_dt, str(raw_tid))
+        elif isinstance(raw_dt, datetime):
+            dt_val = raw_dt if raw_dt.tzinfo else raw_dt.replace(tzinfo=timezone.utc)
+            cursors[oid] = (dt_val, str(raw_tid))
     orgs_evaluated: Set[str] = set()
     ws_cache: Dict[str, Optional[WorkspaceSetting]] = {}
 
@@ -730,7 +757,6 @@ async def run_bounded_sla_evaluation(
                 totals["tickets_scanned"] += len(batch)
                 remaining_budget -= len(batch)
                 last_t = batch[-1]
-                cursors[oid] = (last_t.created_at, last_t.id)
                 orgs_evaluated.add(oid)
 
                 try:
@@ -750,8 +776,10 @@ async def run_bounded_sla_evaluation(
                     totals["warnings_sent"] += counts["warnings_sent"]
                     totals["urgent_sent"] += counts["urgent_sent"]
                     totals["breaches_sent"] += counts["breaches_sent"]
+                    cursors[oid] = (last_t.created_at, last_t.id)
                 except Exception as exc:
                     totals["errors"] += 1
+                    exhausted_orgs.add(oid)
                     logger.warning("Bounded SLA evaluation error for org %s: %s", oid, exc)
                     try:
                         await session.rollback()
@@ -768,7 +796,14 @@ async def run_bounded_sla_evaluation(
         await _run_on_session(db)
     elif session_factory is not None:
         async with session_factory() as session:
-            await _run_on_session(session)
+            try:
+                await _run_on_session(session)
+            except BaseException:
+                try:
+                    await session.rollback()
+                except Exception:
+                    pass
+                raise
 
     totals["organizations_evaluated"] = len(orgs_evaluated)
     totals["next_org_cursors"] = {
