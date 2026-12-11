@@ -30,6 +30,7 @@ import MemberDetailDrawer from '../components/MemberDetailDrawer';
 import RoleEditorModal from '../components/RoleEditorModal';
 import JoinCodeCard from '../components/JoinCodeCard';
 import JoinRequestsTable from '../components/JoinRequestsTable';
+import SquadsTabSection from '../components/SquadsTabSection';
 import Avatar from '../../../components/common/Avatar';
 import { useToast } from '../../../context/ToastContext';
 import { EmptyState, ErrorState } from '../../design-system';
@@ -70,7 +71,12 @@ export const TeamMembersPage = () => {
   const [pendingRequestsCount, setPendingRequestsCount] = useState(0);
 
   const isAdminOrOwner = currentUser?.role === 'owner' || currentUser?.role === 'admin';
-  const activeTab = (isAdminOrOwner && (urlTab === 'join-requests' || urlTab === 'requests')) ? 'join-requests' : 'members';
+  const activeTab =
+    urlTab === 'squads'
+      ? 'squads'
+      : isAdminOrOwner && (urlTab === 'join-requests' || urlTab === 'requests')
+        ? 'join-requests'
+        : 'members';
 
   // Filters state (synchronized strictly with URL params)
   const [searchQuery, setSearchQuery] = useState(urlQuery);
@@ -126,8 +132,8 @@ export const TeamMembersPage = () => {
   const handleTabChange = (tab) => {
     setSearchParams((prev) => {
       const next = new URLSearchParams(prev);
-      if (tab === 'join-requests') {
-        next.set('tab', 'join-requests');
+      if (tab === 'join-requests' || tab === 'squads') {
+        next.set('tab', tab);
       } else {
         next.delete('tab');
       }
@@ -206,9 +212,15 @@ export const TeamMembersPage = () => {
       }
     };
 
+    const handleAuthUserUpdated = () => {
+      fetchCurrentUser();
+      fetchMembers();
+    };
+
     window.addEventListener('user-profile-updated', handleProfileUpdated);
     window.addEventListener('presence-updated', handlePresenceUpdated);
     window.addEventListener('member-role-updated', handleMemberRoleUpdated);
+    window.addEventListener('auth-user-updated', handleAuthUserUpdated);
 
     // WebSocket real-time subscription for live presence and roster updates
     let ws = null;
@@ -262,6 +274,7 @@ export const TeamMembersPage = () => {
       window.removeEventListener('user-profile-updated', handleProfileUpdated);
       window.removeEventListener('presence-updated', handlePresenceUpdated);
       window.removeEventListener('member-role-updated', handleMemberRoleUpdated);
+      window.removeEventListener('auth-user-updated', handleAuthUserUpdated);
       if (heartbeatTimer) clearInterval(heartbeatTimer);
       if (ws) {
         try { ws.close(); } catch {}
@@ -509,22 +522,35 @@ export const TeamMembersPage = () => {
           </div>
         </div>
 
-        {/* Admin / Owner Navigation Tabs */}
-        {isAdminOrOwner && (
-          <div className="flex items-center gap-2 border-b border-[#E5E5EF] dark:border-[#2e2f41] pb-0">
-            <button
-              type="button"
-              onClick={() => handleTabChange('members')}
-              className={`pb-3 px-3.5 text-sm font-semibold transition-all relative cursor-pointer flex items-center gap-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#6040F0] ${
-                activeTab === 'members'
-                  ? 'text-[#6040F0] border-b-2 border-[#6040F0] font-bold'
-                  : 'text-[#5C5C70] dark:text-[#a0a0b8] hover:text-[#141529] dark:hover:text-white'
-              }`}
-            >
-              <Users className="w-4 h-4" />
-              <span>Team Roster ({members.length})</span>
-            </button>
+        {/* Navigation Tabs */}
+        <div className="flex items-center gap-2 border-b border-[#E5E5EF] dark:border-[#2e2f41] pb-0">
+          <button
+            type="button"
+            onClick={() => handleTabChange('members')}
+            className={`pb-3 px-3.5 text-sm font-semibold transition-all relative cursor-pointer flex items-center gap-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#6040F0] ${
+              activeTab === 'members'
+                ? 'text-[#6040F0] border-b-2 border-[#6040F0] font-bold'
+                : 'text-[#5C5C70] dark:text-[#a0a0b8] hover:text-[#141529] dark:hover:text-white'
+            }`}
+          >
+            <Users className="w-4 h-4" />
+            <span>Team Roster ({members.length})</span>
+          </button>
 
+          <button
+            type="button"
+            onClick={() => handleTabChange('squads')}
+            className={`pb-3 px-3.5 text-sm font-semibold transition-all relative cursor-pointer flex items-center gap-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#6040F0] ${
+              activeTab === 'squads'
+                ? 'text-[#6040F0] border-b-2 border-[#6040F0] font-bold'
+                : 'text-[#5C5C70] dark:text-[#a0a0b8] hover:text-[#141529] dark:hover:text-white'
+            }`}
+          >
+            <ShieldCheck className="w-4 h-4" />
+            <span>Squads & Teams</span>
+          </button>
+
+          {isAdminOrOwner && (
             <button
               type="button"
               onClick={() => handleTabChange('join-requests')}
@@ -542,11 +568,16 @@ export const TeamMembersPage = () => {
                 </span>
               )}
             </button>
-          </div>
-        )}
+          )}
+        </div>
 
-        {/* Tab 2: Join Requests & Join Code (Admin / Owner Only) */}
-        {activeTab === 'join-requests' && isAdminOrOwner ? (
+        {/* Tab 3: Squads & Teams */}
+        {activeTab === 'squads' ? (
+          <SquadsTabSection
+            isAdminOrOwner={isAdminOrOwner}
+            onNotify={(msg) => triggerToast(msg)}
+          />
+        ) : activeTab === 'join-requests' && isAdminOrOwner ? (
           <div className="space-y-6">
             <JoinCodeCard
               organizationId={currentUser?.organization_id}

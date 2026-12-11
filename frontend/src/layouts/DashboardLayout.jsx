@@ -10,6 +10,7 @@ import { taskService } from '../modules/tasks/services/taskService';
 import CreateTicketModal from '../modules/tickets/components/CreateTicketModal';
 import CreateProjectModal from '../modules/projects/CreateProjectModal';
 import InviteMemberModal from '../modules/members/components/InviteMemberModal';
+import CreateEditTeamModal from '../modules/members/components/CreateEditTeamModal';
 import FileUploadModal from '../modules/files/components/FileUploadModal';
 import CreateDiscussionModal from '../modules/discussions/components/CreateDiscussionModal';
 import KeyboardShortcutsModal from '../components/modals/KeyboardShortcutsModal';
@@ -51,6 +52,7 @@ export const DashboardLayout = () => {
   const [isCreateTicketModalOpen, setIsCreateTicketModalOpen] = useState(false);
   const [isCreateProjectModalOpen, setIsCreateProjectModalOpen] = useState(false);
   const [isInviteMemberModalOpen, setIsInviteMemberModalOpen] = useState(false);
+  const [isCreateTeamModalOpen, setIsCreateTeamModalOpen] = useState(false);
   const [isFileUploadModalOpen, setIsFileUploadModalOpen] = useState(false);
   const [isCreateDiscussionModalOpen, setIsCreateDiscussionModalOpen] = useState(false);
   const [isShortcutsOpen, setIsShortcutsOpen] = useState(false);
@@ -432,6 +434,8 @@ export const DashboardLayout = () => {
       setIsCreateTicketModalOpen(true);
     } else if (actionType === 'INVITE_MEMBER') {
       setIsInviteMemberModalOpen(true);
+    } else if (actionType === 'CREATE_TEAM') {
+      setIsCreateTeamModalOpen(true);
     } else if (actionType === 'UPLOAD_DOC') {
       setIsFileUploadModalOpen(true);
     } else if (actionType === 'POST_ANNOUNCEMENT') {
@@ -638,6 +642,16 @@ export const DashboardLayout = () => {
         onMemberInvited={() => {
           setIsInviteMemberModalOpen(false);
           toast.success('Workspace invitation sent.');
+        }}
+      />
+
+      <CreateEditTeamModal
+        isOpen={isCreateTeamModalOpen}
+        onClose={() => setIsCreateTeamModalOpen(false)}
+        onSaved={(created) => {
+          setIsCreateTeamModalOpen(false);
+          window.dispatchEvent(new CustomEvent('team-updated', { detail: created }));
+          toast.success(`Squad "${created.name}" created successfully.`);
         }}
       />
 

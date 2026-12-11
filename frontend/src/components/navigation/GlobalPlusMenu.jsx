@@ -27,6 +27,7 @@ export const GlobalPlusMenu = ({ isOpen, onClose, onActionSelect }) => {
 
   const userRole = (currentUser?.role || '').toLowerCase().trim();
   const canCreateProject = ['owner', 'admin', 'manager', 'lead'].includes(userRole);
+  const canCreateTeam = ['owner', 'admin'].includes(userRole);
 
   // Focus management & body scroll lock
   useEffect(() => {
@@ -245,35 +246,66 @@ export const GlobalPlusMenu = ({ isOpen, onClose, onActionSelect }) => {
               <span className="font-label-sm text-label-sm text-text-muted">Squad Operations</span>
             </div>
             <div className="space-y-1">
-              {/* Restricted Action: Create Team / Squad */}
-              <div className="relative group/restricted flex items-center justify-between p-space-sm rounded-xl opacity-60 bg-canvas-main/70 cursor-not-allowed">
-                <div className="flex items-center gap-space-sm min-w-0">
-                  <div className="w-9 h-9 rounded-lg bg-canvas-lavender text-text-muted flex items-center justify-center flex-shrink-0">
-                    <span className="material-symbols-outlined text-[20px]">group_add</span>
-                  </div>
-                  <div className="flex flex-col min-w-0">
-                    <div className="flex items-center gap-2">
-                      <span className="font-label-lg text-label-lg text-text-muted">Create Team / Squad</span>
-                      <span className="flex items-center gap-0.5 px-1.5 py-0.2 rounded bg-error-container text-error font-label-sm text-[10px] font-bold">
-                        <span className="material-symbols-outlined text-[11px]">lock</span> Restricted
+              {/* Action: Create Team / Squad (Enabled for Owner/Admin; Restricted otherwise) */}
+              {canCreateTeam ? (
+                <div
+                  onClick={() => {
+                    onActionSelect?.('CREATE_TEAM');
+                    onClose();
+                  }}
+                  className="group flex items-center justify-between p-space-sm rounded-xl hover:bg-canvas-lavender cursor-pointer transition-all"
+                >
+                  <div className="flex items-center gap-space-sm min-w-0">
+                    <div className="w-9 h-9 rounded-lg bg-primary-fixed/60 text-primary flex items-center justify-center group-hover:bg-btn-primary group-hover:text-on-primary transition-colors flex-shrink-0">
+                      <span className="material-symbols-outlined text-[20px]">group_add</span>
+                    </div>
+                    <div className="flex flex-col min-w-0">
+                      <div className="flex items-center gap-2">
+                        <span className="font-label-lg text-label-lg text-text-primary group-hover:text-primary transition-colors">
+                          Create Team / Squad
+                        </span>
+                      </div>
+                      <span className="font-body-sm text-body-sm text-text-secondary truncate">
+                        Form cross-functional squads and assign squad lead
                       </span>
                     </div>
-                    <span className="font-body-sm text-body-sm text-text-muted truncate">
-                      Form cross-functional squads and assign domain ownership
+                  </div>
+                  <div className="flex items-center gap-space-sm pl-2 flex-shrink-0">
+                    <span className="font-body-sm text-body-sm text-primary-light opacity-0 group-hover:opacity-100 transition-opacity hidden sm:inline">
+                      Opens Modal
                     </span>
                   </div>
                 </div>
-                <div className="flex items-center gap-2 flex-shrink-0">
-                  <span className="material-symbols-outlined text-text-muted text-[18px]">lock</span>
+              ) : (
+                <div className="relative group/restricted flex items-center justify-between p-space-sm rounded-xl opacity-60 bg-canvas-main/70 cursor-not-allowed">
+                  <div className="flex items-center gap-space-sm min-w-0">
+                    <div className="w-9 h-9 rounded-lg bg-canvas-lavender text-text-muted flex items-center justify-center flex-shrink-0">
+                      <span className="material-symbols-outlined text-[20px]">group_add</span>
+                    </div>
+                    <div className="flex flex-col min-w-0">
+                      <div className="flex items-center gap-2">
+                        <span className="font-label-lg text-label-lg text-text-muted">Create Team / Squad</span>
+                        <span className="flex items-center gap-0.5 px-1.5 py-0.2 rounded bg-error-container text-error font-label-sm text-[10px] font-bold">
+                          <span className="material-symbols-outlined text-[11px]">lock</span> Restricted
+                        </span>
+                      </div>
+                      <span className="font-body-sm text-body-sm text-text-muted truncate">
+                        Form cross-functional squads and assign domain ownership
+                      </span>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2 flex-shrink-0">
+                    <span className="material-symbols-outlined text-text-muted text-[18px]">lock</span>
+                  </div>
+                  {/* Restricted Tooltip */}
+                  <div className="absolute -top-9 right-4 hidden group-hover/restricted:flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-inverse-surface text-inverse-on-surface shadow-xl z-30 font-body-sm text-body-sm whitespace-nowrap">
+                    <span className="material-symbols-outlined text-[14px] text-severity-critical">
+                      admin_panel_settings
+                    </span>
+                    <span>Requires Admin Privileges</span>
+                  </div>
                 </div>
-                {/* Restricted Tooltip */}
-                <div className="absolute -top-9 right-4 hidden group-hover/restricted:flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-inverse-surface text-inverse-on-surface shadow-xl z-30 font-body-sm text-body-sm whitespace-nowrap">
-                  <span className="material-symbols-outlined text-[14px] text-severity-critical">
-                    admin_panel_settings
-                  </span>
-                  <span>Requires Admin Privileges</span>
-                </div>
-              </div>
+              )}
 
               {/* Action 5: Invite Member */}
               <div

@@ -16,6 +16,7 @@ from backend.app.routes.dashboard import router as dashboard_router
 from backend.app.routes.search import router as search_router
 from backend.app.routes.notifications import router as notifications_router
 from backend.app.routes.support import router as support_router
+from backend.app.routes.teams import router as teams_router
 
 api_router = APIRouter()
 
@@ -37,4 +38,5 @@ api_router.include_router(dashboard_router, prefix="/dashboard", tags=["Dashboar
 api_router.include_router(search_router, prefix="/search", tags=["Global Search"])
 api_router.include_router(notifications_router, prefix="/notifications", tags=["Notifications"])
 api_router.include_router(support_router, prefix="/support", tags=["Support"])
+api_router.include_router(teams_router, prefix="/teams", tags=["Teams"])
 

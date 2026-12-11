@@ -1678,13 +1678,77 @@ class AnalyticsDashboardResponse(BaseSchema):
 
 
 class AnalyticsExportRequest(BaseSchema):
-    format: str = "csv"  # Only csv is currently supported
-    time_horizon: Optional[str] = "30d"
+    format: str = "csv"  # csv, xlsx, pdf
+    report_type: Optional[str] = "full"  # full, tickets, sla_rca, workload
+    time_horizon: Optional[str] = "30d"  # today, 7d, 30d, month, all
+    date_from: Optional[datetime] = None
+    date_to: Optional[datetime] = None
     project_id: Optional[str] = "all"
     severity: Optional[str] = "all"
     include_sla_audit: bool = True
     include_rca_breakdown: bool = True
     include_workload_charts: bool = True
+
+
+# --- Batch 13: Team / Squad Schemas ---
+
+class TeamMemberUserSummary(BaseSchema):
+    id: str
+    full_name: str
+    display_name: Optional[str] = None
+    email: str
+    avatar_url: Optional[str] = None
+    role: str = "member"
+    title: Optional[str] = None
+    department: Optional[str] = None
+    presence: Optional[str] = "offline"
+
+    @field_validator("avatar_url", mode="before")
+    @classmethod
+    def sanitize_avatar(cls, v: Optional[str]) -> Optional[str]:
+        if v and isinstance(v, str):
+            if "dicebear.com" in v.lower():
+                return None
+            return refresh_avatar_url(v)
+        return v
+
+
+class TeamMemberRead(BaseSchema):
+    id: str
+    team_id: str
+    user_id: str
+    created_at: datetime
+    user: Optional[TeamMemberUserSummary] = None
+
+
+class TeamCreate(BaseSchema):
+    name: str
+    description: Optional[str] = None
+    lead_id: Optional[str] = None
+    member_ids: List[str] = Field(default_factory=list)
+
+
+class TeamUpdate(BaseSchema):
+    name: Optional[str] = None
+    description: Optional[str] = None
+    lead_id: Optional[str] = None
+
+
+class TeamMemberAddRequest(BaseSchema):
+    user_ids: List[str] = Field(default_factory=list)
+
+
+class TeamRead(BaseSchema):
+    id: str
+    organization_id: str
+    name: str
+    description: Optional[str] = None
+    lead_id: Optional[str] = None
+    lead: Optional[TeamMemberUserSummary] = None
+    member_count: int = 0
+    members: List[TeamMemberRead] = Field(default_factory=list)
+    created_at: datetime
+    updated_at: Optional[datetime] = None
 
 
 # --- Batch 05: System Activity & Audit Log Schemas (Screens 02 & 03) ---

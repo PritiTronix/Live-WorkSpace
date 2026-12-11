@@ -3,7 +3,7 @@ import csv
 from datetime import datetime, timezone, timedelta
 from typing import Dict, Any, Optional, List
 from fastapi import APIRouter, Depends, Query, HTTPException, status
-from fastapi.responses import StreamingResponse
+from fastapi.responses import Response, StreamingResponse
 from sqlalchemy import select, func, and_, or_, case
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -12,7 +12,13 @@ from backend.app.core.config import settings
 
 from backend.app.database import get_db
 from backend.app.dependencies import get_current_active_user
-from backend.app.models import Task, Ticket, Project, User, Membership
+from backend.app.models import Task, Ticket, Project, User, Membership, Organization, RCARecord
+from backend.app.services.analytics_export import (
+    build_analytics_csv,
+    build_analytics_pdf,
+    build_analytics_xlsx,
+)
+from backend.app.services.membership_auth import resolve_user_membership_context
 from backend.app.services.project_auth import get_accessible_project_ids
 from backend.app.schemas import (
     AnalyticsDashboardResponse,
@@ -504,25 +510,41 @@ async def get_analytics_dashboard(
 async def export_analytics_report(
     req: AnalyticsExportRequest,
     current_user: User = Depends(get_current_active_user),
-    db: AsyncSession = Depends(get_db)
+    db: AsyncSession = Depends(get_db),
 ):
-    """Generate and stream real organization-scoped analytics export report (CSV only)."""
-    # Reject unsupported export formats explicitly (F-09)
-    if (req.format or "").lower() != "csv":
+    """Generate and stream authorized organization-scoped analytics report in CSV, XLSX, or PDF format."""
+    fmt = (req.format or "csv").strip().lower()
+    if fmt not in ("csv", "xlsx", "pdf"):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Export format '{req.format}' is not supported. Supported formats: csv"
+            detail=f"Export format '{req.format}' is not supported. Supported formats: csv, xlsx, pdf",
         )
 
-    user_res = None
-    # current_user is injected directly
-    org_id = current_user.organization_id if current_user else None
+    report_type = (req.report_type or "full").strip().lower()
+    if report_type not in ("full", "tickets", "sla_rca", "workload"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Report type '{req.report_type}' is not supported. Supported types: full, tickets, sla_rca, workload",
+        )
 
-    if not org_id:
+    auth_ctx = await resolve_user_membership_context(
+        current_user,
+        db=db,
+        target_org_id=current_user.organization_id,
+        check_pending_invite=True,
+    )
+    if not auth_ctx.authorized or not auth_ctx.organization_id:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="Authenticated user does not belong to any organization."
+            detail={
+                "code": auth_ctx.reason_code or "organization_required",
+                "message": auth_ctx.reason_message or "Active organization membership is required.",
+            },
         )
+    org_id = auth_ctx.organization_id
+
+    org_row = (await db.execute(select(Organization).where(Organization.id == org_id))).scalar_one_or_none()
+    organization_name = org_row.name if org_row else "Workspace"
 
     org_project_ids = await get_accessible_project_ids(
         db,
@@ -531,64 +553,225 @@ async def export_analytics_report(
         allow_org_admin=False,
     )
 
-    if not org_project_ids:
-        t_query = select(Ticket).where(Ticket.id == "none")
-    else:
-        t_query = select(Ticket).options(
-            selectinload(Ticket.assignee),
-            selectinload(Ticket.project)
-        ).where(Ticket.project_id.in_(org_project_ids))
-
     if req.project_id and req.project_id != "all":
-        t_query = t_query.where(Ticket.project_id == req.project_id)
-    if req.severity and req.severity != "all":
-        t_query = t_query.where(Ticket.severity == req.severity.lower())
+        if req.project_id not in org_project_ids:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Project not found or not accessible.",
+            )
 
-    t_res = await db.execute(t_query)
-    tickets = t_res.scalars().all()
+    now = datetime.now(timezone.utc)
+    horizon = (req.time_horizon or "30d").strip().lower()
+    window_start: Optional[datetime] = None
+    window_label = "Last 30 Days"
+    if horizon == "today":
+        window_start = now - timedelta(days=1)
+        window_label = "Past 24 Hours"
+    elif horizon == "7d":
+        window_start = now - timedelta(days=7)
+        window_label = "Last 7 Days"
+    elif horizon == "month":
+        window_start = datetime(now.year, now.month, 1, tzinfo=timezone.utc)
+        window_label = "This Month"
+    elif horizon == "all":
+        window_start = None
+        window_label = "All Time"
+    else:
+        window_start = now - timedelta(days=30)
+        window_label = "Last 30 Days"
 
-    # Generate genuine CSV stream
-    output = io.StringIO()
-    writer = csv.writer(output)
+    date_from = _as_utc(req.date_from)
+    date_to = _as_utc(req.date_to)
+    if date_from and date_to and date_from > date_to:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid date range: date_from must be earlier than date_to.",
+        )
 
-    writer.writerow(["# Link-WorkSpace Analytics Report"])
-    writer.writerow(["# Exported At (UTC)", datetime.now(timezone.utc).isoformat()])
-    writer.writerow(["# Time Horizon", req.time_horizon])
-    writer.writerow(["# Format", "csv"])
-    writer.writerow([])
+    EXPORT_MAX_TICKETS = 5000
+    tickets: List[Ticket] = []
+    export_truncated = False
+    if org_project_ids:
+        t_query = (
+            select(Ticket)
+            .options(selectinload(Ticket.assignee), selectinload(Ticket.project))
+            .where(Ticket.project_id.in_(org_project_ids))
+            .order_by(Ticket.created_at.desc(), Ticket.id.asc())
+        )
+        if req.project_id and req.project_id != "all":
+            t_query = t_query.where(Ticket.project_id == req.project_id)
+        if req.severity and req.severity != "all":
+            t_query = t_query.where(Ticket.severity == req.severity.lower())
 
-    writer.writerow([
-        "Ticket Number",
-        "Title",
-        "Project",
-        "Severity",
-        "Status",
-        "Assignee",
-        "Created At (UTC)",
-        "Deadline (UTC)",
-        "RCA Trigger",
-        "RCA Mitigation"
-    ])
+        effective_start = date_from or window_start
+        if effective_start is not None:
+            t_query = t_query.where(Ticket.created_at >= effective_start)
+        if date_to is not None:
+            t_query = t_query.where(Ticket.created_at <= date_to)
 
+        t_res = await db.execute(t_query.limit(EXPORT_MAX_TICKETS + 1))
+        rows = t_res.scalars().all()
+        if len(rows) > EXPORT_MAX_TICKETS:
+            export_truncated = True
+            tickets = list(rows[:EXPORT_MAX_TICKETS])
+        else:
+            tickets = list(rows)
+
+    # Load linked RCA records for filtered tickets when RCA audit is included
+    rca_by_ticket: Dict[str, RCARecord] = {}
+    if tickets and (req.include_rca_breakdown or report_type in ("full", "sla_rca")):
+        ticket_ids = [t.id for t in tickets]
+        rca_res = await db.execute(select(RCARecord).where(RCARecord.ticket_id.in_(ticket_ids)))
+        for rca in rca_res.scalars().all():
+            rca_by_ticket[rca.ticket_id] = rca
+
+    # Compute KPI & distribution summaries from authorized tickets
+    total_tickets = len(tickets)
+    resolved_tickets = [t for t in tickets if (t.status or "").lower() in ("resolved", "closed")]
+    open_tickets = [t for t in tickets if (t.status or "").lower() in ("open", "wip", "on_hold")]
+    high_priority_backlog = [t for t in open_tickets if (t.severity or "").lower() in ("blocker", "critical")]
+    completion_rate = round((len(resolved_tickets) / total_tickets * 100), 1) if total_tickets > 0 else 0.0
+    first_replies = [
+        (_as_utc(t.first_response_at) - _as_utc(t.created_at)).total_seconds()
+        for t in tickets
+        if t.first_response_at and t.created_at and (_as_utc(t.first_response_at) - _as_utc(t.created_at)).total_seconds() >= 0
+    ]
+    avg_response_time = _format_duration(sum(first_replies) / len(first_replies)) if first_replies else None
+    kpis_dict = {
+        "total_tickets": total_tickets,
+        "resolved_tickets": len(resolved_tickets),
+        "completion_rate": completion_rate,
+        "open_backlog": len(open_tickets),
+        "high_priority_backlog": len(high_priority_backlog),
+        "avg_response_time": avg_response_time,
+    }
+
+    sev_counts = {"blocker": 0, "critical": 0, "major": 0, "minor": 0}
+    stat_counts = {"open": 0, "wip": 0, "on_hold": 0, "resolved": 0, "closed": 0}
     for t in tickets:
-        writer.writerow([
-            t.ticket_number,
-            t.title,
-            t.project.name if t.project else "",
-            t.severity,
-            t.status,
-            t.assignee.full_name if t.assignee else "Unassigned",
-            t.created_at.isoformat() if t.created_at else "",
-            t.deadline.isoformat() if t.deadline else "",
-            t.rca_trigger or "",
-            t.rca_mitigation or ""
-        ])
+        sv = (t.severity or "major").lower()
+        sev_counts[sv if sv in sev_counts else "major"] += 1
+        st = (t.status or "open").lower()
+        stat_counts[st if st in stat_counts else "open"] += 1
 
-    output.seek(0)
-    filename = f"analytics-report-{datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S')}.csv"
+    severity_dist = [
+        {"label": lbl, "count": sev_counts[k], "percentage": round((sev_counts[k] / total_tickets * 100), 1) if total_tickets else 0.0}
+        for k, lbl in (("blocker", "Blocker (P0)"), ("critical", "Critical (P1)"), ("major", "Major (P2)"), ("minor", "Minor (P3)"))
+    ]
+    status_dist = [
+        {"label": lbl, "count": stat_counts[k], "percentage": round((stat_counts[k] / total_tickets * 100), 1) if total_tickets else 0.0}
+        for k, lbl in (("open", "Open Backlog"), ("wip", "In Progress"), ("on_hold", "On Hold"), ("resolved", "Resolved"), ("closed", "Closed"))
+    ]
 
-    return StreamingResponse(
-        iter([output.getvalue()]),
-        media_type="text/csv",
-        headers={"Content-Disposition": f'attachment; filename="{filename}"'}
+    workload_rows: List[Dict[str, Any]] = []
+    if req.include_workload_charts or report_type == "workload":
+        mem_users = (
+            await db.execute(
+                select(User)
+                .join(Membership, Membership.user_id == User.id)
+                .where(
+                    User.is_active.is_(True),
+                    Membership.organization_id == org_id,
+                    Membership.status == "active",
+                )
+                .order_by(User.full_name.asc())
+                .limit(50)
+            )
+        ).scalars().all()
+        for u in mem_users:
+            u_tickets = [t for t in tickets if t.assignee_id == u.id]
+            u_res = [t for t in u_tickets if (t.status or "").lower() in ("resolved", "closed")]
+            u_act = [t for t in u_tickets if (t.status or "").lower() in ("open", "wip", "on_hold")]
+            workload_rows.append(
+                {
+                    "name": u.display_name or u.full_name or "Member",
+                    "role": u.title or u.role or "Member",
+                    "squad": u.department or "General",
+                    "resolved_count": len(u_res),
+                    "active_tickets": len(u_act),
+                }
+            )
+
+    project_filter_label = "All Accessible Projects"
+    if req.project_id and req.project_id != "all":
+        proj_obj = next((t.project for t in tickets if t.project_id == req.project_id and t.project), None)
+        project_filter_label = proj_obj.name if proj_obj else req.project_id
+    sev_filter_label = req.severity.upper() if req.severity and req.severity != "all" else "All Severities"
+    filters_label = f"Project: {project_filter_label} | Severity: {sev_filter_label}"
+    if date_from or date_to:
+        filters_label += f" | Range: {date_from.date().isoformat() if date_from else '...'} to {date_to.date().isoformat() if date_to else '...'}"
+    if export_truncated:
+        filters_label += f" | Capped at {EXPORT_MAX_TICKETS} tickets"
+
+    generator_name = current_user.display_name or current_user.full_name or current_user.email
+    timestamp_slug = now.strftime("%Y%m%d-%H%M%S")
+
+    if fmt == "csv":
+        content_bytes = build_analytics_csv(
+            organization_name=organization_name,
+            generated_by=generator_name,
+            generated_at=now,
+            report_type=report_type,
+            window_label=window_label,
+            filters_label=filters_label,
+            kpis=kpis_dict,
+            workload_rows=workload_rows,
+            tickets=tickets,
+            rca_by_ticket=rca_by_ticket,
+            include_sla_audit=req.include_sla_audit,
+            include_rca_breakdown=req.include_rca_breakdown,
+            include_workload_charts=req.include_workload_charts,
+        )
+        filename = f"analytics-{report_type}-{timestamp_slug}.csv"
+        return Response(
+            content=content_bytes,
+            media_type="text/csv; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        )
+
+    if fmt == "xlsx":
+        content_bytes = build_analytics_xlsx(
+            organization_name=organization_name,
+            generated_by=generator_name,
+            generated_at=now,
+            report_type=report_type,
+            window_label=window_label,
+            filters_label=filters_label,
+            kpis=kpis_dict,
+            severity_dist=severity_dist,
+            status_dist=status_dist,
+            workload_rows=workload_rows,
+            tickets=tickets,
+            rca_by_ticket=rca_by_ticket,
+            include_sla_audit=req.include_sla_audit,
+            include_rca_breakdown=req.include_rca_breakdown,
+            include_workload_charts=req.include_workload_charts,
+        )
+        filename = f"analytics-{report_type}-{timestamp_slug}.xlsx"
+        return Response(
+            content=content_bytes,
+            media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        )
+
+    content_bytes = build_analytics_pdf(
+        organization_name=organization_name,
+        generated_by=generator_name,
+        generated_at=now,
+        report_type=report_type,
+        window_label=window_label,
+        filters_label=filters_label,
+        kpis=kpis_dict,
+        workload_rows=workload_rows,
+        tickets=tickets,
+        rca_by_ticket=rca_by_ticket,
+        include_sla_audit=req.include_sla_audit,
+        include_rca_breakdown=req.include_rca_breakdown,
+        include_workload_charts=req.include_workload_charts,
+    )
+    filename = f"analytics-{report_type}-{timestamp_slug}.pdf"
+    return Response(
+        content=content_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )

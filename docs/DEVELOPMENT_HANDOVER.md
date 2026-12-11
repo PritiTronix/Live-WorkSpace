@@ -99,6 +99,10 @@
   - **Neon Direct vs. Transaction-Pooled Safety Without Redis:** `SLABackgroundScheduler` detects transaction-pooled endpoints (`-pooler.` / `pgbouncer` / `pool_mode=transaction`) via `is_transaction_pooled_url` and **never** runs session-level `pg_try_advisory_lock` over PgBouncer/pooled connections. When a direct unpooled PostgreSQL URL (`SLA_MONITOR_LOCK_DATABASE_URL` or non-pooled `DATABASE_URL`) is present, it uses an isolated `NullPool` `AUTOCOMMIT` connection for `pg_try_advisory_lock`/`pg_advisory_unlock` with shielded unlock + connection invalidation on cancellation/timeout and engine disposal on shutdown. Otherwise it skips session advisory locks safely and relies on single-scheduler deployment, in-process `asyncio.Lock`, and atomic persistent `ticket_sla_alert_events` idempotency (`ON CONFLICT DO NOTHING`).
   - **Alert & Security Fixes (`backend/app/services/sla_alerts.py`):** Fixed `_resolve_org_sla_recipients` to respect authoritative active `Membership` records and block suspended/revoked/pending users when `LEGACY_MEMBERSHIP_FALLBACK_ENABLED=False`; gated cycle-1 legacy `Notification` deduplication strictly to `sla_cycle_version == 1`; ensured cursors advance only after clean dispatch and rollback occurs on cancellation/errors.
 
+- **Batch 13 — Remaining V1 Functionalities (Implemented; Migration 029 Pending Approval):**
+  - **Analytics CSV / XLSX / PDF Exports (`analytics_export.py`, `routes/analytics.py`, `AnalyticsExportModal.jsx`, `analyticsService.js`):** Added `openpyxl>=3.1.2` to both root `requirements.txt` and `backend/requirements.txt` for Excel `.xlsx` reports alongside ReportLab `.pdf` and UTF-8 BOM `.csv` exports. Enforces active `Membership`, `get_accessible_project_ids(..., allow_org_admin=False)`, SQL-pushed date-range filtering + `EXPORT_MAX_TICKETS=5000` resource bound, `report_type` (`full`, `tickets`, `sla_rca`, `workload`), formula-injection sanitization (`sanitize_spreadsheet_cell`), illegal XML control-char stripping for XLSX/PDF Unicode safety, HTML-escaped ReportLab Paragraphs, and honest empty-data/error states.
+  - **Team / Squad Management (`models.py`, `029_add_teams_and_team_members.py`, `routes/teams.py`, `teamsService.js`, `GlobalPlusMenu.jsx`, `TeamMembersPage.jsx`, `CreateEditTeamModal.jsx`, `ManageTeamMembersModal.jsx`, `SquadsTabSection.jsx`):** Added persistent `Team` (`uq_teams_org_name_lower`) and `TeamMember` (`uq_team_members_team_user`) tables (migration `029` revising `028`, pre-migration Neon check passed, not yet applied to Neon), Owner/Admin CRUD & member management APIs (`populate_existing=True` + concurrent lead/member conflict handling) + active-member read access, `AuditLog` entries, strict tenant/active-membership enforcement without automatic restricted-project access or role elevation, and Stitch-aligned UI (`GlobalPlusMenu`, `TeamMembersPage`, `SquadsTabSection` reacting live to `'auth-user-updated'` org switching). Team deletion/archival and Manager/Lead write rules remain deferred pending lead approval.
+
 ---
 
 ## 3. Deferred Integrations
@@ -114,7 +118,7 @@ Do **not** implement fake workarounds, request credentials, or start these integ
 ## 4. Remaining Development Roadmap
 
 ### Phase 1 (Pending Batches — Do Not Start Until Prompted)
-- **Batch 13 — Remaining Approved V1 Functionality**
+- **Batch 13 Post-Completion Action:** Lead review & application of migration `029_add_teams_and_team_members` on Neon.
 - **Batch 14 — Application Security & Performance Improvements**
 - **Post-Batch 14:** Combined comprehensive manual testing, consolidated bug reporting, and targeted bug fixes.
 - **Batch 15 — Complete Functional & Regression Testing**
