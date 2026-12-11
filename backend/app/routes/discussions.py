@@ -14,6 +14,7 @@ from sqlalchemy.orm import selectinload
 from sqlalchemy.ext.asyncio import AsyncSession
 from backend.app.core.config import settings
 from backend.app.core.websockets import ws_manager
+from backend.app.routes.files import _safe_header_filename
 from backend.app.services.membership_auth import (
     get_authorized_org_ids_sync,
     load_user_memberships,
@@ -1477,7 +1478,7 @@ async def download_discussion_attachment(
             detail={"code": "not_found", "message": "Attachment file not found on storage"}
         )
 
-    filename = att.original_name or att.filename
+    filename = _safe_header_filename(att.original_name or att.filename)
     return FileResponse(
         path=candidate_path,
         filename=filename,
@@ -1516,7 +1517,7 @@ async def preview_discussion_attachment(
             detail={"code": "not_found", "message": "Attachment file not found on storage"}
         )
 
-    filename = att.original_name or att.filename
+    filename = _safe_header_filename(att.original_name or att.filename)
     return FileResponse(
         path=candidate_path,
         filename=filename,

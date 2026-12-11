@@ -64,6 +64,10 @@ class CSRFMiddleware(BaseHTTPMiddleware):
             f"{api_prefix}/auth/reset-password",
             f"{api_prefix}/auth/verify-email",
         }
+        self.refresh_session_csrf_paths = {
+            f"{api_prefix}/auth/refresh-token",
+            f"{api_prefix}/auth/logout",
+        }
 
     async def dispatch(self, request: Request, call_next):
         if request.method.upper() in SAFE_METHODS:
@@ -149,6 +153,16 @@ class CSRFMiddleware(BaseHTTPMiddleware):
                                 },
                             )
                 except JWTError:
-                    pass
+                    if path not in self.refresh_session_csrf_paths:
+                        return JSONResponse(
+                            status_code=403,
+                            content={
+                                "error": {
+                                    "code": "csrf_validation_failed",
+                                    "message": "Invalid access token cookie for CSRF session binding.",
+                                },
+                                "detail": "Invalid access token cookie for CSRF session binding.",
+                            },
+                        )
 
         return await call_next(request)

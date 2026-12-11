@@ -1,7 +1,7 @@
 # Link-Workspace — Development Handover & Synchronized Context
 
 **Branch:** `feature/phase1-remaining-development` (synchronized from `main`)  
-**Database:** Shared Neon PostgreSQL (`alembic` current on Neon: `027_membership_backfill`; local repo head: `028_db_optimization_and_integrity` pending lead approval)  
+**Database:** Shared Neon PostgreSQL (`alembic` current and head on Neon: `029_add_teams_and_team_members`, verified read-only)  
 **Collaboration:** Preserve both Ashlesha's and Priti's existing implementations; Bhavesh manages `main`, production deployment, and Git operations.
 
 ---
@@ -18,7 +18,7 @@
 - Isolated automated test fixtures are permitted; never write development/test data into the shared Neon database.
 
 ### Database & Migration Safety
-- **Current verified revision:** `027_membership_backfill` (preserves historical `022` branches, merge `023`, `024` RCA versioning, `025` SLA lifecycle structures, `026` auth sessions/refresh tokens/invitation hardening, and `027` legacy membership backfill).
+- **Current verified revision:** `029_add_teams_and_team_members` (preserves historical `022` branches, merge `023`, `024` RCA versioning, `025` SLA lifecycle structures, `026` auth sessions/refresh tokens/invitation hardening, `027` legacy membership backfill, `028` DB optimization & integrity indexes, and `029` teams/team_members schema).
 - Do **not** modify historical migrations, create/apply migrations, or run reset/drop/truncate commands without explicit approval.
 - Do **not** modify `.env` files, expose credentials/secrets, or silently change schema.
 - Propose any required schema change and migration explicitly before implementation.
@@ -99,9 +99,16 @@
   - **Neon Direct vs. Transaction-Pooled Safety Without Redis:** `SLABackgroundScheduler` detects transaction-pooled endpoints (`-pooler.` / `pgbouncer` / `pool_mode=transaction`) via `is_transaction_pooled_url` and **never** runs session-level `pg_try_advisory_lock` over PgBouncer/pooled connections. When a direct unpooled PostgreSQL URL (`SLA_MONITOR_LOCK_DATABASE_URL` or non-pooled `DATABASE_URL`) is present, it uses an isolated `NullPool` `AUTOCOMMIT` connection for `pg_try_advisory_lock`/`pg_advisory_unlock` with shielded unlock + connection invalidation on cancellation/timeout and engine disposal on shutdown. Otherwise it skips session advisory locks safely and relies on single-scheduler deployment, in-process `asyncio.Lock`, and atomic persistent `ticket_sla_alert_events` idempotency (`ON CONFLICT DO NOTHING`).
   - **Alert & Security Fixes (`backend/app/services/sla_alerts.py`):** Fixed `_resolve_org_sla_recipients` to respect authoritative active `Membership` records and block suspended/revoked/pending users when `LEGACY_MEMBERSHIP_FALLBACK_ENABLED=False`; gated cycle-1 legacy `Notification` deduplication strictly to `sla_cycle_version == 1`; ensured cursors advance only after clean dispatch and rollback occurs on cancellation/errors.
 
-- **Batch 13 — Remaining V1 Functionalities (Implemented; Migration 029 Pending Approval):**
+- **Batch 13 — Remaining V1 Functionalities (Implemented & Migration 029 Applied to Neon):**
   - **Analytics CSV / XLSX / PDF Exports (`analytics_export.py`, `routes/analytics.py`, `AnalyticsExportModal.jsx`, `analyticsService.js`):** Added `openpyxl>=3.1.2` to both root `requirements.txt` and `backend/requirements.txt` for Excel `.xlsx` reports alongside ReportLab `.pdf` and UTF-8 BOM `.csv` exports. Enforces active `Membership`, `get_accessible_project_ids(..., allow_org_admin=False)`, SQL-pushed date-range filtering + `EXPORT_MAX_TICKETS=5000` resource bound, `report_type` (`full`, `tickets`, `sla_rca`, `workload`), formula-injection sanitization (`sanitize_spreadsheet_cell`), illegal XML control-char stripping for XLSX/PDF Unicode safety, HTML-escaped ReportLab Paragraphs, and honest empty-data/error states.
-  - **Team / Squad Management (`models.py`, `029_add_teams_and_team_members.py`, `routes/teams.py`, `teamsService.js`, `GlobalPlusMenu.jsx`, `TeamMembersPage.jsx`, `CreateEditTeamModal.jsx`, `ManageTeamMembersModal.jsx`, `SquadsTabSection.jsx`):** Added persistent `Team` (`uq_teams_org_name_lower`) and `TeamMember` (`uq_team_members_team_user`) tables (migration `029` revising `028`, pre-migration Neon check passed, not yet applied to Neon), Owner/Admin CRUD & member management APIs (`populate_existing=True` + concurrent lead/member conflict handling) + active-member read access, `AuditLog` entries, strict tenant/active-membership enforcement without automatic restricted-project access or role elevation, and Stitch-aligned UI (`GlobalPlusMenu`, `TeamMembersPage`, `SquadsTabSection` reacting live to `'auth-user-updated'` org switching). Team deletion/archival and Manager/Lead write rules remain deferred pending lead approval.
+  - **Team / Squad Management (`models.py`, `029_add_teams_and_team_members.py`, `routes/teams.py`, `teamsService.js`, `GlobalPlusMenu.jsx`, `TeamMembersPage.jsx`, `CreateEditTeamModal.jsx`, `ManageTeamMembersModal.jsx`, `SquadsTabSection.jsx`):** Added persistent `Team` (`uq_teams_org_name_lower`) and `TeamMember` (`uq_team_members_team_user`) tables (migration `029` applied to Neon and post-migration verified read-only), Owner/Admin CRUD & member management APIs (`populate_existing=True` + concurrent lead/member conflict handling) + active-member read access, `AuditLog` entries, strict tenant/active-membership enforcement without automatic restricted-project access or role elevation, and Stitch-aligned UI (`GlobalPlusMenu`, `TeamMembersPage`, `SquadsTabSection` reacting live to `'auth-user-updated'` org switching). Team deletion/archival and Manager/Lead write rules remain deferred pending lead approval.
+
+- **Batch 14 — Application Security & Performance Hardening (Completed):**
+  - **Refresh-Only & Logout CSRF Binding (`csrf.py`, `auth_sessions.py`, `routes/auth.py`):** Bound cookie-authenticated `/auth/refresh-token` and `/auth/logout` requests to `verify_session_csrf_token` against the session ID before consuming `AuthRefreshToken` or revoking `AuthSession` (blocking cross-session CSRF without burning victim refresh tokens), and rejected forged/corrupted `lw_access_token` cookies on unsafe requests with `403 csrf_validation_failed`.
+  - **Residual Legacy Membership Gating (`audit_logs.py`, `dashboard.py`, `rca.py`, `users.py`, `workforce.py`):** Gated remaining unconditional `User.organization_id == org_id` fallback queries behind `LEGACY_MEMBERSHIP_FALLBACK_ENABLED` (default `False`) and excluded non-active `Membership.status != "active"` users across audit actors, dashboard export assignees, RCA reviewer lookups, team directory listing, and workforce summaries.
+  - **Attachment Header Sanitization (`discussions.py`, `tickets.py`):** Reused `_safe_header_filename` from `files.py` on ticket and discussion attachment download/preview `Content-Disposition` headers.
+  - **Query Bounds & Frontend Mount Optimization (`analytics.py`, `audit_logs.py`, `TeamMembersPage.jsx`):** Pushed `Ticket.created_at >= prev_window_start` into SQL `WHERE` in `/analytics/dashboard`, added `limit: int = Query(200, ge=1, le=500)` `.limit(limit)` to `/audit-logs/summary-legacy`, and removed `currentUser?.id` dependency churn in `TeamMembersPage.jsx` (`useEffect` via `currentUserIdRef`) to prevent duplicate initial API fetches and duplicate WebSocket connect/disconnect cycles.
+  - **Verification:** Read-only Neon verification confirmed `029_add_teams_and_team_members` tables (`teams`, `team_members`), 7 FKs, and indexes/unique constraints (`uq_teams_org_name_lower`, `uq_team_members_team_user`). `pip check` found zero broken package requirements (no local CVE scanner installed; vulnerability DB audit unverified locally). Esbuild JS/JSX transform + relative import check passed across all 221 files in `frontend/src` (`parseErrors: []`, `importErrors: []`). All 44 isolated regression tests across 8 backend suites passed (`test_security_perf_batch14.py` plus Batch 10B, membership security, Batch 1 RBAC/security, Batch 12 SLA scheduler, Batch 2 RCA, Batch 8 mandatory ack alerts, and Batch 13 exports/teams).
 
 ---
 
@@ -118,10 +125,10 @@ Do **not** implement fake workarounds, request credentials, or start these integ
 ## 4. Remaining Development Roadmap
 
 ### Phase 1 (Pending Batches — Do Not Start Until Prompted)
-- **Batch 13 Post-Completion Action:** Lead review & application of migration `029_add_teams_and_team_members` on Neon.
-- **Batch 14 — Application Security & Performance Improvements**
-- **Post-Batch 14:** Combined comprehensive manual testing, consolidated bug reporting, and targeted bug fixes.
-- **Batch 15 — Complete Functional & Regression Testing**
+- **Batch 13:** Completed (Migration `029_add_teams_and_team_members` applied & verified on Neon).
+- **Batch 14 — Application Security & Performance Improvements:** Completed.
+- **Post-Batch 14:** Combined comprehensive browser-level manual testing, consolidated bug reporting, and targeted bug fixes.
+- **Batch 15 — Complete Functional & Regression Testing** (Do not start until prompted.)
 
 ### Phase 2 & Phase 3
 - **Phase 2:** Deferred external integrations (S3-compatible object storage, Brevo, Redis), subject to approval and availability.

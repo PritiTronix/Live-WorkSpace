@@ -23,6 +23,7 @@ from backend.app.core.config import settings
 from backend.app.core.security import (
     create_password_reset_token,
     decode_jwt_token,
+    generate_session_csrf_token,
     get_password_hash,
     hash_token_sha256,
 )
@@ -873,18 +874,20 @@ async def test_refresh_failure_clears_auth_cookies_and_persists_replay_revocatio
             ])
             await db.commit()
 
+        exp_csrf = generate_session_csrf_token(exp_sess_id)
         exp_res = await client.post(
             "/api/v1/auth/refresh-token",
-            cookies={"lw_refresh_token": raw_expired_rt, "lw_csrf_token": csrf_2},
-            headers={"X-CSRF-Token": csrf_2},
+            cookies={"lw_refresh_token": raw_expired_rt, "lw_csrf_token": exp_csrf},
+            headers={"X-CSRF-Token": exp_csrf},
         )
         assert exp_res.status_code == 401
         _assert_cleared_cookie_headers(exp_res)
 
+        rev_csrf = generate_session_csrf_token(rev_sess_id)
         rev_res = await client.post(
             "/api/v1/auth/refresh-token",
-            cookies={"lw_refresh_token": raw_revoked_rt, "lw_csrf_token": csrf_2},
-            headers={"X-CSRF-Token": csrf_2},
+            cookies={"lw_refresh_token": raw_revoked_rt, "lw_csrf_token": rev_csrf},
+            headers={"X-CSRF-Token": rev_csrf},
         )
         assert rev_res.status_code == 401
         _assert_cleared_cookie_headers(rev_res)

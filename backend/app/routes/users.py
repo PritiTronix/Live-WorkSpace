@@ -1228,12 +1228,23 @@ async def get_organization_team_members(
         if m_role:
             membership_roles[u.id] = m_role
 
-    # 2. Fetch users with users.organization_id == organization_id (not yet in memberships)
-    legacy_stmt = select(User).where(User.organization_id == organization_id)
-    legacy_res = await db.execute(legacy_stmt)
-    for u in legacy_res.scalars().all():
-        if u.id not in users_by_id:
-            users_by_id[u.id] = u
+    # 2. Optional legacy fallback (disabled by default post-027 migration)
+    if getattr(settings, "LEGACY_MEMBERSHIP_FALLBACK_ENABLED", False):
+        non_active_ids = set(
+            (
+                await db.execute(
+                    select(Membership.user_id).where(
+                        Membership.organization_id == organization_id,
+                        Membership.status != "active",
+                    )
+                )
+            ).scalars().all()
+        )
+        legacy_stmt = select(User).where(User.organization_id == organization_id)
+        legacy_res = await db.execute(legacy_stmt)
+        for u in legacy_res.scalars().all():
+            if u.id not in users_by_id and u.id not in non_active_ids:
+                users_by_id[u.id] = u
 
     # 3. Create user list reflecting active membership role (normalized for API without mutating DB)
     result_users = []

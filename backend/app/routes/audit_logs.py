@@ -10,6 +10,7 @@ from sqlalchemy import select, desc, func, and_, or_, false
 from sqlalchemy.orm import selectinload
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from backend.app.core.config import settings
 from backend.app.database import get_db
 from backend.app.dependencies import get_current_active_user, require_roles
 from backend.app.models import TicketActivity, Ticket, Project, User, ProjectActivity, AuditLog, Membership, TaskActivity, Task
@@ -169,6 +170,7 @@ async def list_legacy_project_audit_logs(
     category: Optional[str] = Query(None, description="Filter by category"),
     actor_id: Optional[str] = Query(None, description="Filter by actor user ID"),
     search: Optional[str] = Query(None, description="Search in target_title or details"),
+    limit: int = Query(200, ge=1, le=500, description="Maximum rows to return"),
     current_user: User = Depends(require_roles(["owner", "admin"])),
     db: AsyncSession = Depends(get_db)
 ):
@@ -207,7 +209,7 @@ async def list_legacy_project_audit_logs(
             ProjectActivity.target_title.ilike(f"%{search.strip()}%") |
             ProjectActivity.details.ilike(f"%{search.strip()}%")
         )
-    query = query.order_by(desc(ProjectActivity.created_at))
+    query = query.order_by(desc(ProjectActivity.created_at)).limit(limit)
     res = await db.execute(query)
     return res.scalars().all()
 
@@ -237,14 +239,25 @@ async def list_audit_actors(
         name = (r[2] or r[1] or "").strip() or "Deleted user"
         actors_by_id[r[0]] = {"id": r[0], "full_name": name, "email": r[3], "role": r[4]}
 
-    legacy_res = await db.execute(
-        select(User.id, User.full_name, User.display_name, User.email, User.role)
-        .where(User.organization_id == org_id)
-    )
-    for r in legacy_res.all():
-        if r[0] not in actors_by_id:
-            name = (r[2] or r[1] or "").strip() or "Deleted user"
-            actors_by_id[r[0]] = {"id": r[0], "full_name": name, "email": r[3], "role": r[4]}
+    if getattr(settings, "LEGACY_MEMBERSHIP_FALLBACK_ENABLED", False):
+        non_active_ids = set(
+            (
+                await db.execute(
+                    select(Membership.user_id).where(
+                        Membership.organization_id == org_id,
+                        Membership.status != "active",
+                    )
+                )
+            ).scalars().all()
+        )
+        legacy_res = await db.execute(
+            select(User.id, User.full_name, User.display_name, User.email, User.role)
+            .where(User.organization_id == org_id)
+        )
+        for r in legacy_res.all():
+            if r[0] not in actors_by_id and r[0] not in non_active_ids:
+                name = (r[2] or r[1] or "").strip() or "Deleted user"
+                actors_by_id[r[0]] = {"id": r[0], "full_name": name, "email": r[3], "role": r[4]}
 
     actors = list(actors_by_id.values())
     actors.sort(key=lambda a: (a["full_name"] or "").lower())

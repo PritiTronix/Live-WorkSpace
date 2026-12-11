@@ -232,6 +232,8 @@ async def rotate_refresh_token(
     db: AsyncSession,
     raw_refresh_token: str,
     request: Optional[Request],
+    *,
+    expected_csrf_token: Optional[str] = None,
 ) -> Tuple[User, AuthSession, str, str, str]:
     """
     Atomically consume an active refresh token and issue a rotated replacement.
@@ -247,6 +249,22 @@ async def rotate_refresh_token(
 
     now = datetime.now(timezone.utc)
     token_hash = hash_token_sha256(raw_refresh_token)
+
+    # For cookie-authenticated refresh-only requests (when access cookie is absent/expired),
+    # verify CSRF session binding BEFORE atomically consuming the refresh token.
+    if expected_csrf_token is not None:
+        peek_res = await db.execute(
+            select(AuthRefreshToken.session_id).where(AuthRefreshToken.token_hash == token_hash)
+        )
+        peek_sid = peek_res.scalar_one_or_none()
+        if peek_sid and not verify_session_csrf_token(expected_csrf_token, str(peek_sid)):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail={
+                    "code": "csrf_validation_failed",
+                    "message": "CSRF token is not bound to the active refresh session.",
+                },
+            )
 
     # Atomic single-use consumption
     consume_res = await db.execute(

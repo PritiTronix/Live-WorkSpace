@@ -57,6 +57,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.app.enums import PresenceStatus, AccountState, OPEN_TICKET_STATUSES
 from backend.app.models import User, Membership, Project, Task, Ticket, UserInvitation
+from backend.app.core.config import settings
 from backend.app.core.websockets import ws_manager
 from backend.app.services.membership_auth import normalize_org_role
 from backend.app.utils.user_prefs import extract_user_bio
@@ -243,13 +244,14 @@ async def get_organization_workforce_data(
             membership_roles[u.id] = m_role
         membership_statuses[u.id] = (m_status or "active").lower()
 
-    # 2. Fetch users with users.organization_id == organization_id (legacy fallback)
-    legacy_stmt = select(User).where(User.organization_id == organization_id)
-    legacy_res = await db.execute(legacy_stmt)
-    for u in legacy_res.scalars().all():
-        if u.id not in users_by_id:
-            users_by_id[u.id] = u
-            membership_statuses[u.id] = "active"
+    # 2. Optional legacy fallback (disabled by default post-027 migration)
+    if getattr(settings, "LEGACY_MEMBERSHIP_FALLBACK_ENABLED", False):
+        legacy_stmt = select(User).where(User.organization_id == organization_id)
+        legacy_res = await db.execute(legacy_stmt)
+        for u in legacy_res.scalars().all():
+            if u.id not in users_by_id:
+                users_by_id[u.id] = u
+                membership_statuses[u.id] = "active"
 
     # 3. Fetch pending invitations for organization
     inv_res = await db.execute(

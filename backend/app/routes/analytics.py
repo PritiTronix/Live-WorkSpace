@@ -247,11 +247,14 @@ async def get_analytics_dashboard(
     window_start = now - window_duration
     prev_window_start = window_start - window_duration
 
-    # 4. Query all organization tickets scoped
+    # 4. Query all organization tickets scoped to accessible projects & comparison window
     t_query = select(Ticket).options(
         selectinload(Ticket.assignee),
         selectinload(Ticket.project)
-    ).where(Ticket.project_id.in_(org_project_ids))
+    ).where(
+        Ticket.project_id.in_(org_project_ids),
+        Ticket.created_at >= prev_window_start,
+    )
 
     if project_id and project_id != "all":
         t_query = t_query.where(Ticket.project_id == project_id)

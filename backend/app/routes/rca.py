@@ -18,6 +18,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from backend.app.core.config import settings
 from backend.app.database import get_db
 from backend.app.utils.db_errors import is_unique_constraint_violation
 from backend.app.dependencies import get_current_active_user
@@ -433,11 +434,23 @@ async def _get_rca_reviewer_ids(
             if normalize_org_role(m.role) in APPROVER_ORG_ROLES:
                 if m.user_id not in project_viewer_ids or normalize_org_role(m.role) == "owner":
                     reviewer_ids.add(m.user_id)
-    else:
+    elif getattr(settings, "LEGACY_MEMBERSHIP_FALLBACK_ENABLED", False):
+        non_active_ids = set(
+            (
+                await db.execute(
+                    select(Membership.user_id).where(
+                        Membership.organization_id == org_id,
+                        Membership.status != "active",
+                    )
+                )
+            ).scalars().all()
+        )
         u_res = await db.execute(
             select(User).where(User.organization_id == org_id, User.is_active.is_(True))
         )
         for u in u_res.scalars().all():
+            if u.id in non_active_ids:
+                continue
             if normalize_org_role(u.role) in APPROVER_ORG_ROLES:
                 if u.id not in project_viewer_ids or normalize_org_role(u.role) == "owner":
                     reviewer_ids.add(u.id)

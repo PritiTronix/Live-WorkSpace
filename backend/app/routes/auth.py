@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from jose import jwt, JWTError
 
 from backend.app.core.config import settings
+from backend.app.core.security import verify_session_csrf_token
 from backend.app.utils.db_errors import is_unique_constraint_violation
 from backend.app.database import get_db
 from backend.app.dependencies import get_current_active_user
@@ -345,7 +346,8 @@ async def refresh_access_token(
     Reads refresh token from HttpOnly cookie, detects replay of previously consumed tokens
     (immediately revoking the affected session), and rotates cookies.
     """
-    raw_refresh = request.cookies.get(settings.AUTH_COOKIE_REFRESH_NAME)
+    cookie_refresh = request.cookies.get(settings.AUTH_COOKIE_REFRESH_NAME)
+    raw_refresh = cookie_refresh
     if not raw_refresh and payload and payload.refresh_token:
         raw_refresh = payload.refresh_token
 
@@ -360,11 +362,19 @@ async def refresh_access_token(
         clear_auth_cookies(err_resp)
         return err_resp
 
+    expected_csrf = (
+        (request.cookies.get(settings.AUTH_COOKIE_CSRF_NAME) or "").strip()
+        if cookie_refresh
+        else None
+    )
+
     try:
         user, session, new_access_jwt, new_raw_refresh, new_csrf = await rotate_refresh_token(
-            db, raw_refresh, request
+            db, raw_refresh, request, expected_csrf_token=expected_csrf
         )
     except HTTPException as exc:
+        if exc.status_code == status.HTTP_403_FORBIDDEN:
+            raise
         err_resp = build_http_exception_response(exc)
         clear_auth_cookies(err_resp)
         return err_resp
@@ -506,6 +516,20 @@ async def logout_current_session(
             session_id = tok_res.scalar_one_or_none()
 
     if session_id:
+        has_auth_cookie = bool(
+            request.cookies.get(settings.AUTH_COOKIE_ACCESS_NAME)
+            or request.cookies.get(settings.AUTH_COOKIE_REFRESH_NAME)
+        )
+        if has_auth_cookie:
+            cookie_csrf = (request.cookies.get(settings.AUTH_COOKIE_CSRF_NAME) or "").strip()
+            if not verify_session_csrf_token(cookie_csrf, str(session_id)):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail={
+                        "code": "csrf_validation_failed",
+                        "message": "CSRF token is not bound to the active session.",
+                    },
+                )
         await revoke_session(db, str(session_id), reason="logout")
 
     clear_auth_cookies(response)

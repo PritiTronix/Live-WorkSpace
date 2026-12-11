@@ -34,6 +34,7 @@ from reportlab.platypus import (
 from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
 from reportlab.pdfgen import canvas
 
+from backend.app.core.config import settings
 from backend.app.database import get_db
 from backend.app.dependencies import get_current_active_user
 from backend.app.models import Project, ProjectMember, Task, Ticket, ProjectActivity, User, Organization, Membership, WorkspaceSetting
@@ -1402,11 +1403,22 @@ async def export_workspace_summary(
             .where(Membership.organization_id == org_id, Membership.status == "active")
         )
     ).scalars().all()
-    leg_u = (await db.execute(select(User).where(User.organization_id == org_id))).scalars().all()
     assignee_map = {u.id: u for u in mem_u}
-    for u in leg_u:
-        if u.id not in assignee_map:
-            assignee_map[u.id] = u
+    if getattr(settings, "LEGACY_MEMBERSHIP_FALLBACK_ENABLED", False):
+        non_active_ids = set(
+            (
+                await db.execute(
+                    select(Membership.user_id).where(
+                        Membership.organization_id == org_id,
+                        Membership.status != "active",
+                    )
+                )
+            ).scalars().all()
+        )
+        leg_u = (await db.execute(select(User).where(User.organization_id == org_id))).scalars().all()
+        for u in leg_u:
+            if u.id not in assignee_map and u.id not in non_active_ids:
+                assignee_map[u.id] = u
     org_users = sorted(assignee_map.values(), key=lambda u: (u.full_name or "").lower())
 
     assignee_breakdown = []

@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo, useCallback } from 'react';
+import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import {
   Users,
@@ -68,6 +68,8 @@ export const TeamMembersPage = () => {
 
   // Authenticated User Context & Join Requests Count (Owner/Admin only)
   const [currentUser, setCurrentUser] = useState(null);
+  const currentUserIdRef = useRef(null);
+  currentUserIdRef.current = currentUser?.id || null;
   const [pendingRequestsCount, setPendingRequestsCount] = useState(0);
 
   const isAdminOrOwner = currentUser?.role === 'owner' || currentUser?.role === 'admin';
@@ -192,9 +194,10 @@ export const TeamMembersPage = () => {
     };
 
     const handlePresenceUpdated = (e) => {
-      if (e.detail?.presence && currentUser?.id) {
+      const uid = currentUserIdRef.current;
+      if (e.detail?.presence && uid) {
         setMembers((prev) =>
-          prev.map((m) => (m.id === currentUser.id ? { ...m, presence: e.detail.presence } : m))
+          prev.map((m) => (m.id === uid ? { ...m, presence: e.detail.presence } : m))
         );
         membersService.getSummary().then((s) => s && setSummaryData(s)).catch(() => {});
       }
@@ -205,7 +208,7 @@ export const TeamMembersPage = () => {
       if (userId && role) {
         setMembers((prev) => prev.map((m) => (m.id === userId ? { ...m, role } : m)));
         setSelectedMemberData((prev) => (prev?.id === userId ? { ...prev, role } : prev));
-        if (currentUser?.id === userId) {
+        if (currentUserIdRef.current === userId) {
           setCurrentUser((prev) => (prev ? { ...prev, role } : prev));
         }
         membersService.getSummary().then((s) => s && setSummaryData(s)).catch(() => {});
@@ -247,7 +250,7 @@ export const TeamMembersPage = () => {
             const role = event.data.new_role || event.data.role;
             setMembers((prev) => prev.map((m) => (m.id === user_id ? { ...m, role } : m)));
             setSelectedMemberData((prev) => (prev?.id === user_id ? { ...prev, role } : prev));
-            if (currentUser?.id === user_id) {
+            if (currentUserIdRef.current === user_id) {
               fetchCurrentUser();
             }
             membersService.getSummary().then((s) => s && setSummaryData(s)).catch(() => {});
@@ -280,7 +283,7 @@ export const TeamMembersPage = () => {
         try { ws.close(); } catch {}
       }
     };
-  }, [currentUser?.id, fetchCurrentUser, fetchMembers]);
+  }, [fetchCurrentUser, fetchMembers]);
 
   // Authoritative Workforce Numbers from Single Backend Function
   // Total = Active + Inactive + Pending strictly enforced

@@ -43,6 +43,7 @@ from backend.app.services.sla import (
     resolve_effective_sla_policy_for_ticket,
 )
 from backend.app.services.sla_alerts import evaluate_and_dispatch_sla_alerts
+from backend.app.routes.files import _safe_header_filename
 from backend.app.routes.sla import DEFAULT_POLICIES
 from backend.app.routes.notifications import (
     create_in_app_notifications,
@@ -2735,7 +2736,7 @@ async def download_ticket_attachment(
     if not candidate_path or not os.path.exists(candidate_path) or not os.path.isfile(candidate_path):
         raise HTTPException(status_code=404, detail={"code": "not_found", "message": "Attachment file not found on storage"})
 
-    filename = att.original_name or att.filename
+    filename = _safe_header_filename(att.original_name or att.filename)
     return FileResponse(
         path=candidate_path,
         filename=filename,
@@ -2781,7 +2782,7 @@ async def preview_ticket_attachment(
     if not candidate_path or not os.path.exists(candidate_path) or not os.path.isfile(candidate_path):
         raise HTTPException(status_code=404, detail={"code": "not_found", "message": "Attachment file not found on storage"})
 
-    filename = att.original_name or att.filename
+    filename = _safe_header_filename(att.original_name or att.filename)
     return FileResponse(
         path=candidate_path,
         filename=filename,
