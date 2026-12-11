@@ -1,5 +1,6 @@
 import re
 from typing import List, Optional, Union
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from pydantic import field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -119,11 +120,22 @@ class Settings(BaseSettings):
         elif url.startswith("sqlite:///"):
             url = "sqlite+aiosqlite:///" + url[len("sqlite:///"):]
 
-        # For asyncpg, normalize ssl parameter
-        if "sslmode=require" in url and "ssl=" not in url:
-            url = url.replace("sslmode=require", "ssl=require")
-        # remove channel_binding if present since asyncpg url doesn't consume channel_binding
-        url = re.sub(r"[&?]channel_binding=[^&]*", "", url)
+        # For asyncpg, normalize ssl parameter and strip channel_binding safely without breaking '?'
+        if "?" in url:
+            parts = urlsplit(url)
+            kept_params = []
+            has_ssl = any(k.lower() == "ssl" for k, _ in parse_qsl(parts.query, keep_blank_values=True))
+            for k, val in parse_qsl(parts.query, keep_blank_values=True):
+                kl = k.lower()
+                if kl == "channel_binding":
+                    continue
+                if kl == "sslmode" and not has_ssl:
+                    kept_params.append(("ssl", val))
+                    has_ssl = True
+                    continue
+                kept_params.append((k, val))
+            new_query = urlencode(kept_params)
+            url = urlunsplit((parts.scheme, parts.netloc, parts.path, new_query, parts.fragment))
         return url
 
     @field_validator("SYNC_DATABASE_URL", mode="before")
@@ -161,7 +173,7 @@ class Settings(BaseSettings):
                 sync_url = sync_url.replace("ssl=require", "sslmode=require")
             self.SYNC_DATABASE_URL = sync_url
 
-        if not self.DATABASE_URL_POOLED:
+        if not (self.DATABASE_URL_POOLED or "").strip():
             self.DATABASE_URL_POOLED = self.DATABASE_URL
 
         return self
@@ -259,7 +271,7 @@ class Settings(BaseSettings):
         return self
 
     model_config = SettingsConfigDict(
-        env_file=(".env", "backend/.env", "../.env"),
+        env_file=(".env", "backend/.env", "../.env", "../../.env"),
         env_file_encoding="utf-8",
         case_sensitive=True,
         extra="ignore",

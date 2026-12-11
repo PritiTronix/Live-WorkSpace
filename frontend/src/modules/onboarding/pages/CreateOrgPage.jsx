@@ -112,10 +112,10 @@ export const CreateOrgPage = () => {
     setResendingEmail(true);
     setResendStatus(null);
     try {
-      await authService.resendVerification();
+      const res = await authService.resendVerification();
       setResendStatus({
         success: true,
-        message: 'Verification email resent successfully. Please check your inbox.',
+        message: res?.message || 'Verification status updated.',
       });
     } catch (err) {
       setResendStatus({
@@ -228,8 +228,13 @@ export const CreateOrgPage = () => {
           retryAfter,
         });
       }
-      // 5. 5xx Server Error with Retry
-      else if (status >= 500 && status <= 599) {
+      // 5. 503 Service Unavailable vs generic 5xx Server Error with Retry
+      else if (status === 503) {
+        setErrorState({
+          type: 'server_error',
+          message: getApiErrorMessage(err, 'Service temporarily unavailable. Please retry shortly.'),
+        });
+      } else if (status >= 500 && status <= 599) {
         setErrorState({
           type: 'server_error',
           message: 'An unexpected server error occurred while establishing the organization. Please retry.',

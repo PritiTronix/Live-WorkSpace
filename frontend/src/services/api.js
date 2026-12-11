@@ -328,7 +328,7 @@ export const getApiErrorMessage = (error, defaultMessage = 'An unexpected error 
   if (statusCode >= 500 && statusCode <= 599) {
     if (statusCode === 503) {
       const detail = error.response.data?.detail;
-      if (error.errorCode === 'email_delivery_unavailable') {
+      if (error.errorCode === 'email_delivery_unavailable' || error.errorCode === 'service_unavailable') {
         if (typeof detail === 'string' && detail.trim()) return detail.trim();
         if (detail && typeof detail === 'object' && detail.message) return detail.message;
         if (error.response.data?.error?.message) return error.response.data.error.message;

@@ -16,12 +16,15 @@ engine_kwargs = {
 }
 
 if "postgresql" in (db_url or ""):
+    connect_args = {"server_settings": {"search_path": "public"}}
+    if "asyncpg" in (db_url or ""):
+        connect_args["timeout"] = 15
     engine_kwargs.update({
         "pool_size": 10,
         "max_overflow": 20,
-        "pool_recycle": 300,
-        "pool_timeout": 30,
-        "connect_args": {"server_settings": {"search_path": "public"}},
+        "pool_recycle": 180,
+        "pool_timeout": 15,
+        "connect_args": connect_args,
     })
 
 engine = create_async_engine(
