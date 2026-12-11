@@ -19,6 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from backend.app.database import get_db
+from backend.app.utils.db_errors import is_unique_constraint_violation
 from backend.app.dependencies import get_current_active_user
 from backend.app.models import (
     AuditLog,
@@ -1212,7 +1213,20 @@ async def create_rca_record(
         updated_at=now,
     )
     db.add(rca)
-    await db.flush()
+    try:
+        await db.flush()
+    except IntegrityError as exc:
+        await db.rollback()
+        if is_unique_constraint_violation(
+            exc,
+            constraint_names=("rca_records_ticket_id_key", "ix_rca_records_ticket_id"),
+            column_tokens=("rca_records.ticket_id", "ticket_id"),
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="An RCA record already exists for this ticket",
+            )
+        raise
 
     created_version_num = 0
     if target_status == "under_review":
@@ -1263,7 +1277,21 @@ async def create_rca_record(
                 target_route=f"/workspace/rca/{rca.id}",
             )
 
-    await db.commit()
+    try:
+        await db.commit()
+    except IntegrityError as exc:
+        await db.rollback()
+        if is_unique_constraint_violation(
+            exc,
+            constraint_names=("rca_records_ticket_id_key", "ix_rca_records_ticket_id"),
+            column_tokens=("rca_records.ticket_id", "ticket_id"),
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="An RCA record already exists for this ticket",
+            )
+        raise
+
     if ws_notif_events:
         await broadcast_notification_events(ws_notif_events)
 
@@ -1503,15 +1531,21 @@ async def submit_rca_record(
         rca.reviewed_by_id = None
         rca.reviewed_at = None
         rca.review_feedback = None
-    except IntegrityError:
+    except IntegrityError as exc:
         await db.rollback()
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail={
-                "code": "concurrent_submission",
-                "message": "Concurrent RCA submission detected. Please refresh and try again.",
-            },
-        )
+        if is_unique_constraint_violation(
+            exc,
+            constraint_names=("uq_rca_versions_rca_version",),
+            column_tokens=("rca_versions.rca_id", "version_number"),
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={
+                    "code": "concurrent_submission",
+                    "message": "Concurrent RCA submission detected. Please refresh and try again.",
+                },
+            )
+        raise
 
     db.add(
         AuditLog(
@@ -1555,15 +1589,21 @@ async def submit_rca_record(
 
     try:
         await db.commit()
-    except IntegrityError:
+    except IntegrityError as exc:
         await db.rollback()
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail={
-                "code": "concurrent_submission",
-                "message": "Concurrent RCA submission detected. Please refresh and try again.",
-            },
-        )
+        if is_unique_constraint_violation(
+            exc,
+            constraint_names=("uq_rca_versions_rca_version",),
+            column_tokens=("rca_versions.rca_id", "version_number"),
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={
+                    "code": "concurrent_submission",
+                    "message": "Concurrent RCA submission detected. Please refresh and try again.",
+                },
+            )
+        raise
 
     if ws_notif_events:
         await broadcast_notification_events(ws_notif_events)

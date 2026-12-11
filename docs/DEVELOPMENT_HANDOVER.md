@@ -1,7 +1,7 @@
 # Link-Workspace — Development Handover & Synchronized Context
 
 **Branch:** `feature/phase1-remaining-development` (synchronized from `main`)  
-**Database:** Shared Neon PostgreSQL (`alembic` current/head: `027_membership_backfill`)  
+**Database:** Shared Neon PostgreSQL (`alembic` current on Neon: `027_membership_backfill`; local repo head: `028_db_optimization_and_integrity` pending lead approval)  
 **Collaboration:** Preserve both Ashlesha's and Priti's existing implementations; Bhavesh manages `main`, production deployment, and Git operations.
 
 ---
@@ -86,6 +86,14 @@
   - **Migrations Applied & Verified on Neon:** `026_auth_sessions_and_invitation_hardening` and `027_membership_backfill` applied (`alembic current`/`heads`: `027_membership_backfill`). Post-migration verification counts: `268` users (`268` active), `272` active memberships (`0` duplicates, `0` dangling references, `0` unexpected privilege escalations), `0` invitations, `0` remaining legacy users without memberships, `10` organizationless users unaffected by `027`.
   - **Authoritative Membership Enforcement:** `LEGACY_MEMBERSHIP_FALLBACK_ENABLED` is now `False` by default in `config.py` and `membership_auth.py`. All workspace authorization resolves strictly from persisted `Membership` records while preserving organizationless onboarding (`is_onboarding_or_profile_path`), multi-organization switching, and legacy role alias normalization.
 
+- **Batch 11 — Database Optimization & Integrity (Implemented; Migration 028 Pending Approval):**
+  - **Case-Insensitive Email Uniqueness & Integrity Constraints (`028_db_optimization_and_integrity`):** Verified `0` `LOWER(email)` duplicates and `0` duplicate `(project_id, user_id)` `project_members` rows on Neon before preparing migration `028`. Added `uq_users_email_lower` (`UNIQUE INDEX ON users (LOWER(email))`) and `uq_project_members_project_user` (`UniqueConstraint` on `project_members(project_id, user_id)`), with fail-fast duplicate guards and clean downgrade.
+  - **Non-Redundant Query Indexes (`028` + `models.py`):** Added 17 missing indexes across `memberships`, `projects`, `project_members`, `tasks`, `tickets`, `ticket_comments`, `ticket_activities`, `task_comments`, `task_attachments`, `notifications`, `discussions`, and `discussion_comments`.
+  - **Query Optimizations:** Converted `projects.py:list_projects`, `analytics.py:get_analytics_summary`, and `dashboard.py:get_dashboard_metrics` task/ticket counters from full ORM loading to SQL `COUNT`/`SUM`/`GROUP BY` aggregates; added `noload(...)` for unused `Ticket` `lazy="selectin"` relationships in `dashboard.py`, `tickets.py:get_ticket_stats`, and `sla.py`; removed legacy fallback queries when `LEGACY_MEMBERSHIP_FALLBACK_ENABLED=False` in `analytics.py` and `sla.py`; added SQL pagination (`COUNT` + `LIMIT/OFFSET`) in `notifications.py:list_notifications` (when user has no restricted-project exclusions) and `discussions.py:list_discussions`.
+  - **Concurrency, Integrity & Pre-Migration Review Fixes:** Added `is_unique_constraint_violation` (`backend/app/utils/db_errors.py`) so `IntegrityError` handlers across `auth.py`, `organizations.py`, `projects.py`, `rca.py`, `tasks.py`, `tickets.py`, and `users.py` only map matching unique constraints to `400`/`409` duplicate responses and re-raise unrelated FK/NOT-NULL/constraint failures. Fixed `projects.py:create_project` and `update_project` to prevent new case-insensitive `(organization_id, LOWER(key))` duplicates (`409 duplicate_project_key` for explicit keys, suffix disambiguation for omitted keys, deduplicated `contributor_ids`) while preserving existing projects. Updated `tasks.py:create_task` to scan `Task.task_number` globally per prefix before nested-transaction retries.
+  - **Deferred DB Uniqueness Constraint (`projects`):** Neon read-only verification confirmed `18` duplicate `(organization_id, LOWER(key))` groups affecting `36` of `125` project rows. All existing records are preserved; adding a DB-level `UNIQUE INDEX ON projects (organization_id, LOWER(key))` is deferred pending lead-approved data cleanup.
+  - **Migration `028` Safety Verified:** Read-only check against Neon confirmed all tables and columns required by `uq_users_email_lower`, `uq_project_members_project_user`, and all 17 `TABLE_INDEXES` exist (none skipped). `CREATE INDEX` / `ADD CONSTRAINT UNIQUE` run inside Alembic's transaction (acquiring `SHARE` / `SHARE ROW EXCLUSIVE` locks briefly during maintenance deployment; safe to apply after lead approval).
+
 ---
 
 ## 3. Deferred Integrations
@@ -101,8 +109,7 @@ Do **not** implement fake workarounds, request credentials, or start these integ
 ## 4. Remaining Development Roadmap
 
 ### Phase 1 (Pending Batches — Do Not Start Until Prompted)
-- **Batch 10B Post-Completion Configuration:** Confirm `MANUAL_INVITATION_LINKS_ENABLED` policy until Brevo integration and verify deployment environments do not override `LEGACY_MEMBERSHIP_FALLBACK_ENABLED=true`.
-- **Batch 11 — Database Optimization & Integrity:** Case-insensitive email uniqueness index (`LOWER(email)`), registration race-condition handling, and token/invitation DB integrity.
+- **Batch 11 Post-Completion Action:** Lead review & application of migration `028_db_optimization_and_integrity` on Neon.
 - **Batch 12 — Automatic Background SLA Processing**
 - **Batch 13 — Remaining Approved V1 Functionality**
 - **Batch 14 — Application Security & Performance Improvements**

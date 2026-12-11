@@ -4,9 +4,11 @@ from datetime import datetime, timezone, timedelta
 from typing import Dict, Any, Optional, List
 from fastapi import APIRouter, Depends, Query, HTTPException, status
 from fastapi.responses import StreamingResponse
-from sqlalchemy import select, func, and_, or_
+from sqlalchemy import select, func, and_, or_, case
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
+
+from backend.app.core.config import settings
 
 from backend.app.database import get_db
 from backend.app.dependencies import get_current_active_user
@@ -100,16 +102,44 @@ async def get_analytics_summary(
             "average_cycle_time_days": 0.0,
         }
 
-    t_res = await db.execute(select(Task).where(Task.project_id.in_(org_project_ids)))
-    tasks = t_res.scalars().all()
-    total_tasks = len(tasks)
-    done_tasks = sum(1 for t in tasks if (t.status or "").lower() in ("done", "completed"))
+    task_agg = (
+        await db.execute(
+            select(
+                func.count(Task.id).label("total_tasks"),
+                func.coalesce(
+                    func.sum(
+                        case(
+                            (func.lower(Task.status).in_(["done", "completed"]), 1),
+                            else_=0,
+                        )
+                    ),
+                    0,
+                ).label("done_tasks"),
+            ).where(Task.project_id.in_(org_project_ids))
+        )
+    ).one()
+    total_tasks = int(task_agg.total_tasks or 0)
+    done_tasks = int(task_agg.done_tasks or 0)
     completion_rate = round((done_tasks / total_tasks * 100), 1) if total_tasks > 0 else 0.0
 
-    tk_res = await db.execute(select(Ticket).where(Ticket.project_id.in_(org_project_ids)))
-    tickets = tk_res.scalars().all()
-    total_tickets = len(tickets)
-    resolved_tickets = sum(1 for tk in tickets if (tk.status or "").lower() in ("resolved", "closed"))
+    ticket_agg = (
+        await db.execute(
+            select(
+                func.count(Ticket.id).label("total_tickets"),
+                func.coalesce(
+                    func.sum(
+                        case(
+                            (func.lower(Ticket.status).in_(["resolved", "closed"]), 1),
+                            else_=0,
+                        )
+                    ),
+                    0,
+                ).label("resolved_tickets"),
+            ).where(Ticket.project_id.in_(org_project_ids))
+        )
+    ).one()
+    total_tickets = int(ticket_agg.total_tickets or 0)
+    resolved_tickets = int(ticket_agg.resolved_tickets or 0)
 
     return {
         "total_projects": len(org_project_ids),
@@ -408,27 +438,29 @@ async def get_analytics_dashboard(
                 Membership.organization_id == org_id,
                 Membership.status == "active",
             )
-        )
-    ).scalars().all()
-    susp_user_ids = set(
-        (
-            await db.execute(
-                select(Membership.user_id).where(
-                    Membership.organization_id == org_id,
-                    Membership.status != "active",
-                )
-            )
-        ).scalars().all()
-    )
-    legacy_users = (
-        await db.execute(
-            select(User).where(User.organization_id == org_id, User.is_active.is_(True))
+            .limit(15)
         )
     ).scalars().all()
     org_users_map = {u.id: u for u in mem_users}
-    for u in legacy_users:
-        if u.id not in org_users_map and u.id not in susp_user_ids:
-            org_users_map[u.id] = u
+    if getattr(settings, "LEGACY_MEMBERSHIP_FALLBACK_ENABLED", False) and len(org_users_map) < 15:
+        susp_user_ids = set(
+            (
+                await db.execute(
+                    select(Membership.user_id).where(
+                        Membership.organization_id == org_id,
+                        Membership.status != "active",
+                    )
+                )
+            ).scalars().all()
+        )
+        legacy_users = (
+            await db.execute(
+                select(User).where(User.organization_id == org_id, User.is_active.is_(True)).limit(15)
+            )
+        ).scalars().all()
+        for u in legacy_users:
+            if u.id not in org_users_map and u.id not in susp_user_ids:
+                org_users_map[u.id] = u
     org_users = list(org_users_map.values())
 
     employees: List[EmployeeWorkloadItem] = []

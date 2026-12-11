@@ -25,6 +25,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.exc import IntegrityError
 from backend.app.core.config import settings
 from backend.app.database import get_db
+from backend.app.utils.db_errors import is_unique_constraint_violation
 from backend.app.dependencies import get_current_active_user
 from backend.app.services.sla import (
     _as_utc,
@@ -283,6 +284,8 @@ async def get_ticket_stats(
             noload(Ticket.handoffs),
             noload(Ticket.assignee),
             noload(Ticket.reporter),
+            noload(Ticket.assigner),
+            noload(Ticket.task),
         )
         .join(Ticket.project)
         .where(*accessible_project_filter(current_user, allow_org_admin=False))
@@ -1017,8 +1020,11 @@ async def create_ticket(
                 await db.flush()
                 break
         except IntegrityError as exc:
-            err_str = str(exc.orig).lower() if hasattr(exc, "orig") else str(exc).lower()
-            if "ticket_number" in err_str or "unique constraint" in err_str or "unique" in err_str:
+            if is_unique_constraint_violation(
+                exc,
+                constraint_names=("tickets_ticket_number_key", "ix_tickets_ticket_number", "uq_tickets_ticket_number"),
+                column_tokens=("tickets.ticket_number", "ticket_number"),
+            ):
                 if attempt == MAX_RETRIES - 1:
                     raise HTTPException(
                         status_code=status.HTTP_409_CONFLICT,

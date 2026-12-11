@@ -12,6 +12,7 @@ from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Query, WebSocket, WebSocketDisconnect, status, Request
 from sqlalchemy import select, func, desc, or_, and_
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import selectinload
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -25,6 +26,7 @@ from backend.app.models import (
 from backend.app.enums import TaskStatus, TaskPriority, TaskType
 from backend.app.core.websockets import ws_manager, authenticate_ws, revalidate_ws_membership
 from backend.app.services.membership_auth import normalize_org_role
+from backend.app.utils.db_errors import is_unique_constraint_violation
 from backend.app.services.project_auth import (
     accessible_project_filter,
     broadcast_project_ws,
@@ -560,43 +562,72 @@ async def create_task(
                     detail="Assignee must be a member of the selected project"
                 )
 
-    # Generate sequential project-specific task number or org-level task number
+    # Generate sequential project-specific task number or org-level task number safely under concurrency
     prefix = project.key if project else "TASK"
-    if project:
-        count_res = await db.execute(select(func.count(Task.id)).where(Task.project_id == payload.project_id))
-    else:
-        count_res = await db.execute(select(func.count(Task.id)).where(Task.organization_id == current_user.organization_id))
-    count = count_res.scalar() or 0
-
-    candidate_num = 101 + count
-    while True:
-        candidate_str = f"{prefix}-{candidate_num}"
-        existing = await db.execute(select(Task.id).where(Task.task_number == candidate_str))
-        if not existing.scalar():
-            task_number = candidate_str
-            break
-        candidate_num += 1
-
     now = datetime.now(timezone.utc)
-    new_task = Task(
-        id=task_id,
-        task_number=task_number,
-        title=payload.title.strip(),
-        description=payload.description,
-        status=payload.status or "todo",
-        priority=payload.priority or "medium",
-        task_type=payload.task_type or "feature",
-        story_points=payload.story_points,
-        due_date=payload.due_date,
-        project_id=payload.project_id,
-        assignee_id=assignee_id,
-        reporter_id=assigner_id,
-        organization_id=current_user.organization_id,
-        created_at=now,
-        updated_at=now,
-    )
-    db.add(new_task)
-    await db.flush()
+    new_task = None
+    max_retries = 5
+
+    for attempt in range(max_retries):
+        try:
+            async with db.begin_nested():
+                # Task.task_number is globally unique across projects/organizations, so scan all
+                # existing numbers sharing this prefix to skip past prior deletions & duplicate keys.
+                num_q = select(Task.task_number).where(Task.task_number.like(f"{prefix}-%"))
+                res_nums = await db.execute(num_q)
+                max_num = 100
+                prefix_dash = f"{prefix}-"
+                for existing_num in res_nums.scalars().all():
+                    if existing_num and existing_num.startswith(prefix_dash):
+                        try:
+                            val = int(existing_num[len(prefix_dash):])
+                            if val > max_num:
+                                max_num = val
+                        except ValueError:
+                            pass
+
+                candidate_num = max_num + 1 + attempt
+                while True:
+                    candidate_str = f"{prefix}-{candidate_num}"
+                    existing = await db.execute(select(Task.id).where(Task.task_number == candidate_str))
+                    if not existing.scalar():
+                        task_number = candidate_str
+                        break
+                    candidate_num += 1
+
+                new_task = Task(
+                    id=task_id,
+                    task_number=task_number,
+                    title=payload.title.strip(),
+                    description=payload.description,
+                    status=payload.status or "todo",
+                    priority=payload.priority or "medium",
+                    task_type=payload.task_type or "feature",
+                    story_points=payload.story_points,
+                    due_date=payload.due_date,
+                    project_id=payload.project_id,
+                    assignee_id=assignee_id,
+                    reporter_id=assigner_id,
+                    organization_id=current_user.organization_id,
+                    created_at=now,
+                    updated_at=now,
+                )
+                db.add(new_task)
+                await db.flush()
+                break
+        except IntegrityError as exc:
+            if is_unique_constraint_violation(
+                exc,
+                constraint_names=("tasks_task_number_key", "ix_tasks_task_number", "uq_tasks_task_number"),
+                column_tokens=("tasks.task_number", "task_number"),
+            ):
+                if attempt == max_retries - 1:
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail="Could not generate unique task number due to high concurrency. Please retry.",
+                    )
+                continue
+            raise
 
     task_activity = TaskActivity(
         id=str(uuid4()),

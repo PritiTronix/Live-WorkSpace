@@ -12,11 +12,13 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 from sqlalchemy import select, func, or_, and_, update as sa_update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import joinedload, selectinload
 from sqlalchemy.orm.attributes import set_committed_value
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.app.core.config import settings
+from backend.app.utils.db_errors import is_unique_constraint_violation
 from backend.app.database import get_db
 from backend.app.dependencies import get_current_active_user, get_current_user_id, require_roles, oauth2_scheme
 from backend.app.core.security import decode_jwt_token, verify_password, get_password_hash, generate_opaque_token, hash_token_sha256
@@ -948,7 +950,23 @@ async def invite_member(
             created_at=now,
         )
     )
-    await db.commit()
+    try:
+        await db.commit()
+    except IntegrityError as exc:
+        await db.rollback()
+        if is_unique_constraint_violation(
+            exc,
+            constraint_names=("uq_user_invitations_active_pending",),
+            column_tokens=("user_invitations.organization_id",),
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={
+                    "code": "duplicate_pending_invitation",
+                    "message": "An active pending invitation for this email address already exists in this organization.",
+                },
+            )
+        raise
     await db.refresh(invitation)
 
     return {

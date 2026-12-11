@@ -16,10 +16,12 @@ from typing import List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from sqlalchemy import select, func, update, and_, desc
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import selectinload
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.app.database import get_db
+from backend.app.utils.db_errors import is_unique_constraint_violation
 from backend.app.dependencies import get_current_active_user
 from backend.app.models import (
     Organization, User, Membership, OrganizationJoinCode,
@@ -472,7 +474,23 @@ async def join_organization(
         )
         db.add(notif)
 
-    await db.commit()
+    try:
+        await db.commit()
+    except IntegrityError as exc:
+        await db.rollback()
+        if is_unique_constraint_violation(
+            exc,
+            constraint_names=("ix_join_requests_user_org_pending",),
+            column_tokens=("join_requests.user_id",),
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail={
+                    "code": "duplicate_pending_request",
+                    "message": "A pending join request for this organization already exists.",
+                },
+            )
+        raise
     await db.refresh(join_req)
 
     # Broadcast via WebSocket

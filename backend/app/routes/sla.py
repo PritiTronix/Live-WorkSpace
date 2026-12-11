@@ -19,7 +19,9 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi.responses import StreamingResponse
 from sqlalchemy import desc, select
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import noload, selectinload
+
+from backend.app.core.config import settings
 
 from backend.app.database import get_db
 from backend.app.dependencies import get_current_active_user, require_roles
@@ -153,6 +155,12 @@ async def _load_authorized_tickets(
     query = (
         select(Ticket)
         .options(
+            noload(Ticket.reporter),
+            noload(Ticket.assigner),
+            noload(Ticket.task),
+            noload(Ticket.comments),
+            noload(Ticket.attachments),
+            noload(Ticket.handoffs),
             selectinload(Ticket.project).selectinload(Project.sla_policy),
             selectinload(Ticket.assignee),
             selectinload(Ticket.activities),
@@ -633,18 +641,29 @@ async def get_sla_overview(
                 email=u.email,
             )
         )
-    legacy_u_res = await db.execute(
-        select(User).where(User.is_active.is_(True), User.organization_id == org_id)
-    )
-    for u in legacy_u_res.scalars().all():
-        if u.id not in seen_uids:
-            filter_assignees.append(
-                SLAFilterOptionUser(
-                    id=u.id,
-                    full_name=u.display_name or u.full_name or u.email,
-                    email=u.email,
+    if getattr(settings, "LEGACY_MEMBERSHIP_FALLBACK_ENABLED", False):
+        non_active_uids = set(
+            (
+                await db.execute(
+                    select(Membership.user_id).where(
+                        Membership.organization_id == org_id,
+                        Membership.status != "active",
+                    )
                 )
-            )
+            ).scalars().all()
+        )
+        legacy_u_res = await db.execute(
+            select(User).where(User.is_active.is_(True), User.organization_id == org_id)
+        )
+        for u in legacy_u_res.scalars().all():
+            if u.id not in seen_uids and u.id not in non_active_uids:
+                filter_assignees.append(
+                    SLAFilterOptionUser(
+                        id=u.id,
+                        full_name=u.display_name or u.full_name or u.email,
+                        email=u.email,
+                    )
+                )
 
     return SLAOverviewResponse(
         synced_at=now,

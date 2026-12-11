@@ -18,7 +18,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from fastapi import APIRouter, Depends, Query, WebSocket, WebSocketDisconnect, status, Response, HTTPException
 from pydantic import BaseModel
 from sqlalchemy import select, func, desc, or_, and_, distinct, case
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import noload, selectinload
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from reportlab.lib import colors
@@ -377,40 +377,80 @@ async def get_dashboard_metrics(
     total_projects = int(proj_row.total or 0)
     projects_this_month = int(proj_row.this_month or 0)
 
-    # 2. Load filtered tasks for accessible projects in the organization
-    tasks_q = select(Task).where(
+    # 2. Aggregate task KPIs in SQL (avoids loading full Task ORM graph into memory)
+    task_filters = [
         Task.organization_id == org_id,
         or_(Task.project_id.is_(None), Task.project_id.in_(accessible_project_ids)),
-    )
+    ]
     if eff_project_id:
-        tasks_q = tasks_q.where(Task.project_id == eff_project_id)
+        task_filters.append(Task.project_id == eff_project_id)
     if period_start:
-        tasks_q = tasks_q.where(Task.created_at >= period_start)
+        task_filters.append(Task.created_at >= period_start)
+
+    tasks_agg_q = select(
+        func.count(Task.id).label("total_tasks"),
+        func.coalesce(
+            func.sum(case((func.lower(Task.status) == "done", 1), else_=0)),
+            0,
+        ).label("done_tasks"),
+        func.coalesce(
+            func.sum(case((Task.assignee_id == current_user.id, 1), else_=0)),
+            0,
+        ).label("my_tasks"),
+        func.coalesce(
+            func.sum(
+                case(
+                    (
+                        and_(
+                            Task.assignee_id == current_user.id,
+                            Task.due_date.isnot(None),
+                            Task.due_date >= today_start,
+                            Task.due_date <= today_end,
+                        ),
+                        1,
+                    ),
+                    else_=0,
+                )
+            ),
+            0,
+        ).label("my_tasks_due_today"),
+    ).where(*task_filters)
     if eff_department:
-        tasks_q = tasks_q.join(User, Task.assignee_id == User.id).where(
+        tasks_agg_q = tasks_agg_q.join(User, Task.assignee_id == User.id).where(
             User.organization_id == org_id,
             User.department.ilike(eff_department),
         )
-    task_res = await db.execute(tasks_q)
-    tasks = task_res.scalars().all()
+    task_agg = (await db.execute(tasks_agg_q)).one()
 
-    total_tasks = len(tasks)
-    done_tasks_count = sum(1 for tk in tasks if (tk.status or "").lower() == "done")
+    total_tasks = int(task_agg.total_tasks or 0)
+    done_tasks_count = int(task_agg.done_tasks or 0)
     tasks_completion_rate = round((done_tasks_count / total_tasks) * 100.0, 1) if total_tasks > 0 else None
+    my_tasks = int(task_agg.my_tasks or 0)
+    my_tasks_due_today = int(task_agg.my_tasks_due_today or 0)
 
-    my_tasks_list = [tk for tk in tasks if tk.assignee_id == current_user.id]
-    my_tasks = len(my_tasks_list)
-    my_tasks_due_today = 0
-    for tk in my_tasks_list:
-        if tk.due_date:
-            due_dt = tk.due_date if tk.due_date.tzinfo else tk.due_date.replace(tzinfo=timezone.utc)
-            if today_start <= due_dt <= today_end:
-                my_tasks_due_today += 1
+    in_prog_task_proj_q = select(Task.project_id).distinct().where(
+        *task_filters,
+        Task.project_id.isnot(None),
+        func.lower(Task.status) == "in_progress",
+    )
+    if eff_department:
+        in_prog_task_proj_q = in_prog_task_proj_q.join(User, Task.assignee_id == User.id).where(
+            User.organization_id == org_id,
+            User.department.ilike(eff_department),
+        )
+    in_prog_task_project_ids = set((await db.execute(in_prog_task_proj_q)).scalars().all())
 
-    # 3. Load filtered tickets scoped to accessible projects in organization
+    # 3. Load filtered tickets scoped to accessible projects in organization (noload unused lazy='selectin' relations)
     tickets_q = (
         select(Ticket)
         .options(
+            noload(Ticket.assignee),
+            noload(Ticket.reporter),
+            noload(Ticket.assigner),
+            noload(Ticket.task),
+            noload(Ticket.comments),
+            noload(Ticket.attachments),
+            noload(Ticket.handoffs),
             selectinload(Ticket.activities),
             selectinload(Ticket.project).selectinload(Project.sla_policy),
         )
@@ -457,13 +497,10 @@ async def get_dashboard_metrics(
                 my_tickets_pending_ack += 1
 
     # Active teams count: distinct active projects with WIP items
-    active_project_ids = set()
+    active_project_ids = set(in_prog_task_project_ids)
     for t in tickets:
         if (t.status or "").lower() in ("open", "wip"):
             active_project_ids.add(t.project_id)
-    for tk in tasks:
-        if (tk.status or "").lower() == "in_progress" and tk.project_id:
-            active_project_ids.add(tk.project_id)
     active_teams_count = len(active_project_ids) if active_project_ids else (1 if work_in_progress > 0 else 0)
 
     ws_res = await db.execute(

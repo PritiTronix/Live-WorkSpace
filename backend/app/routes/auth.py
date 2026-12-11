@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from jose import jwt, JWTError
 
 from backend.app.core.config import settings
+from backend.app.utils.db_errors import is_unique_constraint_violation
 from backend.app.database import get_db
 from backend.app.dependencies import get_current_active_user
 from backend.app.models import AuthRefreshToken, AuthSession, User, Organization, Membership
@@ -211,13 +212,19 @@ async def register(user_in: UserCreate, db: AsyncSession = Depends(get_db)):
         db.add(new_user)
         await db.commit()
         await db.refresh(new_user)
-    except IntegrityError:
+    except IntegrityError as exc:
         await db.rollback()
-        logger.warning("Registration IntegrityError rolled back safely.")
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="A user with this email address already exists.",
-        )
+        if is_unique_constraint_violation(
+            exc,
+            constraint_names=("uq_users_email_lower", "users_email_key", "ix_users_email"),
+            column_tokens=("users.email", "lower(email)"),
+        ):
+            logger.warning("Registration IntegrityError rolled back safely.")
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="A user with this email address already exists.",
+            )
+        raise
     return await build_user_auth_response(new_user, db)
 
 

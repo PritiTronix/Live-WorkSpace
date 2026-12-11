@@ -17,6 +17,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, WebSocket, WebSock
 from pydantic import BaseModel
 from sqlalchemy import select, func, desc, update, or_
 from sqlalchemy.orm import selectinload
+from sqlalchemy.orm.attributes import set_committed_value
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.app.database import get_db
@@ -476,6 +477,9 @@ async def list_notifications(
 ):
     """Return paginated notifications strictly scoped to the authenticated user within their organization."""
     user_org_id = _get_user_org_id(current_user)
+    if not user_org_id:
+        return NotificationListResponse(items=[], total=0, unread_count=0, page=page, page_size=page_size)
+
     base_filter = [
         Notification.user_id == current_user.id,
         Notification.organization_id == user_org_id,
@@ -485,26 +489,69 @@ async def list_notifications(
     if type and type.lower() != "all":
         base_filter.append(Notification.type == type.lower())
 
-    all_res = await db.execute(
-        select(Notification)
-        .options(selectinload(Notification.actor))
-        .where(*base_filter)
-        .order_by(desc(Notification.created_at))
+    accessible_project_ids = set(
+        await get_accessible_project_ids(db, current_user, organization_id=user_org_id)
     )
-    all_stream_notifs = all_res.scalars().all()
-    accessible_stream_notifs, accessible_project_ids = await _filter_accessible_notifications(
-        db, current_user, all_stream_notifs, user_org_id
-    )
+    inaccessible_stmt = select(Project.id).where(Project.organization_id == user_org_id)
+    if accessible_project_ids:
+        inaccessible_stmt = inaccessible_stmt.where(~Project.id.in_(accessible_project_ids))
+    has_excluded_projects = bool((await db.execute(inaccessible_stmt.limit(1))).first())
 
-    unread_count = sum(1 for n in accessible_stream_notifs if not n.is_read)
-    filtered_notifs = (
-        [n for n in accessible_stream_notifs if not n.is_read]
-        if unread_only
-        else accessible_stream_notifs
-    )
-    total = len(filtered_notifs)
-    start_idx = (page - 1) * page_size
-    notifications = filtered_notifs[start_idx : start_idx + page_size]
+    if not has_excluded_projects:
+        unread_count = (
+            await db.execute(
+                select(func.count(Notification.id)).where(*base_filter, Notification.is_read.is_(False))
+            )
+        ).scalar_one() or 0
+        list_filter = [*base_filter, Notification.is_read.is_(False)] if unread_only else base_filter
+        total = (
+            unread_count
+            if unread_only
+            else ((await db.execute(select(func.count(Notification.id)).where(*list_filter))).scalar_one() or 0)
+        )
+        page_res = await db.execute(
+            select(Notification)
+            .options(selectinload(Notification.actor))
+            .where(*list_filter)
+            .order_by(desc(Notification.created_at))
+            .offset((page - 1) * page_size)
+            .limit(page_size)
+        )
+        notifications = page_res.scalars().all()
+    else:
+        all_res = await db.execute(
+            select(Notification)
+            .where(*base_filter)
+            .order_by(desc(Notification.created_at))
+        )
+        all_stream_notifs = all_res.scalars().all()
+        accessible_stream_notifs, accessible_project_ids = await _filter_accessible_notifications(
+            db,
+            current_user,
+            all_stream_notifs,
+            user_org_id,
+            accessible_project_ids=accessible_project_ids,
+        )
+
+        unread_count = sum(1 for n in accessible_stream_notifs if not n.is_read)
+        filtered_notifs = (
+            [n for n in accessible_stream_notifs if not n.is_read]
+            if unread_only
+            else accessible_stream_notifs
+        )
+        total = len(filtered_notifs)
+        start_idx = (page - 1) * page_size
+        notifications = filtered_notifs[start_idx : start_idx + page_size]
+
+        actor_ids = {n.actor_id for n in notifications if n.actor_id}
+        if actor_ids:
+            actors_res = await db.execute(select(User).where(User.id.in_(actor_ids)))
+            actors_by_id = {u.id: u for u in actors_res.scalars().all()}
+            for n in notifications:
+                set_committed_value(n, "actor", actors_by_id.get(n.actor_id) if n.actor_id else None)
+        else:
+            for n in notifications:
+                set_committed_value(n, "actor", None)
 
     user_ids = {
         n.target_id

@@ -567,6 +567,11 @@ async def list_discussions(
         s = f"%{search.strip()}%"
         filters.append(Discussion.title.ilike(s) | Discussion.content.ilike(s))
 
+    clean_topic = (topic or "").strip().lstrip("#").lower()
+    if clean_topic and clean_topic != "all":
+        tag_pat = f"%#{clean_topic}%"
+        filters.append(Discussion.title.ilike(tag_pat) | Discussion.content.ilike(tag_pat))
+
     query = (
         select(Discussion)
         .options(
@@ -581,17 +586,20 @@ async def list_discussions(
         .order_by(desc(Discussion.is_pinned), desc(Discussion.created_at))
     )
 
-    res = await db.execute(query)
-    discussions = res.scalars().all()
-
-    clean_topic = (topic or "").strip().lstrip("#").lower()
-    if clean_topic and clean_topic != "all":
-        discussions = [d for d in discussions if clean_topic in _extract_tags(d.title, d.content)]
-
-    if offset:
-        discussions = discussions[offset:]
-    if limit is not None:
-        discussions = discussions[:limit]
+    if not clean_topic or clean_topic == "all":
+        if offset:
+            query = query.offset(offset)
+        if limit is not None:
+            query = query.limit(limit)
+        res = await db.execute(query)
+        discussions = res.scalars().all()
+    else:
+        res = await db.execute(query)
+        discussions = [d for d in res.scalars().all() if clean_topic in _extract_tags(d.title, d.content)]
+        if offset:
+            discussions = discussions[offset:]
+        if limit is not None:
+            discussions = discussions[:limit]
 
     return await _serialize_discussions(discussions, current_user, db)
 
