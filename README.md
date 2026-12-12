@@ -218,6 +218,7 @@ All backend packages are installed strictly inside the `myenv` virtual environme
 - `pytest` (`>=8.2.0`) $\rightarrow$ Unit and integration test runner.
 - `pytest-asyncio` (`>=0.23.0`) $\rightarrow$ Native asynchronous fixture and coroutine test execution for pytest.
 - `reportlab` (`>=4.0.0`) $\rightarrow$ PDF generation engine for executive dashboard exports.
+- `openpyxl` (`>=3.1.2`) $\rightarrow$ Excel (`.xlsx`) workbook generation engine for analytics exports.
 - `tzdata` (`>=2024.1`) $\rightarrow$ IANA time zone database provider for cross-timezone greeting & SLA analytics.
 - `aiosqlite` (`>=0.20.0`) $\rightarrow$ Asynchronous SQLite driver for isolated backend testing.
 

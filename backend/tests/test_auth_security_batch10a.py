@@ -14,7 +14,7 @@ import pytest
 from fastapi import FastAPI
 from PIL import Image
 from pydantic import ValidationError
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
@@ -377,6 +377,7 @@ async def test_ambiguous_normalized_email_lookup_fails_safely(sec10a_env):
 
     # Simulate legacy case-variant rows that predate unique lowercase constraint
     async with session_factory() as db:
+        await db.execute(text("DROP INDEX IF EXISTS uq_users_email_lower"))
         db.add_all([
             User(
                 id="u_amb_1",

@@ -9,7 +9,7 @@ from backend.app.main import app
 from backend.app.core.config import settings
 from backend.app.database import Base, get_db
 from backend.app.dependencies import get_current_active_user, get_current_user_id
-from backend.app.models import User, Organization, Task, TaskActivity, Ticket, TicketActivity, Project, ProjectActivity
+from backend.app.models import Membership, User, Organization, Task, TaskActivity, Ticket, TicketActivity, Project, ProjectActivity, ProjectMember
 
 # Direct non-pooled connection for test isolated schema
 async_direct_url = settings.DATABASE_URL.replace('-pooler', '')
@@ -82,11 +82,21 @@ async def test_ticket_task_integration():
             session.add(user1)
             session.add(user2_other_org)
 
+            mem1 = Membership(id=f"mem_1_{uuid.uuid4().hex[:6]}", user_id=user1.id, organization_id=org1_id, role="member", status="active")
+            mem2 = Membership(id=f"mem_2_{uuid.uuid4().hex[:6]}", user_id=user2_other_org.id, organization_id=org2_id, role="member", status="active")
+            session.add_all([mem1, mem2])
+
             # Projects
             proj1 = Project(id=f"prj_1_{uuid.uuid4().hex[:6]}", name="Alpha Project", organization_id=org1_id)
             proj2_same_org = Project(id=f"prj_2_{uuid.uuid4().hex[:6]}", name="Beta Project", organization_id=org1_id)
             proj_other_org = Project(id=f"prj_other_{uuid.uuid4().hex[:6]}", name="Gamma Other", organization_id=org2_id)
             session.add_all([proj1, proj2_same_org, proj_other_org])
+            session.add_all([
+                ProjectMember(id=f"pm_1_{uuid.uuid4().hex[:6]}", project_id=proj1.id, user_id=user1.id, role="member"),
+                ProjectMember(id=f"pm_2_{uuid.uuid4().hex[:6]}", project_id=proj2_same_org.id, user_id=user1.id, role="member"),
+            ])
+            user1.memberships = [mem1]
+            user2_other_org.memberships = [mem2]
 
             p_suffix = uuid.uuid4().hex[:6].upper()
             tnum1 = f"TSK-101-{p_suffix}"

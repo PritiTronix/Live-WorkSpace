@@ -189,17 +189,18 @@ def test_jwt_token_lifecycle():
 
 
 def test_jwt_refresh_endpoint(client):
-    """Verify refresh token rotation via API using isolated fixture credentials."""
-    # 1. Login with valid isolated credentials to obtain access + refresh tokens
+    """Verify cookie-backed session refresh token rotation via API using isolated fixture credentials."""
+    # 1. Login with valid isolated credentials to establish cookie session & CSRF token
     login_res = client.post(
         "/api/v1/auth/login",
         json={"email": client.test_email, "password": client.test_password},
     )
     assert login_res.status_code == 200
     data = login_res.json()
-    assert "access_token" in data
-    assert "refresh_token" in data
-    refresh_token = data["refresh_token"]
+    assert data["token_type"] == "cookie"
+    assert data.get("csrf_token")
+    assert data.get("session_id")
+    csrf_token = data["csrf_token"]
 
     # Wrong password must still fail with 401
     bad_login = client.post(
@@ -208,18 +209,19 @@ def test_jwt_refresh_endpoint(client):
     )
     assert bad_login.status_code == 401
 
-    # 2. Use refresh token to obtain a new access token
+    # 2. Use refresh cookie + CSRF header to rotate session tokens
     refresh_res = client.post(
         "/api/v1/auth/refresh-token",
-        json={"refresh_token": refresh_token},
+        headers={"X-CSRF-Token": csrf_token},
     )
     assert refresh_res.status_code == 200
     refreshed_data = refresh_res.json()
-    assert "access_token" in refreshed_data
-    assert "refresh_token" in refreshed_data
-    assert refreshed_data["access_token"] != ""
+    assert refreshed_data["token_type"] == "cookie"
+    assert refreshed_data.get("session_id") == data["session_id"]
+    assert refreshed_data.get("csrf_token")
 
-    # 3. Reject invalid or forged refresh tokens
+    # 3. Reject invalid or forged refresh tokens (without valid session cookies)
+    client.cookies.clear()
     bad_res = client.post(
         "/api/v1/auth/refresh-token",
         json={"refresh_token": "forged.or.invalid.token"},
@@ -242,7 +244,7 @@ def test_sql_injection_resilience(client):
         json={"email": client.test_email, "password": client.test_password},
     )
     assert login_res.status_code == 200
-    headers = {"Authorization": f"Bearer {login_res.json()['access_token']}"}
+    assert login_res.json()["token_type"] == "cookie"
 
     malicious_searches = [
         "' OR '1'='1",
@@ -253,7 +255,7 @@ def test_sql_injection_resilience(client):
     ]
     for term in malicious_searches:
         # Spotlight search must handle all inputs cleanly without 500 error or syntax failure
-        res = client.get("/api/v1/search", params={"q": term}, headers=headers)
+        res = client.get("/api/v1/search", params={"q": term})
         assert res.status_code == 200, f"Failed on SQL payload: {term}"
         data = res.json()
         assert "tickets" in data
@@ -261,6 +263,6 @@ def test_sql_injection_resilience(client):
         assert "tasks" in data
 
     # Verify baseline parameterized search still finds real seeded data cleanly
-    ok_res = client.get("/api/v1/search", params={"q": "Parameterized"}, headers=headers)
+    ok_res = client.get("/api/v1/search", params={"q": "Parameterized"})
     assert ok_res.status_code == 200
     assert any(t["ticket_number"] == "SEC-101" for t in ok_res.json()["tickets"])

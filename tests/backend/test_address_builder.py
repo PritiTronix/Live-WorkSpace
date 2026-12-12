@@ -75,20 +75,24 @@ def test_avatar_signed_url_behavior_and_verification(monkeypatch):
     rel_url = generate_avatar_signed_url(user_id)
     assert rel_url.startswith(f"/api/v1/users/{user_id}/avatar?")
     assert "sig=" in rel_url
+    assert "exp=" in rel_url
     assert "v=" in rel_url
 
     # Parse query params
     parsed = urlparse(rel_url)
     qs = parse_qs(parsed.query)
     assert "sig" in qs
+    assert "exp" in qs
     assert "v" in qs
     sig = qs["sig"][0]
+    exp = int(qs["exp"][0])
 
     # Verify signature
-    assert verify_avatar_signature(user_id, sig) is True
-    assert verify_avatar_signature("usr_wrong_user", sig) is False
-    assert verify_avatar_signature(user_id, "tampered_sig_123") is False
-    assert verify_avatar_signature(user_id, "") is False
+    assert verify_avatar_signature(user_id, sig, exp=exp) is True
+    assert verify_avatar_signature(user_id, sig) is False  # exp is strictly required
+    assert verify_avatar_signature("usr_wrong_user", sig, exp=exp) is False
+    assert verify_avatar_signature(user_id, "tampered_sig_123", exp=exp) is False
+    assert verify_avatar_signature(user_id, "", exp=exp) is False
 
     # 2. Production mode (configured)
     monkeypatch.setattr(settings, "PUBLIC_API_BASE_URL", "https://api.hosted-domain.com")
@@ -96,7 +100,7 @@ def test_avatar_signed_url_behavior_and_verification(monkeypatch):
     assert abs_url.startswith(f"https://api.hosted-domain.com/api/v1/users/{user_id}/avatar?")
     abs_parsed = urlparse(abs_url)
     abs_qs = parse_qs(abs_parsed.query)
-    assert verify_avatar_signature(user_id, abs_qs["sig"][0]) is True
+    assert verify_avatar_signature(user_id, abs_qs["sig"][0], exp=int(abs_qs["exp"][0])) is True
 
 
 def test_file_and_attachment_address_builders(monkeypatch):
@@ -126,7 +130,15 @@ def test_pydantic_schemas_resolution(monkeypatch):
         full_name="Alex River",
         avatar_url="/api/v1/users/usr_01/avatar?sig=123&v=456",
     )
-    assert user.avatar_url == "/api/v1/users/usr_01/avatar?sig=123&v=456"
+    assert user.avatar_url.startswith("/api/v1/users/usr_01/avatar?sig=")
+    assert "exp=" in user.avatar_url
+
+    user_plain = UserBase(
+        email="test@domain.com",
+        full_name="Alex River",
+        avatar_url="/uploads/avatars/usr_01.png",
+    )
+    assert user_plain.avatar_url == "/uploads/avatars/usr_01.png"
 
     proj_file = ProjectFileBase(
         name="specs.pdf",
@@ -152,7 +164,8 @@ def test_pydantic_schemas_resolution(monkeypatch):
         full_name="Alex River",
         avatar_url="/api/v1/users/usr_01/avatar?sig=123&v=456",
     )
-    assert user_abs.avatar_url == "https://api.hosted-domain.com/api/v1/users/usr_01/avatar?sig=123&v=456"
+    assert user_abs.avatar_url.startswith("https://api.hosted-domain.com/api/v1/users/usr_01/avatar?sig=")
+    assert "exp=" in user_abs.avatar_url
 
     proj_file_abs = ProjectFileBase(
         name="specs.pdf",

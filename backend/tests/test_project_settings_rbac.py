@@ -12,9 +12,34 @@ import pytest
 from unittest.mock import AsyncMock, MagicMock
 from fastapi import HTTPException, status
 
-from backend.app.models import Project, User, ProjectMember
+from backend.app.models import Membership, Project, User, ProjectMember
 from backend.app.schemas import ProjectUpdate
 from backend.app.routes.projects import update_project
+
+
+def _make_user(user_id: str, email: str, full_name: str, org_id: str, role: str, now_utc: datetime) -> User:
+    user = User(
+        id=user_id,
+        email=email,
+        full_name=full_name,
+        organization_id=org_id,
+        role=role,
+        is_active=True,
+        email_verified=True,
+        onboarding_completed=True,
+        created_at=now_utc,
+    )
+    user.memberships = [
+        Membership(
+            id=f"mem-{user_id}",
+            user_id=user_id,
+            organization_id=org_id,
+            role=role,
+            status="active",
+            joined_at=now_utc,
+        )
+    ]
+    return user
 
 
 @pytest.fixture
@@ -34,77 +59,27 @@ def org_id():
 
 @pytest.fixture
 def project_lead_user(org_id, now_utc):
-    return User(
-        id="user-lead-001",
-        email="lead@company.com",
-        full_name="Project Lead User",
-        organization_id=org_id,
-        role="member",
-        is_active=True,
-        email_verified=True,
-        onboarding_completed=True,
-        created_at=now_utc,
-    )
+    return _make_user("user-lead-001", "lead@company.com", "Project Lead User", org_id, "member", now_utc)
 
 
 @pytest.fixture
 def org_admin_user(org_id, now_utc):
-    return User(
-        id="user-admin-002",
-        email="admin@company.com",
-        full_name="Org Admin User",
-        organization_id=org_id,
-        role="admin",
-        is_active=True,
-        email_verified=True,
-        onboarding_completed=True,
-        created_at=now_utc,
-    )
+    return _make_user("user-admin-002", "admin@company.com", "Org Admin User", org_id, "admin", now_utc)
 
 
 @pytest.fixture
 def org_owner_user(org_id, now_utc):
-    return User(
-        id="user-owner-003",
-        email="owner@company.com",
-        full_name="Org Owner User",
-        organization_id=org_id,
-        role="owner",
-        is_active=True,
-        email_verified=True,
-        onboarding_completed=True,
-        created_at=now_utc,
-    )
+    return _make_user("user-owner-003", "owner@company.com", "Org Owner User", org_id, "owner", now_utc)
 
 
 @pytest.fixture
 def regular_member_user(org_id, now_utc):
-    return User(
-        id="user-member-004",
-        email="member@company.com",
-        full_name="Regular Member User",
-        organization_id=org_id,
-        role="member",
-        is_active=True,
-        email_verified=True,
-        onboarding_completed=True,
-        created_at=now_utc,
-    )
+    return _make_user("user-member-004", "member@company.com", "Regular Member User", org_id, "member", now_utc)
 
 
 @pytest.fixture
 def other_org_user(now_utc):
-    return User(
-        id="user-other-005",
-        email="outsider@other.com",
-        full_name="Other Org User",
-        organization_id="org-other-999",
-        role="owner",
-        is_active=True,
-        email_verified=True,
-        onboarding_completed=True,
-        created_at=now_utc,
-    )
+    return _make_user("user-other-005", "outsider@other.com", "Other Org User", "org-other-999", "owner", now_utc)
 
 
 @pytest.fixture

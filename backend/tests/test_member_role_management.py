@@ -12,6 +12,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
 
+from backend.app.core.config import settings
 from backend.app.core.security import create_access_token, get_password_hash
 from backend.app.database import Base, get_db
 from backend.app.main import app
@@ -375,7 +376,8 @@ async def test_update_member_role_authorization_and_safety_boundaries(role_mgmt_
 
 
 @pytest.mark.anyio
-async def test_invite_member_role_validation(role_mgmt_env):
+async def test_invite_member_role_validation(role_mgmt_env, monkeypatch):
+    monkeypatch.setattr(settings, "MANUAL_INVITATION_LINKS_ENABLED", True)
     client = role_mgmt_env["client"]
     headers = role_mgmt_env["headers"]
 
