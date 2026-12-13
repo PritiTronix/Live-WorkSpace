@@ -52,6 +52,7 @@ export const CommentComposerAndAttachmentPicker = ({
   const [isLoading, setIsLoading] = useState(true);
   const [isPosting, setIsPosting] = useState(false);
   const [isUploading, setIsUploading] = useState(false);
+  const [uploadError, setUploadError] = useState(null);
   const [isDragging, setIsDragging] = useState(false);
   const [internalTab, setInternalTab] = useState('comments'); // 'comments' | 'attachments'
   const [deletingAttachment, setDeletingAttachment] = useState(null);
@@ -125,20 +126,21 @@ export const CommentComposerAndAttachmentPicker = ({
   const handleFileSelect = async (files) => {
     if (!files || files.length === 0) return;
     setIsUploading(true);
+    setUploadError(null);
 
     try {
       for (const file of Array.from(files)) {
-        const metadata = {
-          filename: file.name,
-          file_size: file.size,
-          mime_type: file.type || 'application/octet-stream',
-          storage_key: `tasks/${taskId}/${Date.now()}-${file.name}`,
-        };
-        const savedAttachment = await taskService.registerAttachment(taskId, metadata);
+        const savedAttachment = await taskService.uploadAttachment(taskId, file);
         setAttachments((prev) => [...prev, savedAttachment]);
         if (onAttachmentAdded) onAttachmentAdded(savedAttachment);
       }
     } catch (err) {
+      const detail = err?.response?.data?.detail;
+      const msg =
+        (typeof detail === 'object' ? detail?.message : detail) ||
+        err?.message ||
+        'Failed to upload attachment.';
+      setUploadError(String(msg));
       console.error('Failed to attach file', err);
     } finally {
       setIsUploading(false);
@@ -373,6 +375,12 @@ export const CommentComposerAndAttachmentPicker = ({
             )}
           </div>
 
+          {uploadError && (
+            <div className="rounded-xl border border-error/30 bg-error-container/30 px-3 py-2 text-body-sm text-error">
+              {uploadError}
+            </div>
+          )}
+
           <input
             ref={fileInputRef}
             type="file"
@@ -410,7 +418,7 @@ export const CommentComposerAndAttachmentPicker = ({
 
                 <div className="flex items-center gap-1 flex-shrink-0">
                   <a
-                    href={resolveApiUrl(att.file_url || `/api/v1/files/${att.id}/download`)}
+                    href={resolveApiUrl(att.file_url || `/api/v1/tasks/${taskId}/attachments/${att.id}/download`)}
                     target="_blank"
                     rel="noopener noreferrer"
                     download={att.filename || 'attachment'}

@@ -6,16 +6,19 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import List, Optional
 from uuid import uuid4
 
-from fastapi import APIRouter, Depends, HTTPException, Query, WebSocket, WebSocketDisconnect, status, Request
+from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile, WebSocket, WebSocketDisconnect, status
 from sqlalchemy import select, func, desc, or_, and_
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import selectinload
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from backend.app.core.config import settings
 from backend.app.database import get_db
 from backend.app.dependencies import get_current_active_user
 from backend.app.models import (
@@ -46,6 +49,17 @@ from backend.app.services.notification_emails import (
     resolve_authorized_email_recipients,
 )
 from backend.app.services.metrics import get_my_tasks_stats
+from backend.app.services.storage_service import (
+    StorageError,
+    build_binary_response,
+    build_task_attachment_key,
+    raise_post_commit_cleanup_failure,
+    read_upload_bytes,
+    sanitize_filename,
+    storage_service,
+    validate_object_key,
+    validate_storage_configuration,
+)
 from backend.app.schemas import TicketRead
 from backend.app.routes.tasks_schemas import (
     TaskCreate,
@@ -1559,6 +1573,32 @@ async def delete_comment(
 # Attachments (Scoped to Organization)
 # ---------------------------------------------------------------------------
 
+def _format_task_attachment_read(a: TaskAttachment) -> TaskAttachmentRead:
+    return TaskAttachmentRead(
+        id=a.id,
+        filename=a.filename,
+        file_size=a.file_size,
+        mime_type=a.mime_type,
+        storage_key=a.storage_key,
+        file_url=f"/api/v1/tasks/{a.task_id}/attachments/{a.id}/download",
+        uploader_id=a.uploader_id,
+        task_id=a.task_id,
+        created_at=a.created_at,
+    )
+
+
+def _resolve_task_attachment_legacy_path(att: TaskAttachment) -> Optional[str]:
+    try:
+        clean_key = validate_object_key(att.storage_key)
+    except StorageError:
+        return None
+    base_dir = os.path.abspath(settings.UPLOAD_DIR or "./uploads")
+    candidate = os.path.abspath(os.path.join(base_dir, clean_key))
+    if candidate.startswith(base_dir):
+        return candidate
+    return None
+
+
 @router.get("/{task_id}/attachments", response_model=List[TaskAttachmentRead], summary="List task attachments")
 async def list_attachments(
     task_id: str,
@@ -1572,19 +1612,166 @@ async def list_attachments(
         select(TaskAttachment).where(TaskAttachment.task_id == task_id).order_by(TaskAttachment.created_at.asc())
     )
     attachments = res.scalars().all()
-    return [
-        TaskAttachmentRead(
-            id=a.id,
-            filename=a.filename,
-            file_size=a.file_size,
-            mime_type=a.mime_type,
-            storage_key=a.storage_key,
-            uploader_id=a.uploader_id,
-            task_id=a.task_id,
-            created_at=a.created_at,
+    return [_format_task_attachment_read(a) for a in attachments]
+
+
+@router.post("/{task_id}/attachments/upload", response_model=TaskAttachmentRead, status_code=status.HTTP_201_CREATED, summary="Upload task attachment")
+async def upload_task_attachment(
+    task_id: str,
+    file: UploadFile = File(...),
+    current_user: User = Depends(get_current_active_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Secure multipart binary upload for a task attachment stored via configured object storage."""
+    from backend.app.routes.tickets import check_upload_rate_limit, validate_file_content
+
+    check_upload_rate_limit(current_user.id)
+    task = await _get_authorized_task(task_id, current_user, db, require_write=True)
+
+    safe_name = sanitize_filename(file.filename, default="attachment.bin")
+    ext = Path(safe_name).suffix.lower()
+    allowed_exts = set(getattr(settings, "ATTACHMENT_ALLOWED_EXTENSIONS", [
+        ".png", ".jpg", ".jpeg", ".webp", ".gif", ".pdf", ".txt", ".log", ".csv", ".json"
+    ]))
+    if ext not in allowed_exts:
+        await file.close()
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={"code": "disallowed_file_type", "message": f"File extension '{ext}' is not permitted."},
         )
-        for a in attachments
-    ]
+
+    max_size = getattr(settings, "ATTACHMENT_MAX_FILE_SIZE_BYTES", 10 * 1024 * 1024)
+    full_content = await read_upload_bytes(file, max_size)
+    detected_mime = validate_file_content(full_content, ext)
+
+    aid = str(uuid4())
+    org_id = task.organization_id or (task.project.organization_id if task.project else current_user.organization_id)
+    project_id = task.project_id or "workspace"
+    object_key = build_task_attachment_key(org_id, project_id, task.id, aid, safe_name)
+
+    try:
+        await storage_service.put_bytes(
+            object_key,
+            full_content,
+            content_type=detected_mime,
+            metadata={"org_id": org_id, "task_id": task.id},
+        )
+    except StorageError as exc:
+        raise exc.to_http_exception() from exc
+
+    now = datetime.now(timezone.utc)
+    a_obj = TaskAttachment(
+        id=aid,
+        filename=safe_name,
+        file_size=len(full_content),
+        mime_type=detected_mime,
+        storage_key=object_key,
+        task_id=task.id,
+        uploader_id=current_user.id,
+        created_at=now,
+    )
+    db.add(a_obj)
+
+    act = TaskActivity(
+        id=str(uuid4()),
+        task_id=task.id,
+        organization_id=current_user.organization_id,
+        actor_id=current_user.id,
+        action="attachment_added",
+        field_name=None,
+        old_value=None,
+        new_value=_sanitize_value(safe_name),
+        meta={"attachment_id": aid, "filename": safe_name, "file_size": len(full_content)},
+        created_at=now,
+    )
+    db.add(act)
+    try:
+        await db.commit()
+    except Exception:
+        await db.rollback()
+        try:
+            await storage_service.delete(object_key)
+        except Exception:
+            pass
+        raise
+
+    att_read = _format_task_attachment_read(a_obj)
+    act_read = _format_task_activity_read(act, current_user)
+    await broadcast_project_ws(
+        db,
+        task.project,
+        current_user.organization_id,
+        payload={"event": "task_activity", "activity": act_read.model_dump(mode="json")},
+    )
+    return att_read
+
+
+@router.get("/{task_id}/attachments/{attachment_id}/download", summary="Download task attachment")
+async def download_task_attachment(
+    task_id: str,
+    attachment_id: str,
+    current_user: User = Depends(get_current_active_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Stream task attachment bytes with attachment disposition after verifying task/project authorization."""
+    await _get_authorized_task(task_id, current_user, db)
+    res = await db.execute(
+        select(TaskAttachment).where(TaskAttachment.id == attachment_id, TaskAttachment.task_id == task_id)
+    )
+    attachment = res.scalars().first()
+    if not attachment:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Attachment not found")
+
+    try:
+        clean_key = validate_object_key(attachment.storage_key)
+        obj = await storage_service.get_bytes(
+            clean_key,
+            legacy_local_path=_resolve_task_attachment_legacy_path(attachment),
+            default_content_type=attachment.mime_type or "application/octet-stream",
+        )
+    except StorageError as exc:
+        if exc.status_code == 404:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail={"code": "not_found", "message": "Attachment file not found in storage"},
+            ) from exc
+        raise exc.to_http_exception() from exc
+
+    return build_binary_response(obj, filename=attachment.filename, inline=False)
+
+
+@router.get("/{task_id}/attachments/{attachment_id}/preview", summary="Preview task attachment")
+async def preview_task_attachment(
+    task_id: str,
+    attachment_id: str,
+    current_user: User = Depends(get_current_active_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Stream task attachment bytes inline when previewable after verifying task/project authorization."""
+    await _get_authorized_task(task_id, current_user, db)
+    res = await db.execute(
+        select(TaskAttachment).where(TaskAttachment.id == attachment_id, TaskAttachment.task_id == task_id)
+    )
+    attachment = res.scalars().first()
+    if not attachment:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Attachment not found")
+
+    try:
+        clean_key = validate_object_key(attachment.storage_key)
+        obj = await storage_service.get_bytes(
+            clean_key,
+            legacy_local_path=_resolve_task_attachment_legacy_path(attachment),
+            default_content_type=attachment.mime_type or "application/octet-stream",
+        )
+    except StorageError as exc:
+        if exc.status_code == 404:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail={"code": "not_found", "message": "Attachment file not found in storage"},
+            ) from exc
+        raise exc.to_http_exception() from exc
+
+    return build_binary_response(obj, filename=attachment.filename, inline=True)
 
 
 @router.post("/{task_id}/attachments", response_model=TaskAttachmentRead, status_code=status.HTTP_201_CREATED, summary="Register attachment metadata")
@@ -1597,14 +1784,22 @@ async def register_attachment(
     """Register attachment metadata after upload."""
     task = await _get_authorized_task(task_id, current_user, db, require_write=True)
 
+    safe_filename = sanitize_filename(payload.filename, default="attachment.bin")
+    try:
+        clean_key = validate_object_key(payload.storage_key)
+    except StorageError as exc:
+        raise exc.to_http_exception() from exc
+    if payload.file_size < 0:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="File size cannot be negative")
+
     aid = str(uuid4())
     now = datetime.now(timezone.utc)
     a_obj = TaskAttachment(
         id=aid,
-        filename=payload.filename,
+        filename=safe_filename,
         file_size=payload.file_size,
         mime_type=payload.mime_type,
-        storage_key=payload.storage_key,
+        storage_key=clean_key,
         task_id=task_id,
         uploader_id=current_user.id,
         created_at=now,
@@ -1620,23 +1815,14 @@ async def register_attachment(
         action="attachment_added",
         field_name=None,
         old_value=None,
-        new_value=_sanitize_value(payload.filename),
-        meta={"attachment_id": aid, "filename": payload.filename, "file_size": payload.file_size},
+        new_value=_sanitize_value(safe_filename),
+        meta={"attachment_id": aid, "filename": safe_filename, "file_size": payload.file_size},
         created_at=now,
     )
     db.add(act)
     await db.commit()
 
-    att_read = TaskAttachmentRead(
-        id=aid,
-        filename=payload.filename,
-        file_size=payload.file_size,
-        mime_type=payload.mime_type,
-        storage_key=payload.storage_key,
-        task_id=task_id,
-        uploader_id=current_user.id,
-        created_at=now,
-    )
+    att_read = _format_task_attachment_read(a_obj)
     act_read = _format_task_activity_read(act, current_user)
     await broadcast_project_ws(
         db,
@@ -1654,7 +1840,7 @@ async def delete_attachment(
     current_user: User = Depends(get_current_active_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """Delete a task attachment."""
+    """Delete a task attachment and its stored object."""
     task = await _get_authorized_task(task_id, current_user, db, require_write=True)
 
     a_res = await db.execute(
@@ -1671,7 +1857,20 @@ async def delete_attachment(
     if not (is_uploader or is_creator or is_admin_or_owner):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Cannot delete this attachment")
 
+    try:
+        clean_key = validate_object_key(attachment.storage_key)
+    except StorageError:
+        clean_key = None
+    legacy_path = _resolve_task_attachment_legacy_path(attachment) if clean_key else None
+
+    if clean_key:
+        try:
+            validate_storage_configuration()
+        except StorageError as exc:
+            raise exc.to_http_exception() from exc
+
     now = datetime.now(timezone.utc)
+    task_project = task.project
     act = TaskActivity(
         id=str(uuid4()),
         task_id=task_id,
@@ -1691,10 +1890,16 @@ async def delete_attachment(
     act_read = _format_task_activity_read(act, current_user)
     await broadcast_project_ws(
         db,
-        task.project,
+        task_project,
         current_user.organization_id,
         payload={"event": "task_activity", "activity": act_read.model_dump(mode="json")},
     )
+
+    if clean_key:
+        try:
+            await storage_service.delete(clean_key, legacy_local_path=legacy_path)
+        except StorageError as exc:
+            raise_post_commit_cleanup_failure("Task attachment", attachment_id, exc)
 
 
 # ---------------------------------------------------------------------------

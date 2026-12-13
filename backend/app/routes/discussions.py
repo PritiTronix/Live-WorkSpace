@@ -66,8 +66,19 @@ from backend.app.schemas import (
 from backend.app.routes.tickets import (
     validate_file_content,
     check_upload_rate_limit,
-    _resolve_attachment_path,
+    delete_attachment_binary,
+    fetch_attachment_binary_response,
     is_org_owner,
+    resolve_attachment_storage,
+)
+from backend.app.services.storage_service import (
+    StorageError,
+    build_discussion_attachment_key,
+    raise_post_commit_cleanup_failure,
+    read_upload_bytes,
+    sanitize_filename,
+    storage_service,
+    validate_storage_configuration,
 )
 from backend.app.routes.notifications import broadcast_notification_events
 
@@ -894,18 +905,16 @@ async def delete_discussion(
             detail={"code": "forbidden", "message": "Only the author or an organization admin can delete this discussion."},
         )
 
-    # Collect all attachments (topic + comments) to unlink files on disk
+    try:
+        validate_storage_configuration()
+    except StorageError as exc:
+        raise exc.to_http_exception() from exc
+
+    # Collect storage cleanup targets before DB deletion commits
     all_atts = list(disc.attachments or [])
     for c in (disc.comments or []):
         all_atts.extend(c.attachments or [])
-
-    for att in all_atts:
-        candidate_path = _resolve_attachment_path(att)
-        if candidate_path and os.path.exists(candidate_path) and os.path.isfile(candidate_path):
-            try:
-                os.remove(candidate_path)
-            except Exception as exc:
-                logger.warning("Failed to delete attachment file %s: %s", candidate_path, exc)
+    cleanup_targets = [(att.id, *resolve_attachment_storage(att)) for att in all_atts]
 
     disc_title = disc.title
     proj_id = disc.project_id
@@ -937,6 +946,18 @@ async def delete_discussion(
         },
         precomputed_user_ids=precomputed_recipients,
     )
+
+    last_cleanup_exc: Optional[StorageError] = None
+    failed_att_ids: List[str] = []
+    for att_id, obj_key, legacy_path in cleanup_targets:
+        try:
+            await storage_service.delete(obj_key, legacy_local_path=legacy_path)
+        except StorageError as exc:
+            last_cleanup_exc = exc
+            failed_att_ids.append(att_id)
+
+    if last_cleanup_exc is not None:
+        raise_post_commit_cleanup_failure("Discussion attachments", ",".join(failed_att_ids), last_cleanup_exc)
 
     return {"success": True, "id": discussion_id}
 
@@ -1241,28 +1262,41 @@ async def delete_discussion_comment(
             detail={"code": "forbidden", "message": "Only the author or an organization admin can delete this reply."},
         )
 
-    for att in (comment.attachments or []):
-        candidate_path = _resolve_attachment_path(att)
-        if candidate_path and os.path.exists(candidate_path) and os.path.isfile(candidate_path):
-            try:
-                os.remove(candidate_path)
-            except Exception as exc:
-                logger.warning("Failed to remove reply attachment %s: %s", candidate_path, exc)
+    try:
+        validate_storage_configuration()
+    except StorageError as exc:
+        raise exc.to_http_exception() from exc
+
+    cleanup_targets = [(att.id, *resolve_attachment_storage(att)) for att in (comment.attachments or [])]
+    disc_id_val = disc.id
+    disc_project = disc.project
 
     await db.delete(comment)
     await db.commit()
 
     await broadcast_project_ws(
         db,
-        disc.project,
+        disc_project,
         org_id,
         event_type="discussion_comment_deleted",
         data={
-            "discussion_id": disc.id,
+            "discussion_id": disc_id_val,
             "comment_id": comment_id,
             "organization_id": org_id,
         },
     )
+
+    last_cleanup_exc: Optional[StorageError] = None
+    failed_att_ids: List[str] = []
+    for att_id, obj_key, legacy_path in cleanup_targets:
+        try:
+            await storage_service.delete(obj_key, legacy_local_path=legacy_path)
+        except StorageError as exc:
+            last_cleanup_exc = exc
+            failed_att_ids.append(att_id)
+
+    if last_cleanup_exc is not None:
+        raise_post_commit_cleanup_failure("Discussion comment attachments", ",".join(failed_att_ids), last_cleanup_exc)
     return {"success": True, "id": comment_id}
 
 
@@ -1279,10 +1313,7 @@ async def _process_upload(
     """Reusable secure file upload logic enforcing size, allowlist, and magic bytes."""
     check_upload_rate_limit(current_user.id)
 
-    raw_filename = file.filename or "attachment.bin"
-    safe_name = os.path.basename(raw_filename).replace("..", "").strip()
-    if not safe_name:
-        safe_name = "attachment.bin"
+    safe_name = sanitize_filename(file.filename, default="attachment.bin")
 
     ext = Path(safe_name).suffix.lower()
     allowed_exts = set(getattr(settings, "ATTACHMENT_ALLOWED_EXTENSIONS", [
@@ -1294,58 +1325,30 @@ async def _process_upload(
             detail={"code": "disallowed_file_type", "message": f"File extension '{ext}' is not permitted."}
         )
 
-    upload_dir = getattr(settings, "ATTACHMENT_UPLOAD_DIR", os.path.join(settings.UPLOAD_DIR, "ticket_attachments"))
-    os.makedirs(upload_dir, exist_ok=True)
-
     att_id = str(uuid.uuid4())
-    stored_filename = f"{uuid.uuid4().hex}_{uuid.uuid4().hex}{ext}"
-    destination_path = os.path.abspath(os.path.join(upload_dir, stored_filename))
-
     max_size = getattr(settings, "ATTACHMENT_MAX_FILE_SIZE_BYTES", 10 * 1024 * 1024)
-    total_bytes = 0
-    CHUNK_SIZE = 64 * 1024  # 64 KB
-
-    try:
-        with open(destination_path, "wb") as buffer:
-            while True:
-                chunk = await file.read(CHUNK_SIZE)
-                if not chunk:
-                    break
-                total_bytes += len(chunk)
-                if total_bytes > max_size:
-                    buffer.close()
-                    if os.path.exists(destination_path):
-                        os.remove(destination_path)
-                    max_mb = max_size / (1024 * 1024)
-                    raise HTTPException(
-                        status_code=status.HTTP_413_CONTENT_TOO_LARGE,
-                        detail={"code": "file_too_large", "message": f"File exceeds maximum allowed upload size of {max_mb:.0f} MB."}
-                    )
-                buffer.write(chunk)
-    except Exception:
-        if os.path.exists(destination_path):
-            try:
-                os.remove(destination_path)
-            except Exception:
-                pass
-        raise
-    finally:
-        await file.close()
-
-    try:
-        with open(destination_path, "rb") as f:
-            full_content = f.read()
-        detected_mime = validate_file_content(full_content, ext)
-    except HTTPException:
-        if os.path.exists(destination_path):
-            try:
-                os.remove(destination_path)
-            except Exception:
-                pass
-        raise
+    full_content = await read_upload_bytes(file, max_size)
+    total_bytes = len(full_content)
+    detected_mime = validate_file_content(full_content, ext)
 
     now = datetime.now(timezone.utc)
     disc_id = discussion.id if discussion else None
+    org_id = (
+        discussion.project.organization_id
+        if (discussion and discussion.project)
+        else current_user.organization_id
+    ) or "default"
+    object_key = build_discussion_attachment_key(org_id, disc_id, att_id, ext)
+    try:
+        await storage_service.put_bytes(
+            object_key,
+            full_content,
+            content_type=detected_mime,
+            metadata={"org_id": org_id, "discussion_id": disc_id or "pending"},
+        )
+    except StorageError as exc:
+        raise exc.to_http_exception() from exc
+
     file_url = (
         f"/api/v1/discussions/{disc_id}/attachments/{att_id}/download"
         if disc_id else
@@ -1359,7 +1362,7 @@ async def _process_upload(
         uploader_id=current_user.id,
         filename=safe_name,
         original_name=safe_name,
-        stored_name=stored_filename,
+        stored_name=object_key,
         content_type=detected_mime,
         size_bytes=total_bytes,
         file_url=file_url,
@@ -1379,7 +1382,15 @@ async def _process_upload(
         })
     )
     db.add(audit_entry)
-    await db.commit()
+    try:
+        await db.commit()
+    except Exception:
+        await db.rollback()
+        try:
+            await storage_service.delete(object_key)
+        except Exception:
+            pass
+        raise
 
     res_att = await db.execute(
         select(TicketAttachment)
@@ -1522,23 +1533,7 @@ async def download_discussion_attachment(
     - Enforces Content-Type and X-Content-Type-Options: nosniff
     """
     att = await _resolve_and_verify_attachment(attachment_id, current_user, db, discussion_id)
-    candidate_path = _resolve_attachment_path(att)
-    if not candidate_path or not os.path.exists(candidate_path) or not os.path.isfile(candidate_path):
-        raise HTTPException(
-            status_code=404,
-            detail={"code": "not_found", "message": "Attachment file not found on storage"}
-        )
-
-    filename = _safe_header_filename(att.original_name or att.filename)
-    return FileResponse(
-        path=candidate_path,
-        filename=filename,
-        media_type=att.content_type or "application/octet-stream",
-        headers={
-            "Content-Disposition": f'attachment; filename="{filename}"',
-            "X-Content-Type-Options": "nosniff"
-        }
-    )
+    return await fetch_attachment_binary_response(att, inline=False)
 
 
 @router.get("/{discussion_id}/attachments/{attachment_id}/preview")
@@ -1561,23 +1556,7 @@ async def preview_discussion_attachment(
             detail={"code": "preview_not_supported", "message": "Inline preview is only supported for image attachments."}
         )
 
-    candidate_path = _resolve_attachment_path(att)
-    if not candidate_path or not os.path.exists(candidate_path) or not os.path.isfile(candidate_path):
-        raise HTTPException(
-            status_code=404,
-            detail={"code": "not_found", "message": "Attachment file not found on storage"}
-        )
-
-    filename = _safe_header_filename(att.original_name or att.filename)
-    return FileResponse(
-        path=candidate_path,
-        filename=filename,
-        media_type=att.content_type,
-        headers={
-            "Content-Disposition": f'inline; filename="{filename}"',
-            "X-Content-Type-Options": "nosniff"
-        }
-    )
+    return await fetch_attachment_binary_response(att, inline=True)
 
 
 @router.delete("/{discussion_id}/attachments/{attachment_id}")
@@ -1621,21 +1600,28 @@ async def delete_discussion_attachment(
             detail={"code": "forbidden", "message": "Only the uploader or organization administrators may delete this attachment."}
         )
 
-    candidate_path = _resolve_attachment_path(att)
-    if candidate_path and os.path.exists(candidate_path) and os.path.isfile(candidate_path):
-        try:
-            os.remove(candidate_path)
-        except Exception as e:
-            logger.warning(f"Failed to remove attachment file on disk {candidate_path}: {e}")
+    try:
+        validate_storage_configuration()
+    except StorageError as exc:
+        raise exc.to_http_exception() from exc
+
+    target_key, target_legacy = resolve_attachment_storage(att)
+    att_name = att.original_name or att.filename
+    att_record_id = att.id
 
     await db.delete(att)
     audit = AuditLog(
         organization_id=org_id,
         actor_id=current_user.id,
         action="discussion_attachment_deleted",
-        details=json.dumps({"attachment_id": att.id, "filename": att.original_name or att.filename}),
+        details=json.dumps({"attachment_id": att_record_id, "filename": att_name}),
     )
     db.add(audit)
     await db.commit()
+
+    try:
+        await storage_service.delete(target_key, legacy_local_path=target_legacy)
+    except StorageError as exc:
+        raise_post_commit_cleanup_failure("Discussion attachment", att_record_id, exc)
 
     return {"success": True, "message": "Attachment deleted successfully", "id": attachment_id}

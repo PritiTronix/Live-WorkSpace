@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import io
 import json
+import logging
 import os
 import re
 import uuid
@@ -29,6 +30,15 @@ from backend.app.services.auth_sessions import is_auth_session_active
 from backend.app.services.membership_auth import resolve_user_membership_context
 from backend.app.services.rbac_metadata import build_rbac_metadata_payload
 from backend.app.services.sla import parse_and_validate_sla_thresholds
+from backend.app.services.storage_service import (
+    StorageError,
+    build_binary_response,
+    build_org_logo_key,
+    build_org_logo_prefix,
+    raise_post_commit_cleanup_failure,
+    storage_service,
+    validate_storage_configuration,
+)
 from backend.app.utils.address_builder import (
     build_public_url,
     generate_org_logo_signed_url,
@@ -37,9 +47,9 @@ from backend.app.utils.address_builder import (
 from backend.app.utils.image_validation import validate_image_signature
 
 router = APIRouter()
+logger = logging.getLogger("tronix.settings")
 
 ORG_LOGOS_DIR = os.path.abspath(os.path.join(settings.UPLOAD_DIR, "org_logos"))
-os.makedirs(ORG_LOGOS_DIR, exist_ok=True)
 MAX_LOGO_BYTES = 2 * 1024 * 1024  # 2 MB
 SLUG_REGEX = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 INDUSTRY_OTHER_REGEX = re.compile(r"^[A-Za-z0-9 &/'\.\-]+$")
@@ -66,16 +76,13 @@ def _require_org_id(current_user: User) -> str:
     return current_user.organization_id
 
 
-def _delete_org_logo_files(org_id: str) -> None:
-    if not os.path.isdir(ORG_LOGOS_DIR):
-        return
-    prefix = f"logo_{org_id}_"
-    for fname in os.listdir(ORG_LOGOS_DIR):
-        if fname.startswith(prefix):
-            try:
-                os.remove(os.path.join(ORG_LOGOS_DIR, fname))
-            except OSError:
-                pass
+async def _delete_org_logo_files(org_id: str, exclude_key: Optional[str] = None) -> None:
+    await storage_service.delete_prefix(
+        build_org_logo_prefix(org_id),
+        exclude_key=exclude_key,
+        legacy_dir=ORG_LOGOS_DIR,
+        legacy_prefix=f"logo_{org_id}_",
+    )
 
 
 def _validate_industry_other_value(raw: Optional[str]) -> str:
@@ -415,15 +422,19 @@ async def upload_workspace_logo(
         image.save(out_buffer, format="WEBP", quality=85)
 
     reencoded = out_buffer.getvalue()
-    _delete_org_logo_files(org.id)
+    ts_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+    filename = f"logo_{org.id}_{ts_ms:013d}{uuid.uuid4().hex[:8]}.{ext}"
+    object_key = build_org_logo_key(org.id, filename)
+    content_type = "image/jpeg" if ext in ("jpg", "jpeg") else ("image/png" if ext == "png" else "image/webp")
 
-    filename = f"logo_{org.id}_{uuid.uuid4().hex}.{ext}"
-    dest_path = os.path.abspath(os.path.join(ORG_LOGOS_DIR, filename))
-    if not dest_path.startswith(ORG_LOGOS_DIR):
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid destination path.")
-
-    with open(dest_path, "wb") as f_out:
-        f_out.write(reencoded)
+    try:
+        await storage_service.put_bytes(
+            object_key,
+            reencoded,
+            content_type=content_type,
+        )
+    except StorageError as exc:
+        raise exc.to_http_exception()
 
     now = datetime.now(timezone.utc)
     org.logo_path = generate_org_logo_signed_url(org.id)
@@ -440,8 +451,21 @@ async def upload_workspace_logo(
             created_at=now,
         )
     )
-    await db.commit()
+    try:
+        await db.commit()
+    except Exception:
+        await db.rollback()
+        try:
+            await storage_service.delete(object_key)
+        except Exception:
+            pass
+        raise
     await db.refresh(org)
+
+    try:
+        await _delete_org_logo_files(org.id, exclude_key=object_key)
+    except StorageError as exc:
+        logger.warning("Failed to clean up previous workspace logo object(s) for org %s: %s", org.id, exc.code)
 
     active_members_count = await _get_active_members_count(org.id, db)
     return _serialize_workspace_settings(org, setting, active_members_count, status_value="updated")
@@ -459,7 +483,10 @@ async def delete_workspace_logo(
     if not org:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Organization not found.")
 
-    _delete_org_logo_files(org.id)
+    try:
+        validate_storage_configuration()
+    except StorageError as exc:
+        raise exc.to_http_exception() from exc
     now = datetime.now(timezone.utc)
     org.logo_path = None
     org.updated_at = now
@@ -477,6 +504,11 @@ async def delete_workspace_logo(
     )
     await db.commit()
     await db.refresh(org)
+
+    try:
+        await _delete_org_logo_files(org.id)
+    except StorageError as exc:
+        raise_post_commit_cleanup_failure("Workspace logo", org.id, exc)
 
     active_members_count = await _get_active_members_count(org.id, db)
     return _serialize_workspace_settings(org, setting, active_members_count, status_value="updated")
@@ -529,27 +561,32 @@ async def get_workspace_logo_file(
             headers={"WWW-Authenticate": "Bearer"},
         )
 
-    prefix = f"logo_{org_id}_"
-    found_file = None
-    if os.path.isdir(ORG_LOGOS_DIR):
-        for fname in os.listdir(ORG_LOGOS_DIR):
-            if fname.startswith(prefix):
-                found_file = os.path.join(ORG_LOGOS_DIR, fname)
-                break
-
-    if not found_file or not os.path.isfile(found_file):
+    logo_path_val = (
+        await db.execute(select(Organization.logo_path).where(Organization.id == org_id))
+    ).scalar_one_or_none()
+    if not logo_path_val:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Workspace logo not found.")
 
-    ext = os.path.splitext(found_file)[1].lower()
+    try:
+        obj = await storage_service.get_latest_by_prefix(
+            build_org_logo_prefix(org_id),
+            legacy_dir=ORG_LOGOS_DIR,
+            legacy_prefix=f"logo_{org_id}_",
+        )
+    except StorageError as exc:
+        raise exc.to_http_exception()
+
+    if not obj:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Workspace logo not found.")
+
+    ext = os.path.splitext(obj.key)[1].lower()
     media_type = "image/jpeg" if ext in (".jpg", ".jpeg") else ("image/png" if ext == ".png" else "image/webp")
 
-    return FileResponse(
-        found_file,
-        media_type=media_type,
-        headers={
-            "X-Content-Type-Options": "nosniff",
-            "Cache-Control": "private, max-age=3600",
-        },
+    return build_binary_response(
+        obj,
+        inline=True,
+        media_type_override=media_type,
+        cache_control="private, max-age=3600",
     )
 
 

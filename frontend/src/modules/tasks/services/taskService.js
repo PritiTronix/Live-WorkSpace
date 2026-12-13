@@ -88,6 +88,17 @@ export const taskService = {
     return res.data;
   },
 
+  uploadAttachment: async (taskId, file) => {
+    const formData = new FormData();
+    formData.append('file', file);
+    const res = await apiClient.post(`${BASE}/${taskId}/attachments/upload`, formData, {
+      headers: {
+        'Content-Type': 'multipart/form-data',
+      },
+    });
+    return res.data;
+  },
+
   deleteAttachment: async (taskId, attachmentId) => {
     await apiClient.delete(`${BASE}/${taskId}/attachments/${attachmentId}`);
   },

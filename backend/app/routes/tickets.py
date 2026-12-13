@@ -43,6 +43,16 @@ from backend.app.services.sla import (
     resolve_effective_sla_policy_for_ticket,
 )
 from backend.app.services.sla_alerts import evaluate_and_dispatch_sla_alerts
+from backend.app.services.storage_service import (
+    StorageError,
+    build_binary_response,
+    build_ticket_attachment_key,
+    raise_post_commit_cleanup_failure,
+    read_upload_bytes,
+    sanitize_filename,
+    storage_service,
+    validate_storage_configuration,
+)
 from backend.app.services.notification_emails import (
     EmailRecipient,
     dispatch_assignment_emails,
@@ -2547,7 +2557,7 @@ async def _send_transition_notifications(
 
 
 def _resolve_attachment_path(att: TicketAttachment) -> Optional[str]:
-    """Locates the attachment on disk safely without path traversal."""
+    """Locates a legacy local attachment on disk safely without path traversal."""
     possible_dirs = [
         getattr(settings, "ATTACHMENT_UPLOAD_DIR", os.path.join(settings.UPLOAD_DIR, "ticket_attachments")),
         os.path.join(settings.UPLOAD_DIR, "tickets"),
@@ -2555,16 +2565,63 @@ def _resolve_attachment_path(att: TicketAttachment) -> Optional[str]:
     for d in possible_dirs:
         abs_d = os.path.abspath(d)
         candidates = []
-        if att.stored_name:
+        if att.stored_name and "/" not in att.stored_name and "\\" not in att.stored_name:
             candidates.append(os.path.abspath(os.path.join(abs_d, att.stored_name)))
         candidates.append(os.path.abspath(os.path.join(abs_d, f"{att.id}_{att.filename}")))
         if att.file_url:
-            candidates.append(os.path.abspath(os.path.join(abs_d, os.path.basename(att.file_url))))
+            url_leaf = os.path.basename(att.file_url.split("?")[0].rstrip("/"))
+            if url_leaf and url_leaf not in ("download", "preview"):
+                candidates.append(os.path.abspath(os.path.join(abs_d, url_leaf)))
 
         for p in candidates:
             if p.startswith(abs_d) and os.path.exists(p) and os.path.isfile(p):
                 return p
     return None
+
+
+def resolve_attachment_storage(att: TicketAttachment) -> tuple[str, Optional[str]]:
+    """Resolve (object_key, optional_legacy_local_path) for ticket/discussion attachments."""
+    legacy_path = _resolve_attachment_path(att)
+    stored = (att.stored_name or "").strip()
+    if stored.startswith("org/"):
+        return stored, legacy_path
+    fallback_leaf = sanitize_filename(stored or f"{att.id}_{att.filename or 'attachment.bin'}")
+    return f"legacy/ticket_attachments/{fallback_leaf}", legacy_path
+
+
+async def fetch_attachment_binary_response(
+    att: TicketAttachment,
+    *,
+    inline: bool = False,
+):
+    """Fetch attachment bytes from active object storage (or legacy disk on 404) with safe headers."""
+    obj_key, legacy_path = resolve_attachment_storage(att)
+    try:
+        obj = await storage_service.get_bytes(
+            obj_key,
+            legacy_local_path=legacy_path,
+            default_content_type=att.content_type or "application/octet-stream",
+        )
+    except StorageError as exc:
+        if exc.status_code == 404:
+            raise HTTPException(
+                status_code=404,
+                detail={"code": "not_found", "message": "Attachment file not found on storage"},
+            ) from exc
+        raise exc.to_http_exception() from exc
+
+    return build_binary_response(
+        obj,
+        filename=att.original_name or att.filename,
+        inline=inline,
+        media_type_override=att.content_type or obj.content_type or "application/octet-stream",
+    )
+
+
+async def delete_attachment_binary(att: TicketAttachment) -> None:
+    """Remove stored attachment object (and any legacy local file) cleanly."""
+    obj_key, legacy_path = resolve_attachment_storage(att)
+    await storage_service.delete(obj_key, legacy_local_path=legacy_path)
 
 
 @router.post("/{ticket_id}/comments", response_model=TicketCommentRead, status_code=status.HTTP_201_CREATED)
@@ -2703,10 +2760,7 @@ async def upload_ticket_attachment(
             detail={"code": "ticket_attachment_limit_exceeded", "message": f"Ticket attachment limit of {max_ticket_files} files reached."}
         )
 
-    raw_filename = file.filename or "attachment.bin"
-    safe_name = os.path.basename(raw_filename).replace("..", "").strip()
-    if not safe_name:
-        safe_name = "attachment.bin"
+    safe_name = sanitize_filename(file.filename, default="attachment.bin")
 
     ext = Path(safe_name).suffix.lower()
     allowed_exts = set(getattr(settings, "ATTACHMENT_ALLOWED_EXTENSIONS", [
@@ -2718,55 +2772,23 @@ async def upload_ticket_attachment(
             detail={"code": "disallowed_file_type", "message": f"File extension '{ext}' is not permitted."}
         )
 
-    upload_dir = getattr(settings, "ATTACHMENT_UPLOAD_DIR", os.path.join(settings.UPLOAD_DIR, "ticket_attachments"))
-    os.makedirs(upload_dir, exist_ok=True)
-
     att_id = str(uuid.uuid4())
-    stored_filename = f"{uuid.uuid4().hex}_{uuid.uuid4().hex}{ext}"
-    destination_path = os.path.abspath(os.path.join(upload_dir, stored_filename))
-
     max_size = getattr(settings, "ATTACHMENT_MAX_FILE_SIZE_BYTES", 10 * 1024 * 1024)
-    total_bytes = 0
-    CHUNK_SIZE = 64 * 1024  # 64 KB
+    full_content = await read_upload_bytes(file, max_size)
+    total_bytes = len(full_content)
+    detected_mime = validate_file_content(full_content, ext)
 
+    org_id = ticket.project.organization_id
+    object_key = build_ticket_attachment_key(org_id, ticket.id, att_id, ext)
     try:
-        with open(destination_path, "wb") as buffer:
-            while True:
-                chunk = await file.read(CHUNK_SIZE)
-                if not chunk:
-                    break
-                total_bytes += len(chunk)
-                if total_bytes > max_size:
-                    buffer.close()
-                    if os.path.exists(destination_path):
-                        os.remove(destination_path)
-                    max_mb = max_size / (1024 * 1024)
-                    raise HTTPException(
-                        status_code=status.HTTP_413_CONTENT_TOO_LARGE,
-                        detail={"code": "file_too_large", "message": f"File exceeds maximum allowed upload size of {max_mb:.0f} MB."}
-                    )
-                buffer.write(chunk)
-    except Exception:
-        if os.path.exists(destination_path):
-            try:
-                os.remove(destination_path)
-            except Exception:
-                pass
-        raise
-    finally:
-        await file.close()
-
-    try:
-        with open(destination_path, "rb") as f:
-            full_content = f.read()
-        detected_mime = validate_file_content(full_content, ext)
-    except HTTPException:
-        if os.path.exists(destination_path):
-            try:
-                os.remove(destination_path)
-            except Exception:
-                pass
-        raise
+        await storage_service.put_bytes(
+            object_key,
+            full_content,
+            content_type=detected_mime,
+            metadata={"org_id": org_id, "ticket_id": ticket.id},
+        )
+    except StorageError as exc:
+        raise exc.to_http_exception() from exc
 
     now = datetime.now(timezone.utc)
     att = TicketAttachment(
@@ -2775,7 +2797,7 @@ async def upload_ticket_attachment(
         uploader_id=current_user.id,
         filename=safe_name,
         original_name=safe_name,
-        stored_name=stored_filename,
+        stored_name=object_key,
         content_type=detected_mime,
         size_bytes=total_bytes,
         file_url=build_ticket_attachment_url(ticket.id, att_id),
@@ -2805,7 +2827,15 @@ async def upload_ticket_attachment(
         created_at=now,
     )
     db.add(act)
-    await db.commit()
+    try:
+        await db.commit()
+    except Exception:
+        await db.rollback()
+        try:
+            await storage_service.delete(object_key)
+        except Exception:
+            pass
+        raise
 
     res_att = await db.execute(
         select(TicketAttachment).options(selectinload(TicketAttachment.uploader)).where(TicketAttachment.id == att.id)
@@ -2876,20 +2906,7 @@ async def download_ticket_attachment(
     if not att:
         raise HTTPException(status_code=404, detail={"code": "not_found", "message": "Attachment record not found"})
 
-    candidate_path = _resolve_attachment_path(att)
-    if not candidate_path or not os.path.exists(candidate_path) or not os.path.isfile(candidate_path):
-        raise HTTPException(status_code=404, detail={"code": "not_found", "message": "Attachment file not found on storage"})
-
-    filename = _safe_header_filename(att.original_name or att.filename)
-    return FileResponse(
-        path=candidate_path,
-        filename=filename,
-        media_type=att.content_type or "application/octet-stream",
-        headers={
-            "Content-Disposition": f'attachment; filename="{filename}"',
-            "X-Content-Type-Options": "nosniff"
-        }
-    )
+    return await fetch_attachment_binary_response(att, inline=False)
 
 
 @router.get("/{ticket_id}/attachments/{attachment_id}/preview")
@@ -2922,20 +2939,7 @@ async def preview_ticket_attachment(
             detail={"code": "preview_not_supported", "message": "Inline preview is only supported for image attachments."}
         )
 
-    candidate_path = _resolve_attachment_path(att)
-    if not candidate_path or not os.path.exists(candidate_path) or not os.path.isfile(candidate_path):
-        raise HTTPException(status_code=404, detail={"code": "not_found", "message": "Attachment file not found on storage"})
-
-    filename = _safe_header_filename(att.original_name or att.filename)
-    return FileResponse(
-        path=candidate_path,
-        filename=filename,
-        media_type=att.content_type,
-        headers={
-            "Content-Disposition": f'inline; filename="{filename}"',
-            "X-Content-Type-Options": "nosniff"
-        }
-    )
+    return await fetch_attachment_binary_response(att, inline=True)
 
 
 @router.delete("/{ticket_id}/attachments/{attachment_id}")
@@ -2973,32 +2977,35 @@ async def delete_ticket_attachment(
             detail={"code": "permission_denied", "message": "Only the uploader and organization owners or admins may delete attachments."}
         )
 
-    file_path = _resolve_attachment_path(att)
-    if file_path and os.path.exists(file_path):
-        try:
-            os.remove(file_path)
-        except Exception as e:
-            logger.warning(f"Failed to delete attachment file from storage: {e}")
+    try:
+        validate_storage_configuration()
+    except StorageError as exc:
+        raise exc.to_http_exception() from exc
 
+    target_key, target_legacy = resolve_attachment_storage(att)
     att_name = att.original_name or att.filename
     att_size = att.size_bytes
+    workspace_id = ticket.project.organization_id
+    project_obj = ticket.project
+    tkt_id = ticket.id
+    tkt_num = ticket.ticket_number
     await db.delete(att)
 
     audit_entry = AuditLog(
-        organization_id=ticket.project.organization_id,
+        organization_id=workspace_id,
         actor_id=current_user.id,
         action="ticket_attachment_deleted",
         details=json.dumps({
             "name": att_name,
             "size_bytes": att_size,
-            "ticket_id": ticket.id,
-            "ticket_number": ticket.ticket_number
+            "ticket_id": tkt_id,
+            "ticket_number": tkt_num
         })
     )
     db.add(audit_entry)
 
     act = TicketActivity(
-        ticket_id=ticket.id,
+        ticket_id=tkt_id,
         actor_id=current_user.id,
         action="attachment_deleted",
         old_value=att_name,
@@ -3008,21 +3015,25 @@ async def delete_ticket_attachment(
     db.add(act)
     await db.commit()
 
-    workspace_id = ticket.project.organization_id
     await broadcast_project_ws(
         db,
-        ticket.project,
+        project_obj,
         workspace_id,
         event_type="attachment_deleted",
-        data={"ticket_id": ticket.id, "attachment_id": attachment_id},
+        data={"ticket_id": tkt_id, "attachment_id": attachment_id},
     )
     await broadcast_project_ws(
         db,
-        ticket.project,
+        project_obj,
         workspace_id,
         event_type="ticket_attachment_changed",
-        data={"ticket_id": ticket.id, "action": "deleted", "attachment_id": attachment_id},
+        data={"ticket_id": tkt_id, "action": "deleted", "attachment_id": attachment_id},
     )
+
+    try:
+        await storage_service.delete(target_key, legacy_local_path=target_legacy)
+    except StorageError as exc:
+        raise_post_commit_cleanup_failure("Ticket attachment", attachment_id, exc)
 
     return {"success": True, "message": "Attachment deleted", "id": attachment_id}
 

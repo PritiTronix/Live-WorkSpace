@@ -22,6 +22,16 @@ from backend.app.services.project_auth import (
     get_accessible_project_or_404,
     is_project_accessible,
 )
+from backend.app.services.storage_service import (
+    StorageError,
+    build_binary_response,
+    build_project_file_key,
+    raise_post_commit_cleanup_failure,
+    read_upload_bytes,
+    sanitize_filename,
+    storage_service,
+    validate_storage_configuration,
+)
 from backend.app.utils.address_builder import build_file_download_url, build_public_url
 
 router = APIRouter()
@@ -258,10 +268,7 @@ async def upload_file_multipart(
     target_project_id = target_project.id
 
     # Sanitize filename and prevent directory traversal
-    raw_filename = file.filename or "uploaded_file.bin"
-    safe_name = os.path.basename(raw_filename).replace("..", "").strip()
-    if not safe_name:
-        safe_name = "uploaded_file.bin"
+    safe_name = sanitize_filename(file.filename, default="uploaded_file.bin")
 
     # Extension validation
     ext = Path(safe_name).suffix.lower()
@@ -271,24 +278,33 @@ async def upload_file_multipart(
             detail=f"File extension '{ext}' is not permitted."
         )
 
-    content = await file.read()
+    max_project_file_bytes = 50 * 1024 * 1024
+    try:
+        content = await read_upload_bytes(file, max_project_file_bytes)
+    except HTTPException as exc:
+        if exc.status_code == status.HTTP_413_CONTENT_TOO_LARGE:
+            raise HTTPException(status_code=400, detail="File size exceeds maximum allowed 50MB") from exc
+        raise
     size_bytes = len(content)
 
-    # 50 MB limit guardrail
-    if size_bytes > 50 * 1024 * 1024:
-        raise HTTPException(status_code=400, detail="File size exceeds maximum allowed 50MB")
-
     safe_id = str(uuid.uuid4())
-    stored_name = f"{safe_id}_{safe_name}"
-    file_path = os.path.abspath(os.path.join(FILES_DIR, stored_name))
+    object_key = build_project_file_key(
+        target_project.organization_id,
+        target_project_id,
+        safe_id,
+        safe_name,
+    )
+    upload_mime = (file.content_type or "").strip() or "application/octet-stream"
 
-    # Path traversal validation
-    if not _is_within_files_dir(file_path):
-        raise HTTPException(status_code=400, detail="Invalid file destination path")
-
-    os.makedirs(FILES_DIR, exist_ok=True)
-    with open(file_path, "wb") as f_out:
-        f_out.write(content)
+    try:
+        await storage_service.put_bytes(
+            object_key,
+            content,
+            content_type=upload_mime,
+            metadata={"org_id": target_project.organization_id, "project_id": target_project_id},
+        )
+    except StorageError as exc:
+        raise exc.to_http_exception() from exc
 
     requested_type = (file_type or "").strip().lower()
     detected_type = requested_type if requested_type in ALLOWED_FILE_CATEGORIES else detect_file_type(safe_name)
@@ -321,7 +337,15 @@ async def upload_file_multipart(
         created_at=now,
     )
     db.add(activity)
-    await db.commit()
+    try:
+        await db.commit()
+    except Exception:
+        await db.rollback()
+        try:
+            await storage_service.delete(object_key)
+        except Exception:
+            pass
+        raise
 
     res = await db.execute(
         select(ProjectFile)
@@ -356,23 +380,21 @@ async def download_file(
             detail="External link records cannot be downloaded from server storage.",
         )
 
-    file_path = _resolve_stored_file_path(f)
-    if not file_path:
-        raise HTTPException(status_code=400, detail="Invalid file path")
+    legacy_path = _resolve_stored_file_path(f)
+    try:
+        object_key = build_project_file_key(f.project.organization_id, f.project_id, f.id, f.name)
+        obj = await storage_service.get_bytes(object_key, legacy_local_path=legacy_path)
+    except StorageError as exc:
+        if exc.status_code == 404:
+            raise HTTPException(status_code=404, detail="File content not found on storage") from exc
+        raise exc.to_http_exception() from exc
 
-    if os.path.isfile(file_path):
-        safe_dl_name = _safe_header_filename(f.name)
-        return FileResponse(
-            file_path,
-            filename=safe_dl_name,
-            media_type="application/octet-stream",
-            headers={
-                "Content-Disposition": f'attachment; filename="{safe_dl_name}"',
-                "X-Content-Type-Options": "nosniff",
-            },
-        )
-
-    raise HTTPException(status_code=404, detail="File content not found on server disk")
+    return build_binary_response(
+        obj,
+        filename=f.name,
+        inline=False,
+        media_type_override="application/octet-stream",
+    )
 
 
 @router.get("/{file_id}/preview")
@@ -419,21 +441,24 @@ async def preview_file(
             detail={"code": "preview_not_supported", "message": f"Inline preview is not supported for '{ext or 'this'}' files."},
         )
 
-    file_path = _resolve_stored_file_path(f)
-    if not file_path:
-        raise HTTPException(status_code=400, detail="Invalid file path")
-    if not os.path.isfile(file_path):
-        raise HTTPException(status_code=404, detail="File content not found on server disk")
+    legacy_path = _resolve_stored_file_path(f)
+    try:
+        object_key = build_project_file_key(f.project.organization_id, f.project_id, f.id, f.name)
+        obj = await storage_service.get_bytes(
+            object_key,
+            legacy_local_path=legacy_path,
+            default_content_type=media_type,
+        )
+    except StorageError as exc:
+        if exc.status_code == 404:
+            raise HTTPException(status_code=404, detail="File content not found on storage") from exc
+        raise exc.to_http_exception() from exc
 
-    safe_dl_name = _safe_header_filename(f.name)
-    return FileResponse(
-        file_path,
-        filename=safe_dl_name,
-        media_type=media_type,
-        headers={
-            "Content-Disposition": f'inline; filename="{safe_dl_name}"',
-            "X-Content-Type-Options": "nosniff",
-        },
+    return build_binary_response(
+        obj,
+        filename=f.name,
+        inline=True,
+        media_type_override=media_type,
     )
 
 
@@ -557,8 +582,15 @@ async def delete_project_file(
     proj_id = f.project_id
     file_name = f.name
     uploader_id = f.uploader_id
-    stored_name = f"{f.id}_{file_name}"
-    file_path = os.path.abspath(os.path.join(FILES_DIR, stored_name))
+    is_external = _is_external_file_record(f)
+    legacy_path = _resolve_stored_file_path(f) if not is_external else None
+    object_key = None
+    if not is_external:
+        try:
+            validate_storage_configuration()
+            object_key = build_project_file_key(org_id, proj_id, f.id, file_name)
+        except StorageError as exc:
+            raise exc.to_http_exception() from exc
 
     db.add(
         AuditLog(
@@ -578,10 +610,10 @@ async def delete_project_file(
     await db.delete(f)
     await db.commit()
 
-    if _is_within_files_dir(file_path) and os.path.exists(file_path):
+    if not is_external and object_key:
         try:
-            os.remove(file_path)
-        except Exception:
-            pass
+            await storage_service.delete(object_key, legacy_local_path=legacy_path)
+        except StorageError as exc:
+            raise_post_commit_cleanup_failure("Project file", file_id, exc)
 
     return {"success": True, "message": f"File '{file_name}' deleted", "id": file_id}

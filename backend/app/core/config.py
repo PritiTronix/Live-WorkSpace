@@ -67,6 +67,10 @@ class Settings(BaseSettings):
     AWS_SECRET_ACCESS_KEY: Optional[str] = None
     AWS_REGION: str = "ap-southeast-1"
     S3_BUCKET: str = "uploads"
+    S3_CONNECT_TIMEOUT_SECONDS: float = 5.0
+    S3_READ_TIMEOUT_SECONDS: float = 20.0
+    S3_MAX_RETRIES: int = 2
+    S3_PRESIGNED_URL_TTL_SECONDS: int = 300
     UPLOAD_DIR: str = "./uploads"
     MAX_ATTACHMENT_SIZE_BYTES: int = 25 * 1024 * 1024  # 25 MB
 
@@ -110,7 +114,7 @@ class Settings(BaseSettings):
     ]
     TRUSTED_PROXY_IPS: List[str] = []
 
-    @field_validator("PUBLIC_API_BASE_URL", "FRONTEND_BASE_URL", "BREVO_API_BASE_URL", "GOOGLE_REDIRECT_URI", mode="before")
+    @field_validator("PUBLIC_API_BASE_URL", "FRONTEND_BASE_URL", "BREVO_API_BASE_URL", "GOOGLE_REDIRECT_URI", "AWS_ENDPOINT_URL_S3", mode="before")
     @classmethod
     def assemble_public_api_base_url(cls, v: Optional[str]) -> Optional[str]:
         if not v:
@@ -118,7 +122,7 @@ class Settings(BaseSettings):
         cleaned = str(v).strip().strip('"').strip("'").rstrip("/")
         return cleaned if cleaned else None
 
-    @field_validator("BREVO_API_KEY", "BREVO_SENDER_EMAIL", "GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET", mode="before")
+    @field_validator("BREVO_API_KEY", "BREVO_SENDER_EMAIL", "GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", mode="before")
     @classmethod
     def strip_optional_brevo_str(cls, v: Optional[str]) -> Optional[str]:
         if v is None:
@@ -291,6 +295,24 @@ class Settings(BaseSettings):
             self.BREVO_TIMEOUT_SECONDS = 10.0
         elif self.BREVO_TIMEOUT_SECONDS > 30.0:
             self.BREVO_TIMEOUT_SECONDS = 30.0
+
+        provider_clean = (self.STORAGE_PROVIDER or "local").strip().strip('"').strip("'").lower()
+        if provider_clean not in ("local", "s3"):
+            raise ValueError("STORAGE_PROVIDER must be 'local' or 's3'.")
+        self.STORAGE_PROVIDER = provider_clean
+        self.AWS_REGION = (self.AWS_REGION or "ap-southeast-1").strip().strip('"').strip("'") or "ap-southeast-1"
+        self.S3_BUCKET = (self.S3_BUCKET or "uploads").strip().strip('"').strip("'") or "uploads"
+        if self.AWS_ENDPOINT_URL_S3 and not (
+            self.AWS_ENDPOINT_URL_S3.startswith("https://")
+            or self.AWS_ENDPOINT_URL_S3.startswith("http://")
+        ):
+            raise ValueError("AWS_ENDPOINT_URL_S3 must use http:// or https://.")
+        if self.S3_CONNECT_TIMEOUT_SECONDS <= 0 or self.S3_CONNECT_TIMEOUT_SECONDS > 30.0:
+            self.S3_CONNECT_TIMEOUT_SECONDS = 5.0
+        if self.S3_READ_TIMEOUT_SECONDS <= 0 or self.S3_READ_TIMEOUT_SECONDS > 60.0:
+            self.S3_READ_TIMEOUT_SECONDS = 20.0
+        self.S3_MAX_RETRIES = max(0, min(5, int(self.S3_MAX_RETRIES)))
+        self.S3_PRESIGNED_URL_TTL_SECONDS = max(60, min(3600, int(self.S3_PRESIGNED_URL_TTL_SECONDS)))
 
         if self.BREVO_MAX_RETRIES < 0:
             self.BREVO_MAX_RETRIES = 0

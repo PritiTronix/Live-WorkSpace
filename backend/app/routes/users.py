@@ -26,6 +26,15 @@ from backend.app.core.security import decode_jwt_token, verify_password, get_pas
 from backend.app.services.auth_sessions import clear_auth_cookies, is_auth_session_active, revoke_all_user_sessions
 from backend.app.services.email_service import email_service, validate_brevo_config
 from backend.app.services.email_templates import render_invitation_email
+from backend.app.services.storage_service import (
+    StorageError,
+    build_avatar_key,
+    build_avatar_prefix,
+    build_binary_response,
+    raise_post_commit_cleanup_failure,
+    storage_service,
+    validate_storage_configuration,
+)
 from backend.app.models import (
     AuditLog, User, Ticket, Task, ProjectMember, Project, UserInvitation,
     ProjectActivity, Organization, RCARecord, Membership, WorkspaceSetting
@@ -73,24 +82,16 @@ logger = logging.getLogger("tronix.users")
 router = APIRouter()
 
 AVATARS_DIR = os.path.abspath(os.path.join(settings.UPLOAD_DIR, "avatars"))
-os.makedirs(AVATARS_DIR, exist_ok=True)
 
 
-def delete_user_avatar_file(user_id: str) -> None:
-    """Delete any avatar files on disk belonging to user_id."""
-    if not os.path.isdir(AVATARS_DIR):
-        return
-    prefix = f"avatar_{user_id}_"
-    try:
-        for fname in os.listdir(AVATARS_DIR):
-            if fname.startswith(prefix):
-                fpath = os.path.join(AVATARS_DIR, fname)
-                try:
-                    os.remove(fpath)
-                except Exception as e:
-                    logger.warning("Failed to delete old avatar file %s: %s", fpath, e)
-    except Exception as e:
-        logger.warning("Error scanning avatar directory for user %s: %s", user_id, e)
+async def delete_user_avatar_file(user_id: str, exclude_key: Optional[str] = None) -> None:
+    """Delete avatar objects in configured storage (and any legacy local files) for user_id."""
+    await storage_service.delete_prefix(
+        build_avatar_prefix(user_id),
+        exclude_key=exclude_key,
+        legacy_dir=AVATARS_DIR,
+        legacy_prefix=f"avatar_{user_id}_",
+    )
 
 
 
@@ -371,11 +372,16 @@ async def _process_user_profile_update(
         current_user.phone = payload.phone.strip() if payload.phone else None
     if "slack_handle" in fields_set:
         current_user.slack_handle = payload.slack_handle.strip().lstrip("@") if payload.slack_handle else None
+    cleared_avatar = False
     if "avatar_url" in fields_set:
         clean_avatar = payload.avatar_url.strip() if payload.avatar_url else ""
         if not clean_avatar:
-            delete_user_avatar_file(current_user.id)
+            try:
+                validate_storage_configuration()
+            except StorageError as exc:
+                raise exc.to_http_exception() from exc
             current_user.avatar_url = None
+            cleared_avatar = True
         else:
             current_user.avatar_url = clean_avatar
     if "timezone" in fields_set:
@@ -387,6 +393,11 @@ async def _process_user_profile_update(
 
     await db.commit()
     await db.refresh(current_user)
+    if cleared_avatar:
+        try:
+            await delete_user_avatar_file(current_user.id)
+        except StorageError as exc:
+            raise_post_commit_cleanup_failure("User avatar", current_user.id, exc)
     return await build_user_profile_response(current_user, db)
 
 
@@ -469,22 +480,38 @@ async def _process_avatar_upload(current_user: User, file: UploadFile, db: Async
 
     reencoded = out_buffer.getvalue()
 
-    # Delete previous avatar file
-    delete_user_avatar_file(current_user.id)
+    # Upload new avatar first, commit DB update, then remove previous objects
+    ts_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+    random_hex = uuid.uuid4().hex[:8]
+    filename = f"avatar_{current_user.id}_{ts_ms:013d}{random_hex}.{ext}"
+    object_key = build_avatar_key(current_user.id, filename)
+    content_type = "image/jpeg" if ext in ("jpg", "jpeg") else ("image/png" if ext == "png" else "image/webp")
 
-    # Save to disk with random filename
-    random_hex = uuid.uuid4().hex
-    filename = f"avatar_{current_user.id}_{random_hex}.{ext}"
-    dest_path = os.path.abspath(os.path.join(AVATARS_DIR, filename))
-    if not dest_path.startswith(AVATARS_DIR):
-        raise HTTPException(status_code=400, detail="Invalid destination path.")
-
-    with open(dest_path, "wb") as f_out:
-        f_out.write(reencoded)
+    try:
+        await storage_service.put_bytes(
+            object_key,
+            reencoded,
+            content_type=content_type,
+        )
+    except StorageError as exc:
+        raise exc.to_http_exception()
 
     current_user.avatar_url = generate_avatar_signed_url(current_user.id)
-    await db.commit()
+    try:
+        await db.commit()
+    except Exception:
+        await db.rollback()
+        try:
+            await storage_service.delete(object_key)
+        except Exception:
+            pass
+        raise
     await db.refresh(current_user)
+
+    try:
+        await delete_user_avatar_file(current_user.id, exclude_key=object_key)
+    except StorageError as exc:
+        logger.warning("Failed to clean up previous avatar object(s) for user %s: %s", current_user.id, exc.code)
 
     return await build_user_profile_response(current_user, db)
 
@@ -495,10 +522,17 @@ async def delete_my_avatar(
     db: AsyncSession = Depends(get_db)
 ):
     """Remove user avatar and reset to initials."""
-    delete_user_avatar_file(current_user.id)
+    try:
+        validate_storage_configuration()
+    except StorageError as exc:
+        raise exc.to_http_exception() from exc
     current_user.avatar_url = None
     await db.commit()
     await db.refresh(current_user)
+    try:
+        await delete_user_avatar_file(current_user.id)
+    except StorageError as exc:
+        raise_post_commit_cleanup_failure("User avatar", current_user.id, exc)
     return await build_user_profile_response(current_user, db)
 
 
@@ -517,10 +551,17 @@ async def delete_user_avatar_by_id(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="You are not authorized to delete another user's avatar."
         )
-    delete_user_avatar_file(current_user.id)
+    try:
+        validate_storage_configuration()
+    except StorageError as exc:
+        raise exc.to_http_exception() from exc
     current_user.avatar_url = None
     await db.commit()
     await db.refresh(current_user)
+    try:
+        await delete_user_avatar_file(current_user.id)
+    except StorageError as exc:
+        raise_post_commit_cleanup_failure("User avatar", current_user.id, exc)
     return await build_user_profile_response(current_user, db)
 
 
@@ -594,6 +635,8 @@ async def get_user_avatar_file(
             )
 
         if caller.id == user_id:
+            if not caller.avatar_url:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Avatar image not found")
             authorized = True
         else:
             caller_ctx = await resolve_user_membership_context(caller, db=db, check_pending_invite=True)
@@ -623,6 +666,8 @@ async def get_user_avatar_file(
                     status_code=status.HTTP_403_FORBIDDEN,
                     detail="You are not authorized to access avatars outside your active organization.",
                 )
+            if not target_user.avatar_url:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Avatar image not found")
             authorized = True
 
     if not authorized:
@@ -633,33 +678,32 @@ async def get_user_avatar_file(
         )
 
     if used_signed_url:
-        target_active_res = await db.execute(select(User.is_active).where(User.id == user_id))
-        target_active = target_active_res.scalar_one_or_none()
-        if not target_active:
+        target_row = (
+            await db.execute(select(User.is_active, User.avatar_url).where(User.id == user_id))
+        ).first()
+        if not target_row or not target_row[0] or not target_row[1]:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Avatar image not found")
 
-    # Locate avatar file
-    prefix = f"avatar_{user_id}_"
-    found_file = None
-    if os.path.isdir(AVATARS_DIR):
-        for fname in os.listdir(AVATARS_DIR):
-            if fname.startswith(prefix):
-                found_file = os.path.join(AVATARS_DIR, fname)
-                break
+    try:
+        obj = await storage_service.get_latest_by_prefix(
+            build_avatar_prefix(user_id),
+            legacy_dir=AVATARS_DIR,
+            legacy_prefix=f"avatar_{user_id}_",
+        )
+    except StorageError as exc:
+        raise exc.to_http_exception()
 
-    if not found_file or not os.path.isfile(found_file):
+    if not obj:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Avatar image not found")
 
-    ext = os.path.splitext(found_file)[1].lower()
+    ext = os.path.splitext(obj.key)[1].lower()
     media_type = "image/jpeg" if ext in (".jpg", ".jpeg") else ("image/png" if ext == ".png" else "image/webp")
 
-    return FileResponse(
-        found_file,
-        media_type=media_type,
-        headers={
-            "X-Content-Type-Options": "nosniff",
-            "Cache-Control": "private, max-age=3600"
-        }
+    return build_binary_response(
+        obj,
+        inline=True,
+        media_type_override=media_type,
+        cache_control="private, max-age=3600",
     )
 
 
