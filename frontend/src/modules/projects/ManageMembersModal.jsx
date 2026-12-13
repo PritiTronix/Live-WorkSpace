@@ -213,7 +213,12 @@ export const ManageMembersModal = ({ project, isOpen, onClose, onMembersUpdated 
       await projectsService.resendInvitation(project.id, invitationId);
       setInviteMessage({ text: 'Invitation resent successfully.', type: 'success' });
     } catch (err) {
-      console.error('Resend invite error:', err);
+      const detail = err.response?.data?.detail;
+      const errText =
+        typeof detail === 'string'
+          ? detail
+          : detail?.message || 'Unable to resend standalone project invitation.';
+      setInviteMessage({ text: errText, type: 'error' });
     }
   };
 

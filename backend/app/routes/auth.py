@@ -1,9 +1,11 @@
+import hmac
 import re
 import uuid
 import time
 import logging
-from datetime import datetime, timezone
-from typing import Optional
+from datetime import datetime, timedelta, timezone
+from typing import Dict, Optional
+from urllib.parse import quote
 from fastapi import APIRouter, Depends, HTTPException, status, Request, Response
 from pydantic import BaseModel, EmailStr, Field, field_validator
 from sqlalchemy import func, or_, select
@@ -18,9 +20,15 @@ from backend.app.database import get_db
 from backend.app.dependencies import get_current_active_user
 from backend.app.models import AuthRefreshToken, AuthSession, User, Organization, Membership
 from backend.app.schemas import (
-    UserCreate, UserRead, Token, TokenRefreshRequest,
+    UserCreate, UserRead, RegistrationResponse, Token, TokenRefreshRequest,
     OnboardingCompleteResponse, UserMembershipRead, OrganizationSummary,
     SwitchOrganizationRequest,
+)
+from backend.app.services.email_service import email_service, validate_brevo_config
+from backend.app.services.email_templates import (
+    build_frontend_url,
+    render_password_reset_email,
+    render_verification_email,
 )
 from backend.app.services.auth_sessions import (
     build_http_exception_response,
@@ -60,6 +68,74 @@ from backend.app.core.security import (
 )
 
 router = APIRouter()
+
+_VERIFICATION_RESEND_COOLDOWN_SECONDS = 30
+_verification_resend_timestamps: Dict[str, float] = {}
+
+
+def _check_verification_resend_cooldown(user_id: str) -> Optional[int]:
+    if getattr(settings, "is_testing", False):
+        return None
+    now_ts = time.time()
+    last_ts = _verification_resend_timestamps.get(user_id)
+    if last_ts is not None:
+        elapsed = now_ts - last_ts
+        if elapsed < _VERIFICATION_RESEND_COOLDOWN_SECONDS:
+            return max(1, int(_VERIFICATION_RESEND_COOLDOWN_SECONDS - elapsed))
+    return None
+
+
+def _record_verification_resend(user_id: str) -> None:
+    if len(_verification_resend_timestamps) > 5000:
+        _verification_resend_timestamps.clear()
+    _verification_resend_timestamps[user_id] = time.time()
+
+
+async def _issue_and_send_verification_email(user: User, db: AsyncSession) -> tuple[bool, str, Optional[str]]:
+    """
+    Generate a single-use expiring verification token, persist its SHA-256 hash
+    before external I/O, and dispatch via Brevo after DB commit.
+    Returns (accepted_by_provider, delivery_state, provider_message_id).
+    """
+    brevo_cfg = validate_brevo_config()
+    if not brevo_cfg.valid:
+        return False, brevo_cfg.error_code or "email_delivery_unavailable", None
+
+    frontend_base = settings.resolve_frontend_base_url()
+    if not frontend_base:
+        return False, "frontend_url_unconfigured", None
+
+    now = datetime.now(timezone.utc)
+    expires_delta = timedelta(hours=24)
+    raw_token = create_email_verification_token(
+        user.id,
+        email=user.email,
+        expires_delta=expires_delta,
+    )
+    user.verification_token_hash = hash_token_sha256(raw_token)
+    user.verification_token_expires_at = now + expires_delta
+    await db.commit()
+
+    verify_url = f"{frontend_base.rstrip('/')}/auth/verify-email?token={quote(raw_token, safe='')}"
+    rendered = render_verification_email(
+        recipient_name=user.display_name or user.full_name,
+        verify_url=verify_url,
+        expires_hours=24,
+    )
+    send_res = await email_service.send_email(
+        to_email=user.email,
+        to_name=user.display_name or user.full_name,
+        subject=rendered.subject,
+        html_content=rendered.html_content,
+        text_content=rendered.text_content,
+        tags=["email_verification"],
+        event_tag="email_verification",
+    )
+    if send_res.accepted:
+        _record_verification_resend(user.id)
+        return True, send_res.delivery_state, send_res.provider_message_id
+
+    return False, send_res.error_code or send_res.delivery_state, None
 
 
 class LoginRequest(BaseModel):
@@ -152,7 +228,7 @@ async def build_user_auth_response(user: User, db: AsyncSession) -> UserRead:
     )
 
 
-@router.post("/register", response_model=UserRead, status_code=status.HTTP_201_CREATED)
+@router.post("/register", response_model=RegistrationResponse, status_code=status.HTTP_201_CREATED)
 async def register(user_in: UserCreate, db: AsyncSession = Depends(get_db)):
     """Register a new user account with hashed password. User has organization_required until onboarding."""
     normalized_email = normalize_email_for_lookup(user_in.email)
@@ -226,7 +302,30 @@ async def register(user_in: UserCreate, db: AsyncSession = Depends(get_db)):
                 detail="A user with this email address already exists.",
             )
         raise
-    return await build_user_auth_response(new_user, db)
+
+    user_payload = await build_user_auth_response(new_user, db)
+
+    email_sent = False
+    delivery_status = "not_configured"
+    msg = "Account created. Email verification delivery is currently unavailable; please request a verification email after signing in."
+    try:
+        email_sent, delivery_status, _ = await _issue_and_send_verification_email(new_user, db)
+        if email_sent:
+            msg = "Account created. Please check your inbox for a verification link."
+        elif delivery_status not in ("email_delivery_unavailable", "email_configuration_invalid", "frontend_url_unconfigured"):
+            msg = "Account created, but the verification email could not be delivered right now. You can sign in and resend the verification email."
+    except Exception as exc:
+        logger.warning("Post-registration verification email failed safely: err=%s", type(exc).__name__)
+        email_sent = False
+        delivery_status = "email_delivery_failed"
+        msg = "Account created, but the verification email could not be delivered right now. You can sign in and resend the verification email."
+
+    return RegistrationResponse(
+        **user_payload.model_dump(),
+        verification_email_sent=email_sent,
+        verification_delivery_status=delivery_status,
+        message=msg,
+    )
 
 
 @router.post("/login", response_model=LoginResponse)
@@ -656,26 +755,84 @@ class VerifyEmailRequest(BaseModel):
     token: str
 
 
+class RequestVerificationEmail(BaseModel):
+    email: TrimmedEmailStr
+
+
 @router.post("/forgot-password")
 async def forgot_password(payload: ForgotPasswordRequest, db: AsyncSession = Depends(get_db)):
     """
     Password recovery endpoint.
-    Never exposes raw reset tokens or reveals account registration status.
-    Returns 503 Service Unavailable while outbound email delivery (Brevo) is deferred.
+    Never exposes raw reset tokens or reveals account registration status,
+    including during email provider failures.
     """
-    _ = normalize_email_for_lookup(str(payload.email))
-    raise HTTPException(
-        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-        detail={
-            "code": "email_delivery_unavailable",
-            "message": "Password reset email delivery is currently unavailable because outbound email delivery is not configured in this environment. Please contact your workspace administrator.",
-        },
+    normalized_email = normalize_email_for_lookup(str(payload.email))
+    brevo_cfg = validate_brevo_config()
+    frontend_base = settings.resolve_frontend_base_url()
+    if not brevo_cfg.valid or not frontend_base:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={
+                "code": brevo_cfg.error_code or "email_delivery_unavailable",
+                "message": "Password reset email delivery is currently unavailable because outbound email delivery is not configured in this environment. Please contact your workspace administrator.",
+            },
+        )
+
+    generic_response = {
+        "success": True,
+        "message": "If an account exists for this email address, password reset instructions have been sent.",
+    }
+
+    res = await db.execute(select(User).where(func.lower(User.email) == normalized_email))
+    matched_users = res.scalars().all()
+    if len(matched_users) != 1:
+        return generic_response
+
+    user = matched_users[0]
+    if not user.is_active:
+        return generic_response
+
+    now = datetime.now(timezone.utc)
+    expires_delta = timedelta(hours=1)
+    raw_token = create_password_reset_token(
+        user.id,
+        user.hashed_password,
+        expires_delta=expires_delta,
     )
+    user.reset_token_hash = hash_token_sha256(raw_token)
+    user.reset_token_expires_at = now + expires_delta
+    await db.commit()
+
+    reset_url = f"{frontend_base.rstrip('/')}/auth/reset-password?token={quote(raw_token, safe='')}"
+    rendered = render_password_reset_email(
+        recipient_name=user.display_name or user.full_name,
+        reset_url=reset_url,
+        expires_minutes=60,
+    )
+    send_res = await email_service.send_email(
+        to_email=user.email,
+        to_name=user.display_name or user.full_name,
+        subject=rendered.subject,
+        html_content=rendered.html_content,
+        text_content=rendered.text_content,
+        tags=["password_reset"],
+        event_tag="password_reset",
+    )
+    if not send_res.accepted:
+        # Never expose provider failures selectively per email to prevent account enumeration
+        logger.warning(
+            "Password reset email delivery failed: user_id=%s state=%s code=%s",
+            user.id,
+            send_res.delivery_state,
+            send_res.error_code,
+        )
+
+    return generic_response
 
 
 @router.post("/reset-password")
 async def reset_password(payload: ResetPasswordRequest, db: AsyncSession = Depends(get_db)):
-    """Cryptographically verify reset token and securely update password in database."""
+    """Cryptographically verify single-use reset token and securely update password in database."""
     try:
         decoded = decode_jwt_token(payload.token, expected_type="password_reset")
     except ValueError:
@@ -706,14 +863,35 @@ async def reset_password(payload: ResetPasswordRequest, db: AsyncSession = Depen
             detail="Password reset token is invalid or has already been used.",
         )
 
+    if user.reset_token_hash:
+        provided_hash = hash_token_sha256(payload.token)
+        if not hmac.compare_digest(user.reset_token_hash, provided_hash):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Password reset token is invalid or has been superseded.",
+            )
+        if user.reset_token_expires_at is not None:
+            exp_dt = (
+                user.reset_token_expires_at
+                if user.reset_token_expires_at.tzinfo
+                else user.reset_token_expires_at.replace(tzinfo=timezone.utc)
+            )
+            if exp_dt <= datetime.now(timezone.utc):
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Password reset token has expired.",
+                )
+
     user.hashed_password = get_password_hash(payload.new_password)
+    user.reset_token_hash = None
+    user.reset_token_expires_at = None
     await revoke_all_user_sessions(db, user, reason="password_reset")
     return {"message": "Password successfully reset. You may now log in with your new credentials."}
 
 
 @router.post("/verify-email")
 async def verify_email(payload: VerifyEmailRequest, db: AsyncSession = Depends(get_db)):
-    """Cryptographically verify email verification token bound to user ID and normalized email."""
+    """Cryptographically verify single-use email verification token bound to user ID and normalized email."""
     try:
         decoded = decode_jwt_token(payload.token, expected_type="email_verification")
     except ValueError:
@@ -744,7 +922,44 @@ async def verify_email(payload: VerifyEmailRequest, db: AsyncSession = Depends(g
             detail="Invalid, expired, or mismatched email verification token.",
         )
 
+    if user.email_verified:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "code": "verification_token_already_used",
+                "already_verified": True,
+                "message": "This verification link has already been used. Your email address is already verified.",
+            },
+        )
+
+    if user.verification_token_hash:
+        provided_hash = hash_token_sha256(payload.token)
+        if not hmac.compare_digest(user.verification_token_hash, provided_hash):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail={
+                    "code": "verification_token_invalid",
+                    "message": "Verification token is invalid or has been superseded by a newer link.",
+                },
+            )
+        if user.verification_token_expires_at is not None:
+            exp_dt = (
+                user.verification_token_expires_at
+                if user.verification_token_expires_at.tzinfo
+                else user.verification_token_expires_at.replace(tzinfo=timezone.utc)
+            )
+            if exp_dt <= datetime.now(timezone.utc):
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail={
+                        "code": "verification_token_expired",
+                        "message": "Email verification token has expired. Please request a new verification email.",
+                    },
+                )
+
     user.email_verified = True
+    user.verification_token_hash = None
+    user.verification_token_expires_at = None
     await db.commit()
 
     return {
@@ -760,9 +975,9 @@ async def resend_verification(
     db: AsyncSession = Depends(get_db),
 ):
     """
-    Request email verification delivery for the authenticated user.
-    Never exposes raw verification tokens in API responses and honestly reports 503
-    while outbound email delivery (Brevo) is deferred.
+    Request email verification delivery for the authenticated user via Brevo.
+    Never exposes raw verification tokens in API responses and distinguishes
+    provider acceptance from confirmed email verification.
     """
     if current_user.email_verified:
         return {
@@ -771,10 +986,94 @@ async def resend_verification(
             "message": "Email address is already verified.",
         }
 
-    raise HTTPException(
-        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-        detail={
-            "code": "email_delivery_unavailable",
-            "message": "Email verification delivery is currently unavailable because outbound email delivery is not configured in this environment.",
-        },
-    )
+    brevo_cfg = validate_brevo_config()
+    frontend_base = settings.resolve_frontend_base_url()
+    if not brevo_cfg.valid or not frontend_base:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={
+                "code": brevo_cfg.error_code or "email_delivery_unavailable",
+                "message": "Email verification delivery is currently unavailable because outbound email delivery is not configured in this environment.",
+            },
+        )
+
+    retry_after = _check_verification_resend_cooldown(current_user.id)
+    if retry_after is not None:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail={
+                "code": "verification_resend_cooldown",
+                "message": f"A verification email was just sent. Please wait {retry_after} seconds before requesting another.",
+            },
+            headers={"Retry-After": str(retry_after)},
+        )
+
+    accepted, delivery_state, msg_id = await _issue_and_send_verification_email(current_user, db)
+    if not accepted:
+        http_status = (
+            status.HTTP_429_TOO_MANY_REQUESTS
+            if delivery_state == "email_rate_limited"
+            else status.HTTP_503_SERVICE_UNAVAILABLE
+        )
+        raise HTTPException(
+            status_code=http_status,
+            detail={
+                "code": delivery_state,
+                "message": "Unable to deliver verification email at this moment. Please try again shortly.",
+            },
+        )
+
+    return {
+        "sent": True,
+        "accepted_by_provider": True,
+        "provider_message_id": msg_id,
+        "verified": False,
+        "email": current_user.email,
+        "message": "Verification email sent. Please check your inbox and click the verification link.",
+    }
+
+
+@router.post("/request-verification")
+async def request_verification_by_email(
+    payload: RequestVerificationEmail,
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Public enumeration-safe endpoint to request a verification link by email address.
+    Always returns a generic response when Brevo is configured so account status is not revealed.
+    """
+    normalized_email = normalize_email_for_lookup(str(payload.email))
+    brevo_cfg = validate_brevo_config()
+    frontend_base = settings.resolve_frontend_base_url()
+    if not brevo_cfg.valid or not frontend_base:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={
+                "code": brevo_cfg.error_code or "email_delivery_unavailable",
+                "message": "Email verification delivery is currently unavailable because outbound email delivery is not configured in this environment.",
+            },
+        )
+
+    generic_res = {
+        "success": True,
+        "message": "If an unverified account exists for this email address, a verification link has been sent.",
+    }
+
+    res = await db.execute(select(User).where(func.lower(User.email) == normalized_email))
+    matched_users = res.scalars().all()
+    if len(matched_users) != 1:
+        return generic_res
+
+    user = matched_users[0]
+    if not user.is_active or user.email_verified:
+        return generic_res
+
+    if _check_verification_resend_cooldown(user.id) is not None:
+        return generic_res
+
+    try:
+        await _issue_and_send_verification_email(user, db)
+    except Exception as exc:
+        logger.warning("Public request-verification failed: user_id=%s err=%s", user.id, type(exc).__name__)
+
+    return generic_res

@@ -12,6 +12,7 @@ from backend.app.core.config import settings
 from backend.app.routes import api_router
 from backend.app.database import engine, Base, AsyncSessionLocal, get_db
 from backend.app.services.sla_scheduler import sla_scheduler
+from backend.app.services.email_service import email_service
 from backend.app.middleware import (
     SecurityHeadersMiddleware,
     RateLimitMiddleware,
@@ -33,6 +34,7 @@ async def lifespan(app: FastAPI):
         yield
     finally:
         await sla_scheduler.stop()
+        await email_service.close()
         # Shutdown tasks: dispose engine pool after background tasks exit cleanly
         await engine.dispose()
 

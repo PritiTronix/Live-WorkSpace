@@ -8,6 +8,7 @@ import logging
 import secrets
 from datetime import datetime, timezone, timedelta
 from typing import List, Dict, Any, Optional
+from urllib.parse import quote
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status, UploadFile, File, Query
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
@@ -23,6 +24,8 @@ from backend.app.database import get_db
 from backend.app.dependencies import get_current_active_user, get_current_user_id, require_roles, oauth2_scheme
 from backend.app.core.security import decode_jwt_token, verify_password, get_password_hash, generate_opaque_token, hash_token_sha256
 from backend.app.services.auth_sessions import clear_auth_cookies, is_auth_session_active, revoke_all_user_sessions
+from backend.app.services.email_service import email_service, validate_brevo_config
+from backend.app.services.email_templates import render_invitation_email
 from backend.app.models import (
     AuditLog, User, Ticket, Task, ProjectMember, Project, UserInvitation,
     ProjectActivity, Organization, RCARecord, Membership, WorkspaceSetting
@@ -897,6 +900,7 @@ async def invite_member(
                 )
 
     validated_project_id: Optional[str] = None
+    project_name: Optional[str] = None
     if payload.project_id:
         p_res = await db.execute(
             select(Project).where(
@@ -911,15 +915,24 @@ async def invite_member(
                 detail="Target project not found in this organization.",
             )
         validated_project_id = proj.id
+        project_name = proj.name
 
-    if not getattr(settings, "MANUAL_INVITATION_LINKS_ENABLED", False):
+    brevo_cfg = validate_brevo_config()
+    frontend_base = settings.resolve_frontend_base_url()
+    can_send_email = bool(brevo_cfg.valid and frontend_base)
+    manual_links_enabled = bool(getattr(settings, "MANUAL_INVITATION_LINKS_ENABLED", False))
+
+    if not can_send_email and not manual_links_enabled:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail={
-                "code": "email_delivery_unavailable",
+                "code": brevo_cfg.error_code or "email_delivery_unavailable",
                 "message": "Outbound invitation email delivery is currently unavailable and manual invitation links are not enabled.",
             },
         )
+
+    org_res = await db.execute(select(Organization.name).where(Organization.id == org_id))
+    org_name = org_res.scalar_one_or_none() or "Live Workspace"
 
     raw_token = generate_opaque_token(32)
     token_hash = hash_token_sha256(raw_token)
@@ -969,9 +982,86 @@ async def invite_member(
         raise
     await db.refresh(invitation)
 
+    role_labels = {
+        "owner": "Organization Owner",
+        "admin": "Administrator",
+        "manager": "Manager",
+        "lead": "Team Lead",
+        "member": "Member",
+        "viewer": "Viewer",
+    }
+    role_label = role_labels.get(invite_role, invite_role.title())
+    inviter_name = (current_user.display_name or current_user.full_name or current_user.email).strip()
+
+    if can_send_email:
+        invite_url = f"{frontend_base.rstrip('/')}/auth/accept-invitation?token={quote(raw_token, safe='')}"
+        rendered = render_invitation_email(
+            organization_name=org_name,
+            inviter_name=inviter_name,
+            role_label=role_label,
+            invite_url=invite_url,
+            expires_days=7,
+            project_name=project_name,
+            note=payload.note.strip()[:500] if payload.note and payload.note.strip() else None,
+        )
+        send_res = await email_service.send_email(
+            to_email=email_clean,
+            subject=rendered.subject,
+            html_content=rendered.html_content,
+            text_content=rendered.text_content,
+            tags=["org_invitation"],
+            event_tag="org_invitation",
+        )
+        if send_res.accepted:
+            resp: Dict[str, Any] = {
+                "success": True,
+                "delivery_mode": "email",
+                "email_accepted": True,
+                "provider_message_id": send_res.provider_message_id,
+                "message": f"Invitation created and sent to {email_clean}.",
+                "invitation_id": invitation.id,
+                "expires_at": expires_at.isoformat(),
+                "email": email_clean,
+                "role": invite_role,
+            }
+            if manual_links_enabled:
+                resp["manual_invite_token"] = raw_token
+                resp["manual_invite_link"] = f"/auth/accept-invitation?token={raw_token}"
+            return resp
+
+        if manual_links_enabled:
+            return {
+                "success": True,
+                "delivery_mode": "manual_link_fallback",
+                "email_accepted": False,
+                "delivery_state": send_res.delivery_state,
+                "error_code": send_res.error_code,
+                "message": "Invitation created, but email delivery failed. Use the manual link below or resend later.",
+                "invitation_id": invitation.id,
+                "manual_invite_token": raw_token,
+                "manual_invite_link": f"/auth/accept-invitation?token={raw_token}",
+                "expires_at": expires_at.isoformat(),
+                "email": email_clean,
+                "role": invite_role,
+            }
+
+        return {
+            "success": True,
+            "delivery_mode": "delivery_failed",
+            "email_accepted": False,
+            "delivery_state": send_res.delivery_state,
+            "error_code": send_res.error_code,
+            "message": "Invitation record was created, but email delivery failed. Use Resend from Pending Invitations to retry without duplicating the invitation.",
+            "invitation_id": invitation.id,
+            "expires_at": expires_at.isoformat(),
+            "email": email_clean,
+            "role": invite_role,
+        }
+
     return {
         "success": True,
         "delivery_mode": "manual_link",
+        "email_accepted": False,
         "message": "Invitation created for manual sharing. Outbound email delivery is not configured.",
         "invitation_id": invitation.id,
         "manual_invite_token": raw_token,
@@ -1197,6 +1287,155 @@ async def revoke_invitation(
     )
     await db.commit()
     return {"success": True, "invitation_id": inv.id, "status": "revoked"}
+
+
+@router.post("/invitations/{invitation_id}/resend")
+async def resend_org_invitation(
+    invitation_id: str,
+    current_user: User = Depends(require_roles(["owner", "admin"])),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Rotate token hash & expiration on an existing pending organization invitation
+    and resend the invitation email via Brevo without creating duplicate invitation rows.
+    """
+    org_id, caller_role = await _verify_caller_org_admin_or_owner(current_user, db)
+    res = await db.execute(
+        select(UserInvitation).where(
+            UserInvitation.id == invitation_id,
+            UserInvitation.organization_id == org_id,
+        )
+    )
+    inv = res.scalars().first()
+    if not inv:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Invitation not found in this organization.",
+        )
+
+    if (inv.status or "").strip().lower() != "pending" or inv.revoked_at is not None or inv.accepted_at is not None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Cannot resend invitation with status '{inv.status}'.",
+        )
+
+    invite_role = normalize_org_role(inv.role)
+    if invite_role == "owner" and caller_role != "owner":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only workspace owners can resend invitations with the Owner role.",
+        )
+
+    brevo_cfg = validate_brevo_config()
+    frontend_base = settings.resolve_frontend_base_url()
+    manual_links_enabled = bool(getattr(settings, "MANUAL_INVITATION_LINKS_ENABLED", False))
+    if not (brevo_cfg.valid and frontend_base) and not manual_links_enabled:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={
+                "code": brevo_cfg.error_code or "email_delivery_unavailable",
+                "message": "Outbound invitation email delivery is currently unavailable.",
+            },
+        )
+
+    org_res = await db.execute(select(Organization.name).where(Organization.id == org_id))
+    org_name = org_res.scalar_one_or_none() or "Live Workspace"
+    project_name: Optional[str] = None
+    if inv.project_id:
+        p_res = await db.execute(
+            select(Project.name).where(
+                Project.id == inv.project_id,
+                Project.organization_id == org_id,
+            )
+        )
+        project_name = p_res.scalar_one_or_none()
+
+    now = datetime.now(timezone.utc)
+    raw_token = generate_opaque_token(32)
+    inv.token = None
+    inv.token_hash = hash_token_sha256(raw_token)
+    inv.expires_at = now + timedelta(days=7)
+    db.add(
+        AuditLog(
+            id=f"aud_{uuid.uuid4().hex[:8]}",
+            organization_id=org_id,
+            actor_id=current_user.id,
+            action="invitation_resent",
+            details=f"Resent invitation {inv.id} for {inv.email}",
+            created_at=now,
+        )
+    )
+    await db.commit()
+
+    if brevo_cfg.valid and frontend_base:
+        role_labels = {
+            "owner": "Organization Owner",
+            "admin": "Administrator",
+            "manager": "Manager",
+            "lead": "Team Lead",
+            "member": "Member",
+            "viewer": "Viewer",
+        }
+        role_label = role_labels.get(invite_role, invite_role.title())
+        inviter_name = (current_user.display_name or current_user.full_name or current_user.email).strip()
+        invite_url = f"{frontend_base.rstrip('/')}/auth/accept-invitation?token={quote(raw_token, safe='')}"
+        rendered = render_invitation_email(
+            organization_name=org_name,
+            inviter_name=inviter_name,
+            role_label=role_label,
+            invite_url=invite_url,
+            expires_days=7,
+            project_name=project_name,
+            note=html.unescape(inv.note) if inv.note else None,
+        )
+        send_res = await email_service.send_email(
+            to_email=inv.email,
+            subject=rendered.subject,
+            html_content=rendered.html_content,
+            text_content=rendered.text_content,
+            tags=["org_invitation_resend"],
+            event_tag="org_invitation_resend",
+        )
+        if not send_res.accepted:
+            http_status = (
+                status.HTTP_429_TOO_MANY_REQUESTS
+                if send_res.error_code == "email_rate_limited"
+                else status.HTTP_503_SERVICE_UNAVAILABLE
+            )
+            raise HTTPException(
+                status_code=http_status,
+                detail={
+                    "code": send_res.error_code or "email_delivery_failed",
+                    "message": "Invitation could not be delivered via email right now. No duplicate invitation was created.",
+                    "invitation_id": inv.id,
+                },
+            )
+        resp: Dict[str, Any] = {
+            "success": True,
+            "delivery_mode": "email",
+            "email_accepted": True,
+            "provider_message_id": send_res.provider_message_id,
+            "invitation_id": inv.id,
+            "email": inv.email,
+            "expires_at": inv.expires_at.isoformat(),
+            "message": f"Invitation resent to {inv.email}.",
+        }
+        if manual_links_enabled:
+            resp["manual_invite_token"] = raw_token
+            resp["manual_invite_link"] = f"/auth/accept-invitation?token={raw_token}"
+        return resp
+
+    return {
+        "success": True,
+        "delivery_mode": "manual_link",
+        "email_accepted": False,
+        "invitation_id": inv.id,
+        "email": inv.email,
+        "manual_invite_token": raw_token,
+        "manual_invite_link": f"/auth/accept-invitation?token={raw_token}",
+        "expires_at": inv.expires_at.isoformat(),
+        "message": "Invitation token refreshed for manual sharing.",
+    }
 
 
 async def get_organization_team_members(

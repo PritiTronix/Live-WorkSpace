@@ -40,6 +40,11 @@ from backend.app.services.project_auth import (
     is_restricted_project,
 )
 from backend.app.routes.notifications import create_in_app_notifications, broadcast_notification_events
+from backend.app.services.notification_emails import (
+    EmailRecipient,
+    dispatch_assignment_emails,
+    resolve_authorized_email_recipients,
+)
 from backend.app.services.metrics import get_my_tasks_stats
 from backend.app.schemas import TicketRead
 from backend.app.routes.tasks_schemas import (
@@ -723,13 +728,14 @@ async def create_task(
             db.add(tick_act)
 
     assign_ws_events = []
+    assign_email_recipients: List[EmailRecipient] = []
+    actor_name = _get_actor_display_name(current_user)
     if assignee_id and assignee_id != current_user.id:
         can_notify_assignee = True
         if project and is_restricted_project(project):
             authorized_ids = await get_restricted_project_authorized_user_ids(db, project)
             can_notify_assignee = assignee_id in authorized_ids
         if can_notify_assignee:
-            actor_name = _get_actor_display_name(current_user)
             assign_ws_events = create_in_app_notifications(
                 db,
                 organization_id=current_user.organization_id,
@@ -742,10 +748,36 @@ async def create_task(
                 target_type="task",
                 target_route=f"/workspace/tasks?task_id={new_task.id}",
             )
+            assign_email_recipients = await resolve_authorized_email_recipients(
+                db,
+                organization_id=current_user.organization_id,
+                recipient_ids=[assignee_id],
+                event_key="task_assigned",
+                notif_type="task_assigned",
+                project=project,
+                exclude_user_id=current_user.id,
+            )
 
     await db.commit()
     if assign_ws_events:
         await broadcast_notification_events(assign_ws_events)
+    if assign_email_recipients:
+        await dispatch_assignment_emails(
+            assign_email_recipients,
+            entity_type="task",
+            item_number=new_task.task_number,
+            title=new_task.title,
+            project_name=project.name if project else "Workspace",
+            actor_name=actor_name,
+            event_heading="New Task Assigned to You",
+            summary_text=f"{actor_name} assigned task {new_task.task_number} ({new_task.title}) to you.",
+            target_route=f"/workspace/tasks?task_id={new_task.id}",
+            action_label="Open Task",
+            priority_or_severity=new_task.priority,
+            ack_required=False,
+            due_label=new_task.due_date.isoformat() if new_task.due_date else None,
+            event_tag="task_assigned",
+        )
 
     # Re-fetch with relationships loaded
     res = await db.execute(
@@ -1012,6 +1044,8 @@ async def update_task(
             _log_field_activity("field_updated", "reporter_id", old_reporter_id, target_assigner)
 
     reassign_ws_events = []
+    reassign_email_recipients: List[EmailRecipient] = []
+    reassign_actor_name = _get_actor_display_name(current_user)
     if bool(provided_fields & {"assignee_id", "assigned_to_id"}):
         target_assignee = payload.assignee_id or payload.assigned_to_id
         new_assignee_user = None
@@ -1084,11 +1118,37 @@ async def update_task(
                         target_type="task",
                         target_route=f"/workspace/tasks?task_id={t.id}",
                     )
+                    reassign_email_recipients = await resolve_authorized_email_recipients(
+                        db,
+                        organization_id=current_user.organization_id,
+                        recipient_ids=[target_assignee],
+                        event_key="task_assigned",
+                        notif_type="task_assigned",
+                        project=effective_project,
+                        exclude_user_id=current_user.id,
+                    )
 
     t.updated_at = now
     await db.commit()
     if reassign_ws_events:
         await broadcast_notification_events(reassign_ws_events)
+    if reassign_email_recipients:
+        await dispatch_assignment_emails(
+            reassign_email_recipients,
+            entity_type="task",
+            item_number=t.task_number,
+            title=t.title,
+            project_name=effective_project.name if effective_project else "Workspace",
+            actor_name=reassign_actor_name,
+            event_heading="Task Assigned to You",
+            summary_text=f"{reassign_actor_name} assigned task {t.task_number} ({t.title}) to you.",
+            target_route=f"/workspace/tasks?task_id={t.id}",
+            action_label="Open Task",
+            priority_or_severity=t.priority,
+            ack_required=False,
+            due_label=t.due_date.isoformat() if t.due_date else None,
+            event_tag="task_assigned",
+        )
 
     # Re-fetch with relationships loaded
     refetch = await db.execute(

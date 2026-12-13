@@ -63,6 +63,7 @@ class CSRFMiddleware(BaseHTTPMiddleware):
             f"{api_prefix}/auth/forgot-password",
             f"{api_prefix}/auth/reset-password",
             f"{api_prefix}/auth/verify-email",
+            f"{api_prefix}/auth/request-verification",
         }
         self.refresh_session_csrf_paths = {
             f"{api_prefix}/auth/refresh-token",

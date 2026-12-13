@@ -5,7 +5,7 @@ from typing import List, Optional, Dict, Any
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from sqlalchemy import select, or_, and_, desc, func, delete, case
+from sqlalchemy import select, or_, and_, desc, func, delete, case, exists
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import selectinload, joinedload, noload
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -37,6 +37,7 @@ from backend.app.services.sla import (
 )
 from backend.app.models import (
     AuditLog,
+    Membership,
     Project,
     ProjectMember,
     ProjectInvitation,
@@ -1442,11 +1443,30 @@ async def add_project_member(
         )
 
     target_user = None
+    active_org_mem_clause = exists(
+        select(Membership.id).where(
+            Membership.user_id == User.id,
+            Membership.organization_id == current_user.organization_id,
+            Membership.status == "active",
+        )
+    )
     if member_in.user_id:
         u_res = await db.execute(
             select(User).where(
                 User.id == member_in.user_id,
-                User.organization_id == current_user.organization_id
+                User.is_active.is_(True),
+                or_(
+                    active_org_mem_clause,
+                    and_(
+                        User.organization_id == current_user.organization_id,
+                        ~exists(
+                            select(Membership.id).where(
+                                Membership.user_id == User.id,
+                                Membership.organization_id == current_user.organization_id,
+                            )
+                        ),
+                    ),
+                ),
             )
         )
         target_user = u_res.scalars().first()
@@ -1457,7 +1477,19 @@ async def add_project_member(
         u_res = await db.execute(
             select(User).where(
                 func.lower(User.email) == email_clean,
-                User.organization_id == current_user.organization_id
+                User.is_active.is_(True),
+                or_(
+                    active_org_mem_clause,
+                    and_(
+                        User.organization_id == current_user.organization_id,
+                        ~exists(
+                            select(Membership.id).where(
+                                Membership.user_id == User.id,
+                                Membership.organization_id == current_user.organization_id,
+                            )
+                        ),
+                    ),
+                ),
             )
         )
         matched_users = u_res.scalars().all()
@@ -1520,6 +1552,18 @@ async def add_project_member(
 
     elif member_in.email:
         email_clean = normalize_email_for_lookup(str(member_in.email))
+        dup_proj_inv = await db.execute(
+            select(ProjectInvitation).where(
+                ProjectInvitation.project_id == project_id,
+                func.lower(ProjectInvitation.email) == email_clean,
+                ProjectInvitation.status == "pending",
+            )
+        )
+        if dup_proj_inv.scalars().first():
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="A pending project invitation for this email already exists.",
+            )
         inv = ProjectInvitation(
             project_id=project_id,
             email=email_clean,
@@ -1664,7 +1708,10 @@ async def resend_invitation(
     current_user: User = Depends(get_current_active_user),
     db: AsyncSession = Depends(get_db)
 ):
-    """Resend a pending invitation. Enforces project lead / org admin RBAC."""
+    """
+    Standalone project invitations do not yet have tokenized email acceptance links.
+    Report this unsupported workflow honestly rather than simulating email delivery.
+    """
     project = await get_accessible_project_or_404(db, project_id, current_user)
     if not await has_project_role_or_org_role(
         db,
@@ -1688,9 +1735,13 @@ async def resend_invitation(
     if not inv:
         raise HTTPException(status_code=404, detail="Invitation not found")
 
-    inv.created_at = datetime.now(timezone.utc)
-    await db.commit()
-    return {"success": True, "message": f"Invitation resent to {inv.email}", "id": invitation_id}
+    raise HTTPException(
+        status_code=status.HTTP_501_NOT_IMPLEMENTED,
+        detail={
+            "code": "unsupported_project_invitation_workflow",
+            "message": "Standalone project invitation email delivery is not supported because project invitations do not have tokenized acceptance links. Invite external users via Workspace Member Invitations with project access allocation instead.",
+        },
+    )
 
 
 @router.delete("/{project_id}/invitations/{invitation_id}")

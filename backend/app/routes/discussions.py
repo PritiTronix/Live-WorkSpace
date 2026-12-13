@@ -20,6 +20,10 @@ from backend.app.services.membership_auth import (
     load_user_memberships,
     normalize_org_role,
 )
+from backend.app.services.notification_emails import (
+    dispatch_generic_notification_emails,
+    resolve_authorized_email_recipients,
+)
 from backend.app.services.project_auth import (
     accessible_project_filter as central_accessible_project_filter,
     broadcast_project_ws,
@@ -710,6 +714,7 @@ async def create_discussion(
     mentioned_users = _find_mentioned_users(f"{title_clean}\n{content_clean}", authorized_users)
     mentioned_ids = {u.id for u in mentioned_users if u.id != current_user.id}
 
+    mention_email_recs = []
     if mentioned_users:
         ws_notif_events.extend(
             await _create_dedup_discussion_notifications(
@@ -722,6 +727,15 @@ async def create_discussion(
                 actor_id=current_user.id,
                 discussion_id=new_disc.id,
             )
+        )
+        mention_email_recs = await resolve_authorized_email_recipients(
+            db,
+            organization_id=org_id,
+            recipient_ids=[u.id for u in mentioned_users],
+            event_key="mention_discussion",
+            notif_type="discussion_mention",
+            project=target_project,
+            exclude_user_id=current_user.id,
         )
 
     if disc_in.send_notification is not False:
@@ -761,6 +775,20 @@ async def create_discussion(
         },
     )
     await broadcast_notification_events(ws_notif_events)
+    if mention_email_recs:
+        actor_label = current_user.display_name or current_user.full_name or current_user.email
+        await dispatch_generic_notification_emails(
+            mention_email_recs,
+            subject=f"Mentioned in Discussion: {title_clean}",
+            heading=f"You were mentioned in {title_clean}",
+            summary_text=f"{actor_label} mentioned you in a discussion: {content_clean[:200]}",
+            target_route=f"/workspace/discussions/{new_disc.id}",
+            action_label="Open Discussion",
+            details=[("Discussion", title_clean), ("Author", actor_label)],
+            badge_text="Mention",
+            badge_tone="primary",
+            event_tag="discussion_mention",
+        )
 
     disc = await _get_authorized_discussion(new_disc.id, current_user, db, with_details=True)
     serialized = await _serialize_discussions([disc], current_user, db)
@@ -1048,6 +1076,7 @@ async def add_comment_to_discussion(
     ws_notif_events: List[Tuple[str, dict]] = []
     actor_name = current_user.display_name or current_user.full_name
 
+    reply_mention_email_recs = []
     if mentioned_users:
         ws_notif_events.extend(
             await _create_dedup_discussion_notifications(
@@ -1061,6 +1090,15 @@ async def add_comment_to_discussion(
                 discussion_id=disc.id,
                 allow_reopen_existing=True,
             )
+        )
+        reply_mention_email_recs = await resolve_authorized_email_recipients(
+            db,
+            organization_id=org_id,
+            recipient_ids=[u.id for u in mentioned_users],
+            event_key="mention_discussion",
+            notif_type="discussion_mention",
+            project=disc.project,
+            exclude_user_id=current_user.id,
         )
 
     if participant_recipients:
@@ -1093,6 +1131,19 @@ async def add_comment_to_discussion(
         },
     )
     await broadcast_notification_events(ws_notif_events)
+    if reply_mention_email_recs:
+        await dispatch_generic_notification_emails(
+            reply_mention_email_recs,
+            subject=f"Mentioned in Reply: {disc.title}",
+            heading=f"You were mentioned on {disc.title}",
+            summary_text=f"{actor_name} mentioned you in a reply: {content_clean[:200]}",
+            target_route=f"/workspace/discussions/{disc.id}",
+            action_label="View Reply",
+            details=[("Discussion", disc.title), ("By", actor_name)],
+            badge_text="Mention",
+            badge_tone="primary",
+            event_tag="discussion_mention",
+        )
 
     res = await db.execute(
         select(DiscussionComment)

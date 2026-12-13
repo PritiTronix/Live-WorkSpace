@@ -43,6 +43,21 @@ export const membersService = {
     return response.data;
   },
 
+  acceptInvitation: async (token) => {
+    const response = await apiClient.post('/users/invitations/accept', { token });
+    return response.data;
+  },
+
+  resendOrgInvitation: async (invitationId) => {
+    const response = await apiClient.post(`/users/invitations/${invitationId}/resend`);
+    return response.data;
+  },
+
+  revokeOrgInvitation: async (invitationId) => {
+    const response = await apiClient.post(`/users/invitations/${invitationId}/revoke`);
+    return response.data;
+  },
+
   updateMemberRole: async (userId, role) => {
     const response = await apiClient.patch(`/users/${userId}/role`, { role });
     return response.data;

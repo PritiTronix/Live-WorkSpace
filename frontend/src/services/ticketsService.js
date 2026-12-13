@@ -4,13 +4,9 @@ import {
   buildWebSocketUrl,
   notifyWorkspaceAccessRevoked,
   refreshAuthSessionForWebSocket,
-  safeCloseWebSocket,
   resolveApiUrl,
 } from './api';
-import {
-  isWsWorkspaceRevocationClose,
-  shouldAttemptWsAuthRefresh,
-} from '../utils/authCookieHelpers';
+import { subscribeToManagedWebSocket } from '../utils/wsConnectionManager';
 
 /**
  * Tickets API Service
@@ -267,141 +263,24 @@ export const createTicketsWebSocket = (workspaceId, onEvent, onStatusChange) => 
   }
 
   const wsUrl = buildWebSocketUrl(`/api/v1/tickets/ws/${encodeURIComponent(resolvedWorkspaceId)}`);
-
-  let ws = null;
-  let retryTimer = null;
-  let isDisposed = false;
-  let authRefreshAttempted = false;
-
-  const clearExistingTimer = () => {
-    if (retryTimer) {
-      clearTimeout(retryTimer);
-      retryTimer = null;
-    }
-  };
-
-  const scheduleReconnect = () => {
-    if (isDisposed) return;
-    clearExistingTimer();
-    retryTimer = setTimeout(() => {
-      if (!isDisposed) {
-        connect();
-      }
-    }, 3000);
-  };
-
-  const connect = () => {
-    if (isDisposed) return;
-    clearExistingTimer();
-
-    // Close any prior socket instance cleanly before creating a new one
-    if (ws) {
-      const prevWs = ws;
-      ws = null;
-      safeCloseWebSocket(prevWs);
-    }
-
-    try {
-      ws = new WebSocket(wsUrl);
-
-      ws.onopen = () => {
-        if (isDisposed) {
-          safeCloseWebSocket(ws);
-          ws = null;
-          return;
-        }
-        authRefreshAttempted = false;
-        if (typeof onStatusChange === 'function') onStatusChange(true);
-      };
-
-      ws.onmessage = (event) => {
-        if (isDisposed) return;
-        try {
-          const payload = JSON.parse(event.data);
-          if (payload?.event === 'workspace_access_revoked') {
-            isDisposed = true;
-            clearExistingTimer();
-            if (typeof onStatusChange === 'function') onStatusChange(false);
-            safeCloseWebSocket(ws);
-            ws = null;
-            notifyWorkspaceAccessRevoked({
-              code: payload?.data?.code || 'membership_suspended',
-              message: 'Your workspace access has been suspended or revoked.',
-            });
-            return;
-          }
-          if (onEvent) onEvent(payload);
-        } catch (e) {
-          console.error('Error parsing WS message:', e);
-        }
-      };
-
-      ws.onclose = (event) => {
-        if (isDisposed) return;
-        if (typeof onStatusChange === 'function') onStatusChange(false);
-        if (shouldAttemptWsAuthRefresh(event, authRefreshAttempted)) {
-          authRefreshAttempted = true;
-          refreshAuthSessionForWebSocket().then((ok) => {
-            if (!isDisposed && ok) {
-              scheduleReconnect();
-            } else {
-              cleanup();
-            }
-          });
-          return;
-        }
-        // Do not reconnect on normal closure (1000) or authentication / policy violation (1008)
-        if (event && (event.code === 1000 || event.code === 1008 || event.code === 1003)) {
-          cleanup();
-          if (isWsWorkspaceRevocationClose(event)) {
-            notifyWorkspaceAccessRevoked({
-              code: event.reason,
-              message: 'Your workspace access has been suspended or revoked.',
-            });
-          }
-          return;
-        }
-        scheduleReconnect();
-      };
-
-      ws.onerror = (err) => {
-        if (isDisposed) return;
-        if (typeof onStatusChange === 'function') onStatusChange(false);
-        // Note: onclose will fire following onerror to handle single reconnect
-      };
-    } catch (err) {
-      if (isDisposed) return;
-      if (typeof onStatusChange === 'function') onStatusChange(false);
-      scheduleReconnect();
-    }
-  };
-
-  const handleRevoked = () => {
-    cleanup();
-  };
-  if (typeof window !== 'undefined') {
-    window.addEventListener('workspace-access-revoked', handleRevoked);
-  }
-
-  connect();
-
-  function cleanup() {
-    isDisposed = true;
-    clearExistingTimer();
-    if (typeof window !== 'undefined') {
-      window.removeEventListener('workspace-access-revoked', handleRevoked);
-    }
-    if (typeof onStatusChange === 'function') onStatusChange(false);
-    if (ws) {
-      const closingWs = ws;
-      ws = null;
-      safeCloseWebSocket(closingWs);
-    }
-  }
-
-  // Provide both functional cleanup and .close() compatibility
-  cleanup.close = cleanup;
-  return cleanup;
+  return subscribeToManagedWebSocket({
+    channelKey: `tickets:${wsUrl}:${resolvedWorkspaceId}`,
+    url: wsUrl,
+    isSessionActive: () => {
+      const currentUser = authService.getCurrentUserSync();
+      return Boolean(currentUser?.id && getAuthenticatedWorkspaceId(workspaceId) === resolvedWorkspaceId);
+    },
+    maxRetries: 5,
+    baseDelayMs: 1000,
+    maxDelayMs: 30000,
+    jitterRatio: 0.25,
+    statusMap: { connected: true, reconnecting: false, offline: false },
+    returnMode: 'function',
+    onMessage: onEvent,
+    onStatusChange,
+    refreshAuth: refreshAuthSessionForWebSocket,
+    onRevoked: notifyWorkspaceAccessRevoked,
+  });
 };
 
 export const connectTicketsWebSocket = createTicketsWebSocket;

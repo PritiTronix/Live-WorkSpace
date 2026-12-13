@@ -14,6 +14,15 @@ class Settings(BaseSettings):
     PORT: int = 8000
     API_V1_PREFIX: str = "/api/v1"
     PUBLIC_API_BASE_URL: Optional[str] = None
+    FRONTEND_BASE_URL: Optional[str] = None
+
+    # Brevo Transactional Email
+    BREVO_API_KEY: Optional[str] = None
+    BREVO_SENDER_EMAIL: Optional[str] = None
+    BREVO_SENDER_NAME: str = "Live Workspace"
+    BREVO_API_BASE_URL: Optional[str] = "https://api.brevo.com/v3"
+    BREVO_TIMEOUT_SECONDS: float = 10.0
+    BREVO_MAX_RETRIES: int = 1
 
     # Security
     SECRET_KEY: str = "default_secret_key_change_in_production"
@@ -92,13 +101,37 @@ class Settings(BaseSettings):
     ]
     TRUSTED_PROXY_IPS: List[str] = []
 
-    @field_validator("PUBLIC_API_BASE_URL", mode="before")
+    @field_validator("PUBLIC_API_BASE_URL", "FRONTEND_BASE_URL", "BREVO_API_BASE_URL", mode="before")
     @classmethod
     def assemble_public_api_base_url(cls, v: Optional[str]) -> Optional[str]:
         if not v:
             return None
-        cleaned = v.strip().rstrip("/")
+        cleaned = str(v).strip().strip('"').strip("'").rstrip("/")
         return cleaned if cleaned else None
+
+    @field_validator("BREVO_API_KEY", "BREVO_SENDER_EMAIL", mode="before")
+    @classmethod
+    def strip_optional_brevo_str(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return None
+        cleaned = str(v).strip()
+        if (cleaned.startswith('"') and cleaned.endswith('"')) or (
+            cleaned.startswith("'") and cleaned.endswith("'")
+        ):
+            cleaned = cleaned[1:-1].strip()
+        return cleaned if cleaned else None
+
+    @field_validator("BREVO_SENDER_NAME", mode="before")
+    @classmethod
+    def strip_brevo_sender_name(cls, v: Optional[str]) -> str:
+        if v is None:
+            return "Live Workspace"
+        cleaned = str(v).strip()
+        if (cleaned.startswith('"') and cleaned.endswith('"')) or (
+            cleaned.startswith("'") and cleaned.endswith("'")
+        ):
+            cleaned = cleaned[1:-1].strip()
+        return cleaned if cleaned else "Live Workspace"
 
     @field_validator("BACKEND_CORS_ORIGINS", "ATTACHMENT_ALLOWED_EXTENSIONS", "TRUSTED_PROXY_IPS", mode="before")
     @classmethod
@@ -231,6 +264,35 @@ class Settings(BaseSettings):
         if self.SLA_MONITOR_LOCK_TIMEOUT_SECONDS <= 0:
             self.SLA_MONITOR_LOCK_TIMEOUT_SECONDS = 5.0
 
+        if not self.BREVO_API_BASE_URL:
+            self.BREVO_API_BASE_URL = "https://api.brevo.com/v3"
+        elif not (
+            self.BREVO_API_BASE_URL.startswith("https://")
+            or self.BREVO_API_BASE_URL.startswith("http://")
+        ):
+            raise ValueError("BREVO_API_BASE_URL must use http:// or https://.")
+
+        if self.FRONTEND_BASE_URL and not (
+            self.FRONTEND_BASE_URL.startswith("https://")
+            or self.FRONTEND_BASE_URL.startswith("http://")
+        ):
+            raise ValueError("FRONTEND_BASE_URL must use http:// or https://.")
+
+        if self.BREVO_TIMEOUT_SECONDS <= 0:
+            self.BREVO_TIMEOUT_SECONDS = 10.0
+        elif self.BREVO_TIMEOUT_SECONDS > 30.0:
+            self.BREVO_TIMEOUT_SECONDS = 30.0
+
+        if self.BREVO_MAX_RETRIES < 0:
+            self.BREVO_MAX_RETRIES = 0
+        elif self.BREVO_MAX_RETRIES > 2:
+            self.BREVO_MAX_RETRIES = 2
+
+        if self.is_production and not self.REQUIRE_EMAIL_VERIFICATION:
+            raise ValueError(
+                "REQUIRE_EMAIL_VERIFICATION cannot be disabled in production."
+            )
+
         samesite_clean = (self.AUTH_COOKIE_SAMESITE or "lax").strip().lower()
         if samesite_clean not in ("lax", "strict", "none"):
             raise ValueError("AUTH_COOKIE_SAMESITE must be one of 'lax', 'strict', or 'none'.")
@@ -269,6 +331,47 @@ class Settings(BaseSettings):
                         f"strong non-default value of at least 32 characters."
                     )
         return self
+
+    def resolve_frontend_base_url(self) -> Optional[str]:
+        """
+        Resolve trusted frontend application base URL strictly from configuration
+        (FRONTEND_BASE_URL or BACKEND_CORS_ORIGINS), never from untrusted request headers.
+        """
+        if self.FRONTEND_BASE_URL:
+            cleaned = self.FRONTEND_BASE_URL.strip().rstrip("/")
+            if cleaned.startswith(("https://", "http://")):
+                return cleaned
+
+        candidates = [
+            str(origin).strip().rstrip("/")
+            for origin in (self.BACKEND_CORS_ORIGINS or [])
+            if origin and str(origin).strip() != "*"
+        ]
+        valid_http = [c for c in candidates if c.startswith(("https://", "http://"))]
+
+        if self.is_explicit_dev_or_test:
+            for preferred_port in (":5173", ":3000"):
+                for c in valid_http:
+                    if c.endswith(preferred_port):
+                        return c
+            if valid_http:
+                return valid_http[0]
+            return "http://localhost:5173"
+
+        # In production, prefer explicit non-localhost https/http origin if FRONTEND_BASE_URL wasn't set
+        non_local = [
+            c
+            for c in valid_http
+            if "localhost" not in c.lower() and "127.0.0.1" not in c.lower()
+        ]
+        if len(non_local) == 1:
+            return non_local[0]
+        if non_local:
+            https_non_local = [c for c in non_local if c.startswith("https://")]
+            if https_non_local:
+                return https_non_local[0]
+            return non_local[0]
+        return None
 
     model_config = SettingsConfigDict(
         env_file=(".env", "backend/.env", "../.env", "../../.env"),

@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
-import { Link, useNavigate, useLocation } from 'react-router-dom';
-import { Lock, Mail, Eye, EyeOff, AlertCircle, ArrowRight, Zap, Ticket, Users, ShieldCheck, BarChart3 } from 'lucide-react';
+import { Link, useNavigate, useLocation, useSearchParams } from 'react-router-dom';
+import { Lock, Mail, Eye, EyeOff, AlertCircle, CheckCircle2, ArrowRight, Zap, Ticket, Users, ShieldCheck, BarChart3 } from 'lucide-react';
 import { authService, getApiErrorMessage } from '../../../services/api';
 import { useAuth } from '../../../context/AuthContext';
 import { useToast } from '../../../context/ToastContext';
@@ -23,8 +23,12 @@ import { normalizeEmail, validateEmail } from '../../../utils/emailValidation';
 export const LoginPage = () => {
   const navigate = useNavigate();
   const location = useLocation();
+  const [searchParams] = useSearchParams();
   const { refreshUser } = useAuth();
   const toast = useToast();
+  const rawRedirect = searchParams.get('redirect') || '';
+  const safeRedirect = rawRedirect.startsWith('/') && !rawRedirect.startsWith('//') ? rawRedirect : null;
+  const infoMessage = location.state?.message || '';
 
   // Form states - starting strictly EMPTY with no demo or prefilled values
   const [email, setEmail] = useState('');
@@ -75,7 +79,9 @@ export const LoginPage = () => {
       });
       const refreshedUser = await refreshUser({ force: true });
       toast.success('Signed in successfully.');
-      if (refreshedUser && !refreshedUser.organization_required) {
+      if (safeRedirect) {
+        navigate(safeRedirect, { replace: true });
+      } else if (refreshedUser && !refreshedUser.organization_required) {
         const destination = location.state?.from?.pathname || '/workspace/dashboard';
         navigate(destination, { replace: true });
       } else {
@@ -272,6 +278,17 @@ export const LoginPage = () => {
                 {AUTH_TEXT.loginSubtitle}
               </p>
             </div>
+
+            {/* Info / Registration Success Banner */}
+            {infoMessage && !errorMessage && (
+              <div
+                role="status"
+                className="mb-4 p-3 rounded-xl bg-emerald-50 border border-emerald-200 flex items-start gap-2.5 text-emerald-800 animate-in fade-in"
+              >
+                <CheckCircle2 className="w-4 h-4 text-emerald-600 flex-shrink-0 mt-0.5" aria-hidden="true" />
+                <span className="font-body text-xs sm:text-sm leading-tight">{infoMessage}</span>
+              </div>
+            )}
 
             {/* Error Banner */}
             {errorMessage && (

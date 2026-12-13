@@ -1,4 +1,6 @@
 import React, { useState, useEffect, useRef } from 'react';
+
+const EMPTY_PROJECTS = Object.freeze([]);
 import { createPortal } from 'react-dom';
 import { filesService } from '../../../services/filesService';
 import { projectsService } from '../../../services/projectsService';
@@ -14,13 +16,17 @@ export const FileUploadModal = ({
   isOpen,
   onClose,
   onFileUploaded,
-  projects = [],
+  projects = EMPTY_PROJECTS,
   defaultProjectId = '',
   lockProject = false,
   initialMode = 'upload', // 'upload' | 'link'
 }) => {
   const triggerRef = useRef(null);
   const modalRef = useRef(null);
+  const wasOpenRef = useRef(false);
+  const loadedProjectsForOpenRef = useRef(false);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
 
   const [mode, setMode] = useState(initialMode);
   const [queue, setQueue] = useState([]);
@@ -39,37 +45,57 @@ export const FileUploadModal = ({
   const [error, setError] = useState(null);
   const [loadedProjects, setLoadedProjects] = useState([]);
 
+  const hasProvidedProjects = Array.isArray(projects) && projects.length > 0;
+
   useEffect(() => {
-    if (isOpen) {
-      setMode(initialMode || 'upload');
-      setSelectedProject(defaultProjectId || '');
-      setError(null);
-      if (projects && projects.length > 0) {
-        setLoadedProjects(projects);
-      } else {
-        projectsService
-          .getProjects()
-          .then((data) => {
-            const list = Array.isArray(data) ? data : data?.items || [];
-            setLoadedProjects(list);
-          })
-          .catch(() => {
-            setLoadedProjects([]);
-          });
+    if (!isOpen) {
+      if (!wasOpenRef.current) {
+        return undefined;
       }
-    } else {
+      wasOpenRef.current = false;
+      loadedProjectsForOpenRef.current = false;
       setQueue([]);
       setRelatedTicket('');
       setFileTypeOverride('auto');
       setIsPinned(false);
+      setIsDraggingOver(false);
       setLinkTitle('');
       setLinkUrl('');
       setLinkType('document');
       setError(null);
+      return undefined;
     }
-  }, [isOpen, projects, defaultProjectId, initialMode]);
 
-  const effectiveProjects = projects && projects.length > 0 ? projects : loadedProjects;
+    let cancelled = false;
+    if (!wasOpenRef.current) {
+      wasOpenRef.current = true;
+      setMode(initialMode || 'upload');
+      setSelectedProject(defaultProjectId || '');
+      setError(null);
+    }
+
+    if (!hasProvidedProjects && !loadedProjectsForOpenRef.current) {
+      loadedProjectsForOpenRef.current = true;
+      projectsService
+        .getProjects()
+        .then((data) => {
+          if (cancelled) return;
+          const list = Array.isArray(data) ? data : data?.items || [];
+          setLoadedProjects(list);
+        })
+        .catch(() => {
+          if (!cancelled) {
+            setLoadedProjects([]);
+          }
+        });
+    }
+
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen, hasProvidedProjects, defaultProjectId, initialMode]);
+
+  const effectiveProjects = hasProvidedProjects ? projects : loadedProjects;
   const activeProjectId = lockProject ? defaultProjectId : selectedProject;
 
   useEffect(() => {
@@ -94,12 +120,12 @@ export const FileUploadModal = ({
     const handleKeyDown = (e) => {
       if (e.key === 'Escape' && !isUploading) {
         e.preventDefault();
-        onClose?.();
+        onCloseRef.current?.();
       }
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [isOpen, onClose, isUploading]);
+  }, [isOpen, isUploading]);
 
   if (!isOpen || typeof document === 'undefined') return null;
 

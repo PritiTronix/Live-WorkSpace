@@ -40,6 +40,12 @@ from backend.app.services.sla import (
     compute_ticket_sla_details,
     format_duration_compact,
 )
+from backend.app.services.notification_emails import (
+    EmailRecipient,
+    dispatch_sla_alert_emails,
+    org_allows_email_event,
+    user_allows_email_notification,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -364,8 +370,13 @@ async def evaluate_and_dispatch_sla_alerts(
     notif_config = _parse_json_dict(
         getattr(workspace_setting, "notification_config", None) if workspace_setting else None
     )
-    allow_warning = _org_allows_in_app_sla_alert(notif_config, "sla_approaching")
-    allow_breach = _org_allows_in_app_sla_alert(notif_config, "sla_breached")
+    allow_warning_in_app = _org_allows_in_app_sla_alert(notif_config, "sla_approaching")
+    allow_breach_in_app = _org_allows_in_app_sla_alert(notif_config, "sla_breached")
+    allow_warning_email = org_allows_email_event(notif_config, "sla_approaching")
+    allow_breach_email = org_allows_email_event(notif_config, "sla_breached")
+
+    allow_warning = allow_warning_in_app or allow_warning_email
+    allow_breach = allow_breach_in_app or allow_breach_email
     if not allow_warning and not allow_breach:
         return empty_res
 
@@ -445,6 +456,8 @@ async def evaluate_and_dispatch_sla_alerts(
             legacy_highest_rank[ms_legacy_key] = (rk, c_utc)
 
     ws_events: List[Tuple[str, dict]] = []
+    email_jobs: List[Dict[str, Any]] = []
+    claimed_any = False
     warnings_sent = 0
     urgent_sent = 0
     breaches_sent = 0
@@ -473,13 +486,20 @@ async def evaluate_and_dispatch_sla_alerts(
 
                 proj = await _resolve_ticket_project(db, ticket)
                 escalate_leadership = alert_level in ("urgent", "breach")
-                recipients = await _resolve_org_sla_recipients(
-                    db,
-                    organization_id,
-                    ticket,
-                    escalate_to_leadership=escalate_leadership,
-                    notif_type=notif_type,
-                    project=proj,
+                in_app_allowed_for_level = allow_breach_in_app if alert_level == "breach" else allow_warning_in_app
+                email_allowed_for_level = allow_breach_email if alert_level == "breach" else allow_warning_email
+
+                recipients = (
+                    await _resolve_org_sla_recipients(
+                        db,
+                        organization_id,
+                        ticket,
+                        escalate_to_leadership=escalate_leadership,
+                        notif_type=notif_type,
+                        project=proj,
+                    )
+                    if in_app_allowed_for_level
+                    else []
                 )
 
                 # Exclude recipients who already received this notification in cycle 1 (pre-025 upgrade)
@@ -491,7 +511,43 @@ async def evaluate_and_dispatch_sla_alerts(
                             continue
                     deduped_recipients.append(uid)
 
-                if not deduped_recipients:
+                email_recipients: List[EmailRecipient] = []
+                if email_allowed_for_level:
+                    from backend.app.services.notification_emails import resolve_authorized_email_recipients
+                    # Gather authorized leadership/assignee/lead candidate IDs cleanly
+                    raw_email_candidates: Set[str] = set()
+                    if ticket.assignee_id:
+                        raw_email_candidates.add(ticket.assignee_id)
+                    if proj and proj.lead_id:
+                        raw_email_candidates.add(proj.lead_id)
+                    if escalate_leadership:
+                        lead_mem_res = await db.execute(
+                            select(Membership.user_id, Membership.role).where(
+                                Membership.organization_id == organization_id,
+                                Membership.status == "active",
+                            )
+                        )
+                        for m_uid, m_role in lead_mem_res.all():
+                            if normalize_org_role(m_role) in ("owner", "admin"):
+                                raw_email_candidates.add(m_uid)
+                    email_event_key = "sla_breached" if alert_level == "breach" else "sla_approaching"
+                    resolved_email_recs = await resolve_authorized_email_recipients(
+                        db,
+                        organization_id=organization_id,
+                        recipient_ids=sorted(raw_email_candidates),
+                        event_key=email_event_key,
+                        notif_type=notif_type,
+                        project=proj,
+                        org_notif_config=notif_config,
+                    )
+                    for er in resolved_email_recs:
+                        if cycle_ver == 1:
+                            prev_ts = legacy_notified_users.get((ticket.id, er.user_id, milestone, alert_level))
+                            if prev_ts is not None and (cycle_start is None or prev_ts >= cycle_start):
+                                continue
+                        email_recipients.append(er)
+
+                if not deduped_recipients and not email_recipients:
                     continue
 
                 # Atomic event claim inside same DB transaction/savepoint
@@ -509,6 +565,7 @@ async def evaluate_and_dispatch_sla_alerts(
                     emitted_events.add((ticket.id, cycle_ver, milestone, alert_level))
                     continue
 
+                claimed_any = True
                 emitted_events.add((ticket.id, cycle_ver, milestone, alert_level))
                 highest_rank_by_ms[ms_key] = max(highest_rank_by_ms.get(ms_key, 0), lvl_rank)
 
@@ -561,38 +618,57 @@ async def evaluate_and_dispatch_sla_alerts(
                     )
                     warnings_sent += len(deduped_recipients)
 
-                if notification_hook is not None:
-                    notification_hook(db, deduped_recipients)
+                if deduped_recipients:
+                    if notification_hook is not None:
+                        notification_hook(db, deduped_recipients)
 
-                created_ws = create_in_app_notifications(
-                    db,
-                    organization_id=organization_id,
-                    recipient_ids=deduped_recipients,
-                    notif_type=notif_type,
-                    title=title,
-                    body=body,
-                    actor_id=None,
-                    target_id=ticket.id,
-                    target_type="ticket",
-                    target_route=f"/workspace/tickets/{ticket.id}",
-                    exclude_actor=False,
-                )
-                ws_events.extend(created_ws)
+                    created_ws = create_in_app_notifications(
+                        db,
+                        organization_id=organization_id,
+                        recipient_ids=deduped_recipients,
+                        notif_type=notif_type,
+                        title=title,
+                        body=body,
+                        actor_id=None,
+                        target_id=ticket.id,
+                        target_type="ticket",
+                        target_route=f"/workspace/tickets/{ticket.id}",
+                        exclude_actor=False,
+                    )
+                    ws_events.extend(created_ws)
 
-            if ws_events:
+                if email_recipients:
+                    email_jobs.append(
+                        {
+                            "recipients": email_recipients,
+                            "ticket_number": ticket.ticket_number,
+                            "ticket_title": ticket.title,
+                            "project_name": project_label,
+                            "milestone_label": ms_label,
+                            "alert_level": alert_level,
+                            "summary_text": body,
+                            "target_route": f"/workspace/tickets/{ticket.id}",
+                            "severity": ticket.severity,
+                        }
+                    )
+
+            if ws_events or claimed_any:
                 await db.flush()
     except Exception as exc:
         logger.warning("Transactional SLA alert dispatch failed (rolled back cleanly): %s", exc)
         return empty_res
 
-    if ws_events:
+    if ws_events or claimed_any:
         try:
             await db.commit()
         except Exception as exc:
             logger.warning("SLA alert commit failed (rolled back cleanly): %s", exc)
             await db.rollback()
             return empty_res
-        await broadcast_notification_events(ws_events)
+        if ws_events:
+            await broadcast_notification_events(ws_events)
+        if email_jobs:
+            await dispatch_sla_alert_emails(email_jobs)
 
     return {
         "warnings_sent": warnings_sent,

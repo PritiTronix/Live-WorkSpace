@@ -4,6 +4,7 @@ export { SignupPage } from './pages/SignupPage';
 export { ForgotPasswordPage } from './pages/ForgotPasswordPage';
 export { ResetPasswordPage } from './pages/ResetPasswordPage';
 export { VerifyEmailPage } from './pages/VerifyEmailPage';
+export { AcceptInvitationPage } from './pages/AcceptInvitationPage';
 export { JoinOrgPage } from './pages/JoinOrgPage';
 export { LogoutModal } from './components/LogoutModal';
 export { WelcomeModal } from './components/WelcomeModal';

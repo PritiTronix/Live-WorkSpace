@@ -38,6 +38,7 @@ import {
   ForgotPasswordPage,
   ResetPasswordPage,
   VerifyEmailPage,
+  AcceptInvitationPage,
 } from '../modules/auth';
 import {
   OnboardingChoicePage,
@@ -115,6 +116,7 @@ export const AppRoutes = () => {
         <Route path="register" element={<RegisterPage />} />
         <Route path="signup" element={<SignupPage />} />
         <Route path="verify-email" element={<VerifyEmailPage />} />
+        <Route path="accept-invitation" element={<AcceptInvitationPage />} />
         <Route path="forgot-password" element={<ForgotPasswordPage />} />
         <Route path="reset-password" element={<ResetPasswordPage />} />
         <Route path="join" element={<JoinOrgPage />} />
