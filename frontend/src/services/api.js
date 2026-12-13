@@ -33,6 +33,8 @@ const CSRF_EXEMPT_PATHS = [
   '/auth/reset-password',
   '/auth/verify-email',
   '/auth/request-verification',
+  '/auth/google/start',
+  '/auth/google/link/confirm',
 ];
 
 let lastRevocationDispatchAt = 0;
@@ -592,6 +594,36 @@ export const authService = {
   },
   requestVerification: async (email) => {
     const response = await apiClient.post('/auth/request-verification', { email });
+    return response.data;
+  },
+  getAuthProviders: async () => {
+    const response = await apiClient.get('/auth/providers');
+    return response.data;
+  },
+  startGoogleAuth: async ({ intent = 'login', redirect = null } = {}) => {
+    sessionConfirmedLoggedOutAt = 0;
+    const response = await apiClient.post('/auth/google/start', {
+      intent,
+      redirect,
+    });
+    return response.data;
+  },
+  startGoogleAccountLink: async () => {
+    const response = await apiClient.post('/auth/google/link/start');
+    return response.data;
+  },
+  confirmGoogleAccountLink: async ({ challenge, password }) => {
+    sessionConfirmedLoggedOutAt = 0;
+    const response = await apiClient.post('/auth/google/link/confirm', {
+      challenge,
+      password,
+    });
+    syncCsrfFromResponse(response);
+    if (response.data?.user) {
+      inMemoryUser = response.data.user;
+      lastMeFetchedAt = Date.now();
+    }
+    clearWorkspaceAuthCachePreserveMemory();
     return response.data;
   },
   getMe: async (options = {}) => {

@@ -5,10 +5,11 @@ import time
 import logging
 from datetime import datetime, timedelta, timezone
 from typing import Dict, Optional
-from urllib.parse import quote
+from urllib.parse import quote, urlencode
 from fastapi import APIRouter, Depends, HTTPException, status, Request, Response
+from fastapi.responses import RedirectResponse
 from pydantic import BaseModel, EmailStr, Field, field_validator
-from sqlalchemy import func, or_, select
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from jose import jwt, JWTError
@@ -18,11 +19,19 @@ from backend.app.core.security import verify_session_csrf_token
 from backend.app.utils.db_errors import is_unique_constraint_violation
 from backend.app.database import get_db
 from backend.app.dependencies import get_current_active_user
-from backend.app.models import AuthRefreshToken, AuthSession, User, Organization, Membership
+from backend.app.models import AuthRefreshToken, AuthSession, OAuthLoginState, User, Organization, Membership
 from backend.app.schemas import (
     UserCreate, UserRead, RegistrationResponse, Token, TokenRefreshRequest,
     OnboardingCompleteResponse, UserMembershipRead, OrganizationSummary,
     SwitchOrganizationRequest,
+)
+from backend.app.services.google_oauth import (
+    GoogleOAuthError,
+    build_google_authorization_url,
+    generate_pkce_pair,
+    google_oauth_service,
+    sanitize_post_auth_redirect,
+    validate_google_oauth_config,
 )
 from backend.app.services.email_service import email_service, validate_brevo_config
 from backend.app.services.email_templates import (
@@ -789,7 +798,7 @@ async def forgot_password(payload: ForgotPasswordRequest, db: AsyncSession = Dep
         return generic_response
 
     user = matched_users[0]
-    if not user.is_active:
+    if not user.is_active or not user.hashed_password:
         return generic_response
 
     now = datetime.now(timezone.utc)
@@ -851,7 +860,7 @@ async def reset_password(payload: ResetPasswordRequest, db: AsyncSession = Depen
 
     res = await db.execute(select(User).where(User.id == user_id))
     user = res.scalars().first()
-    if not user or not user.is_active:
+    if not user or not user.is_active or not user.hashed_password:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Invalid, expired, or already used password reset token.",
@@ -1077,3 +1086,662 @@ async def request_verification_by_email(
         logger.warning("Public request-verification failed: user_id=%s err=%s", user.id, type(exc).__name__)
 
     return generic_res
+
+
+# ---------------------------------------------------------------------------
+# Google OAuth 2.0 / OpenID Connect Endpoints (Batch 17)
+# ---------------------------------------------------------------------------
+
+OAUTH_STATE_COOKIE_NAME = "lw_oauth_state"
+GOOGLE_LINK_COOKIE_NAME = "lw_google_link"
+_OAUTH_STATE_TTL_SECONDS = 600
+_GOOGLE_LINK_TTL_SECONDS = 300
+_MAX_LINK_PASSWORD_ATTEMPTS = 5
+
+
+class GoogleAuthStartRequest(BaseModel):
+    intent: str = "login"
+    redirect: Optional[str] = None
+
+    @field_validator("intent")
+    @classmethod
+    def validate_intent(cls, v: str) -> str:
+        cleaned = (v or "login").strip().lower()
+        if cleaned not in ("login", "register"):
+            return "login"
+        return cleaned
+
+
+class GoogleLinkConfirmRequest(BaseModel):
+    challenge: str = Field(..., min_length=16, max_length=256)
+    password: str = Field(..., min_length=1, max_length=128)
+
+
+def _oauth_cookie_samesite() -> str:
+    cfg_ss = (settings.AUTH_COOKIE_SAMESITE or "lax").strip().lower()
+    return "none" if cfg_ss == "none" and settings.cookie_secure else "lax"
+
+
+def _set_ephemeral_oauth_cookie(
+    resp: Response,
+    *,
+    name: str,
+    value: str,
+    max_age: int,
+) -> None:
+    kwargs: Dict[str, object] = {
+        "key": name,
+        "value": value,
+        "httponly": True,
+        "secure": settings.cookie_secure,
+        "samesite": _oauth_cookie_samesite(),
+        "path": "/",
+        "max_age": max_age,
+    }
+    if settings.AUTH_COOKIE_DOMAIN:
+        kwargs["domain"] = settings.AUTH_COOKIE_DOMAIN
+    resp.set_cookie(**kwargs)
+
+
+def _delete_ephemeral_oauth_cookie(resp: Response, name: str) -> None:
+    kwargs: Dict[str, object] = {
+        "key": name,
+        "path": "/",
+    }
+    if settings.AUTH_COOKIE_DOMAIN:
+        kwargs["domain"] = settings.AUTH_COOKIE_DOMAIN
+    resp.delete_cookie(**kwargs)
+
+
+def _build_frontend_oauth_redirect(
+    frontend_base: str,
+    route_path: str,
+    params: Dict[str, Optional[str]],
+) -> str:
+    clean_params = {k: v for k, v in params.items() if v}
+    base = frontend_base.rstrip("/")
+    target = f"{base}{route_path}"
+    if clean_params:
+        return f"{target}?{urlencode(clean_params)}"
+    return target
+
+
+async def _start_google_oauth_flow(
+    *,
+    response: Response,
+    db: AsyncSession,
+    purpose: str,
+    target_user_id: Optional[str] = None,
+    post_auth_redirect: Optional[str] = None,
+) -> dict:
+    cfg = validate_google_oauth_config()
+    if not cfg.enabled or not cfg.redirect_uri:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={
+                "code": cfg.error_code or "google_oauth_unconfigured",
+                "message": "Google Sign-In is not configured in this environment.",
+            },
+        )
+
+    raw_state = generate_opaque_token(32)
+    raw_nonce = generate_opaque_token(32)
+    raw_binding = generate_opaque_token(32)
+    code_verifier, code_challenge = generate_pkce_pair()
+
+    now = datetime.now(timezone.utc)
+    state_row = OAuthLoginState(
+        id=f"oas_{uuid.uuid4().hex[:12]}",
+        state_hash=hash_token_sha256(raw_state),
+        nonce_hash=hash_token_sha256(raw_nonce),
+        code_verifier=code_verifier,
+        browser_binding_hash=hash_token_sha256(raw_binding),
+        purpose=purpose,
+        target_user_id=target_user_id,
+        post_auth_redirect=sanitize_post_auth_redirect(post_auth_redirect),
+        expires_at=now + timedelta(seconds=_OAUTH_STATE_TTL_SECONDS),
+        created_at=now,
+    )
+    db.add(state_row)
+    await db.commit()
+
+    _set_ephemeral_oauth_cookie(
+        response,
+        name=OAUTH_STATE_COOKIE_NAME,
+        value=raw_binding,
+        max_age=_OAUTH_STATE_TTL_SECONDS,
+    )
+
+    auth_url = build_google_authorization_url(
+        state=raw_state,
+        nonce=raw_nonce,
+        code_challenge=code_challenge,
+        redirect_uri=cfg.redirect_uri,
+    )
+    return {"authorization_url": auth_url}
+
+
+@router.get("/providers")
+async def get_auth_providers():
+    """Public capability metadata for enabled SSO authentication providers (no secrets)."""
+    cfg = validate_google_oauth_config()
+    return {
+        "google": {
+            "enabled": cfg.enabled,
+            "error_code": None if cfg.enabled else cfg.error_code,
+        }
+    }
+
+
+@router.post("/google/start")
+async def start_google_oauth(
+    payload: GoogleAuthStartRequest,
+    response: Response,
+    db: AsyncSession = Depends(get_db),
+):
+    """Initialize state/nonce/PKCE-protected Google Sign-In or Sign-Up flow."""
+    return await _start_google_oauth_flow(
+        response=response,
+        db=db,
+        purpose=payload.intent,
+        post_auth_redirect=payload.redirect,
+    )
+
+
+@router.post("/google/link/start")
+async def start_google_account_link(
+    response: Response,
+    current_user: User = Depends(get_current_active_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Initiate CSRF-protected Google account linking for an already authenticated user."""
+    if current_user.google_sub:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "code": "google_already_linked",
+                "message": "A Google identity is already linked to this account.",
+            },
+        )
+    return await _start_google_oauth_flow(
+        response=response,
+        db=db,
+        purpose="link",
+        target_user_id=current_user.id,
+        post_auth_redirect="/workspace/settings/profile",
+    )
+
+
+@router.get("/google/callback")
+async def google_oauth_callback(
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    code: Optional[str] = None,
+    state: Optional[str] = None,
+    error: Optional[str] = None,
+):
+    """
+    Validate browser-bound single-use state, consume PKCE/nonce record atomically,
+    exchange authorization code on the backend, verify Google ID token & verified email,
+    and establish standard HttpOnly sessions (or prompt explicit password confirmation
+    before linking an existing password-based account).
+    """
+    cfg = validate_google_oauth_config()
+    if not cfg.enabled or not cfg.redirect_uri or not cfg.frontend_base_url:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={
+                "code": cfg.error_code or "google_oauth_unconfigured",
+                "message": "Google Sign-In is not configured in this environment.",
+            },
+        )
+
+    frontend_base = cfg.frontend_base_url
+
+    def error_redirect(err_code: str, redirect_path: Optional[str] = None) -> RedirectResponse:
+        url = _build_frontend_oauth_redirect(
+            frontend_base,
+            "/auth/login",
+            {"oauth_error": err_code, "redirect": redirect_path},
+        )
+        resp = RedirectResponse(url=url, status_code=status.HTTP_302_FOUND)
+        _delete_ephemeral_oauth_cookie(resp, OAUTH_STATE_COOKIE_NAME)
+        return resp
+
+    if error:
+        err_clean = error.strip().lower()
+        return error_redirect("cancelled" if err_clean == "access_denied" else "provider_error")
+
+    if not code or not state:
+        return error_redirect("invalid_callback_request")
+
+    binding_cookie = request.cookies.get(OAUTH_STATE_COOKIE_NAME)
+    if not binding_cookie:
+        return error_redirect("oauth_state_mismatch")
+
+    now = datetime.now(timezone.utc)
+    state_hash = hash_token_sha256(state)
+    state_res = await db.execute(
+        select(OAuthLoginState).where(OAuthLoginState.state_hash == state_hash)
+    )
+    state_row = state_res.scalars().first()
+    if not state_row or state_row.purpose not in ("login", "register", "link"):
+        return error_redirect("invalid_or_expired_state")
+
+    provided_binding_hash = hash_token_sha256(binding_cookie)
+    if not hmac.compare_digest(provided_binding_hash, state_row.browser_binding_hash):
+        return error_redirect("oauth_state_mismatch")
+
+    exp_dt = (
+        state_row.expires_at
+        if state_row.expires_at.tzinfo
+        else state_row.expires_at.replace(tzinfo=timezone.utc)
+    )
+    if state_row.consumed_at is not None or exp_dt <= now:
+        return error_redirect("invalid_or_expired_state", state_row.post_auth_redirect)
+
+    # Atomic single-use state consumption before calling external Google token endpoint
+    consume_res = await db.execute(
+        update(OAuthLoginState)
+        .where(
+            OAuthLoginState.id == state_row.id,
+            OAuthLoginState.consumed_at.is_(None),
+            OAuthLoginState.expires_at > now,
+        )
+        .values(consumed_at=now)
+        .execution_options(synchronize_session=False)
+    )
+    await db.commit()
+    if consume_res.rowcount != 1:
+        return error_redirect("invalid_or_expired_state", state_row.post_auth_redirect)
+
+    purpose = state_row.purpose
+    target_user_id = state_row.target_user_id
+    expected_nonce_hash = state_row.nonce_hash
+    code_verifier = state_row.code_verifier
+    post_auth_redirect = state_row.post_auth_redirect
+
+    # Keep link-flow strictly bound to the authenticated session that initiated it
+    if purpose == "link":
+        session_id = await resolve_active_session_id_for_csrf(db, request)
+        if not session_id or not target_user_id:
+            return error_redirect("oauth_link_session_invalid")
+        sess_res = await db.execute(select(AuthSession).where(AuthSession.id == session_id))
+        active_sess = sess_res.scalars().first()
+        if not active_sess or active_sess.user_id != target_user_id or active_sess.revoked_at is not None:
+            return error_redirect("oauth_link_session_invalid")
+
+    try:
+        identity = await google_oauth_service.exchange_code_and_verify_id_token(
+            code=code,
+            code_verifier=code_verifier,
+            redirect_uri=cfg.redirect_uri,
+            expected_nonce_hash=expected_nonce_hash,
+        )
+    except GoogleOAuthError as exc:
+        return error_redirect(exc.code, post_auth_redirect)
+    except Exception as exc:
+        logger.warning("Unexpected Google OAuth verification failure: err=%s", type(exc).__name__)
+        return error_redirect("google_provider_unavailable", post_auth_redirect)
+
+    sub_res = await db.execute(
+        select(User)
+        .options(joinedload(User.organization), joinedload(User.memberships).joinedload(Membership.organization))
+        .where(User.google_sub == identity.sub)
+    )
+    user_by_sub = sub_res.unique().scalars().first()
+
+    email_res = await db.execute(
+        select(User)
+        .options(joinedload(User.organization), joinedload(User.memberships).joinedload(Membership.organization))
+        .where(func.lower(User.email) == identity.email)
+    )
+    matched_by_email = email_res.unique().scalars().all()
+
+    if len(matched_by_email) > 1:
+        return error_redirect("oauth_account_conflict", post_auth_redirect)
+
+    user_by_email = matched_by_email[0] if matched_by_email else None
+
+    if purpose == "link":
+        target_res = await db.execute(select(User).where(User.id == target_user_id))
+        target_user = target_res.scalars().first()
+        if not target_user or not target_user.is_active:
+            return error_redirect("oauth_account_inactive")
+        if normalize_email_for_lookup(target_user.email) != identity.email:
+            return error_redirect("oauth_email_mismatch")
+        if user_by_sub and user_by_sub.id != target_user.id:
+            return error_redirect("google_identity_conflict")
+        if target_user.google_sub and target_user.google_sub != identity.sub:
+            return error_redirect("google_identity_conflict")
+
+        target_user.google_sub = identity.sub
+        target_user.google_linked_at = now
+        target_user.email_verified = True
+        if target_user.hashed_password:
+            target_user.auth_provider = "linked"
+        await db.commit()
+
+        url = _build_frontend_oauth_redirect(
+            frontend_base,
+            "/workspace/settings/profile",
+            {"google_linked": "1"},
+        )
+        resp = RedirectResponse(url=url, status_code=status.HTTP_302_FOUND)
+        _delete_ephemeral_oauth_cookie(resp, OAUTH_STATE_COOKIE_NAME)
+        return resp
+
+    if user_by_sub is not None:
+        if user_by_email and user_by_email.id != user_by_sub.id:
+            return error_redirect("oauth_account_conflict", post_auth_redirect)
+        if not user_by_sub.is_active:
+            return error_redirect("oauth_account_inactive", post_auth_redirect)
+
+        if not user_by_sub.email_verified:
+            user_by_sub.email_verified = True
+            await db.commit()
+
+        user = user_by_sub
+    elif user_by_email is not None:
+        if not user_by_email.is_active:
+            return error_redirect("oauth_account_inactive", post_auth_redirect)
+        if user_by_email.google_sub and user_by_email.google_sub != identity.sub:
+            return error_redirect("google_identity_conflict", post_auth_redirect)
+
+        # Require explicit existing-account password verification before linking email-matched accounts
+        raw_challenge = generate_opaque_token(32)
+        raw_link_binding = generate_opaque_token(32)
+        link_state = OAuthLoginState(
+            id=f"oas_{uuid.uuid4().hex[:12]}",
+            state_hash=hash_token_sha256(raw_challenge),
+            nonce_hash=hash_token_sha256(identity.sub),
+            code_verifier="pending_link",
+            browser_binding_hash=hash_token_sha256(raw_link_binding),
+            purpose="pending_link",
+            target_user_id=user_by_email.id,
+            post_auth_redirect=post_auth_redirect,
+            pending_google_sub=identity.sub,
+            pending_google_email=identity.email,
+            expires_at=now + timedelta(seconds=_GOOGLE_LINK_TTL_SECONDS),
+            created_at=now,
+        )
+        db.add(link_state)
+        await db.commit()
+
+        link_url = _build_frontend_oauth_redirect(
+            frontend_base,
+            "/auth/google/callback",
+            {
+                "status": "link_required",
+                "challenge": raw_challenge,
+                "email": identity.email,
+                "redirect": post_auth_redirect,
+            },
+        )
+        resp = RedirectResponse(url=link_url, status_code=status.HTTP_302_FOUND)
+        _delete_ephemeral_oauth_cookie(resp, OAUTH_STATE_COOKIE_NAME)
+        _set_ephemeral_oauth_cookie(
+            resp,
+            name=GOOGLE_LINK_COOKIE_NAME,
+            value=raw_link_binding,
+            max_age=_GOOGLE_LINK_TTL_SECONDS,
+        )
+        return resp
+    else:
+        # Brand new passwordless Google user (never auto-grants organization or project membership)
+        user = User(
+            id=f"usr_{uuid.uuid4().hex[:8]}",
+            email=identity.email,
+            hashed_password=None,
+            auth_provider="google",
+            google_sub=identity.sub,
+            google_linked_at=now,
+            full_name=identity.full_name,
+            role="member",
+            avatar_url=identity.avatar_url,
+            is_active=True,
+            email_verified=True,
+            onboarding_completed=False,
+            organization_id=None,
+            created_at=now,
+        )
+        try:
+            db.add(user)
+            await db.commit()
+            await db.refresh(user)
+        except IntegrityError as exc:
+            await db.rollback()
+            if is_unique_constraint_violation(
+                exc,
+                constraint_names=("uq_users_email_lower", "users_email_key", "ix_users_email", "uq_users_google_sub", "ix_users_google_sub"),
+                column_tokens=("users.email", "lower(email)", "google_sub"),
+            ):
+                return error_redirect("oauth_account_conflict", post_auth_redirect)
+            raise
+
+    auth_ctx = await resolve_user_membership_context(user, db=db, check_pending_invite=True)
+    token_role = auth_ctx.role if auth_ctx.authorized else None
+    token_org_id = auth_ctx.organization_id if auth_ctx.authorized else None
+
+    _, access_jwt, raw_refresh, csrf_token = await create_auth_session_and_tokens(
+        db,
+        user,
+        request,
+        role=token_role,
+        org_id=token_org_id,
+    )
+
+    callback_url = _build_frontend_oauth_redirect(
+        frontend_base,
+        "/auth/google/callback",
+        {"status": "success", "redirect": post_auth_redirect},
+    )
+    resp = RedirectResponse(url=callback_url, status_code=status.HTTP_302_FOUND)
+    _delete_ephemeral_oauth_cookie(resp, OAUTH_STATE_COOKIE_NAME)
+    set_auth_cookies(
+        resp,
+        access_jwt=access_jwt,
+        raw_refresh_token=raw_refresh,
+        csrf_token=csrf_token,
+    )
+    return resp
+
+
+@router.post("/google/link/confirm", response_model=LoginResponse)
+async def confirm_google_account_link(
+    payload: GoogleLinkConfirmRequest,
+    request: Request,
+    response: Response,
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Complete verified Google identity linking for an existing password account by verifying
+    the existing account's current password and browser-bound single-use link challenge.
+    """
+    link_binding_cookie = request.cookies.get(GOOGLE_LINK_COOKIE_NAME)
+    if not link_binding_cookie:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "code": "oauth_link_expired",
+                "message": "Google account linking session expired. Please try continuing with Google again.",
+            },
+        )
+
+    now = datetime.now(timezone.utc)
+    challenge_hash = hash_token_sha256(payload.challenge)
+    res = await db.execute(
+        select(OAuthLoginState).where(OAuthLoginState.state_hash == challenge_hash)
+    )
+    link_row = res.scalars().first()
+    if (
+        not link_row
+        or link_row.purpose != "pending_link"
+        or link_row.consumed_at is not None
+        or not link_row.target_user_id
+        or not link_row.pending_google_sub
+    ):
+        _delete_ephemeral_oauth_cookie(response, GOOGLE_LINK_COOKIE_NAME)
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "code": "oauth_link_expired",
+                "message": "Invalid or expired Google account linking request.",
+            },
+        )
+
+    exp_dt = (
+        link_row.expires_at
+        if link_row.expires_at.tzinfo
+        else link_row.expires_at.replace(tzinfo=timezone.utc)
+    )
+    if exp_dt <= now or link_row.failed_attempts >= _MAX_LINK_PASSWORD_ATTEMPTS:
+        _delete_ephemeral_oauth_cookie(response, GOOGLE_LINK_COOKIE_NAME)
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "code": "oauth_link_expired",
+                "message": "Google account linking challenge expired or exceeded attempts.",
+            },
+        )
+
+    if not hmac.compare_digest(hash_token_sha256(link_binding_cookie), link_row.browser_binding_hash):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "code": "oauth_state_mismatch",
+                "message": "Google account linking verification does not match your browser session.",
+            },
+        )
+
+    user_res = await db.execute(
+        select(User)
+        .options(joinedload(User.organization), joinedload(User.memberships).joinedload(Membership.organization))
+        .where(User.id == link_row.target_user_id)
+    )
+    user = user_res.unique().scalars().first()
+    if not user or not user.is_active:
+        _delete_ephemeral_oauth_cookie(response, GOOGLE_LINK_COOKIE_NAME)
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "code": "oauth_account_inactive",
+                "message": "Inactive user account. Contact your workspace administrator.",
+            },
+        )
+
+    lookup_email = normalize_email_for_lookup(user.email)
+    await login_attempt_throttle.ensure_allowed(request, lookup_email)
+
+    if not user.hashed_password or not verify_password(payload.password, user.hashed_password):
+        await login_attempt_throttle.record_failure(request, lookup_email)
+        link_row.failed_attempts += 1
+        if link_row.failed_attempts >= _MAX_LINK_PASSWORD_ATTEMPTS:
+            link_row.consumed_at = now
+            _delete_ephemeral_oauth_cookie(response, GOOGLE_LINK_COOKIE_NAME)
+        await db.commit()
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail={
+                "code": "invalid_credentials",
+                "message": "Incorrect password for your existing account.",
+            },
+        )
+
+    await login_attempt_throttle.clear_failures(request, lookup_email)
+
+    # Atomically consume single-use pending_link challenge
+    consume_res = await db.execute(
+        update(OAuthLoginState)
+        .where(
+            OAuthLoginState.id == link_row.id,
+            OAuthLoginState.consumed_at.is_(None),
+            OAuthLoginState.expires_at > now,
+        )
+        .values(consumed_at=now)
+        .execution_options(synchronize_session=False)
+    )
+    if consume_res.rowcount != 1:
+        await db.rollback()
+        _delete_ephemeral_oauth_cookie(response, GOOGLE_LINK_COOKIE_NAME)
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "code": "oauth_link_expired",
+                "message": "Google account linking challenge has already been used.",
+            },
+        )
+
+    sub_conflict_res = await db.execute(
+        select(User.id).where(User.google_sub == link_row.pending_google_sub, User.id != user.id)
+    )
+    if sub_conflict_res.scalars().first():
+        await db.commit()
+        _delete_ephemeral_oauth_cookie(response, GOOGLE_LINK_COOKIE_NAME)
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "code": "google_identity_conflict",
+                "message": "This Google identity is already linked to another account.",
+            },
+        )
+
+    if user.google_sub and user.google_sub != link_row.pending_google_sub:
+        await db.commit()
+        _delete_ephemeral_oauth_cookie(response, GOOGLE_LINK_COOKIE_NAME)
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "code": "google_identity_conflict",
+                "message": "This account is already linked to a different Google identity.",
+            },
+        )
+
+    user.google_sub = link_row.pending_google_sub
+    user.google_linked_at = now
+    user.email_verified = True
+    user.auth_provider = "linked"
+    try:
+        await db.commit()
+    except IntegrityError as exc:
+        await db.rollback()
+        if is_unique_constraint_violation(
+            exc,
+            constraint_names=("uq_users_google_sub", "ix_users_google_sub"),
+            column_tokens=("google_sub",),
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={
+                    "code": "google_identity_conflict",
+                    "message": "This Google identity is already linked to another account.",
+                },
+            )
+        raise
+
+    auth_ctx = await resolve_user_membership_context(user, db=db, check_pending_invite=True)
+    token_role = auth_ctx.role if auth_ctx.authorized else None
+    token_org_id = auth_ctx.organization_id if auth_ctx.authorized else None
+
+    session, access_jwt, raw_refresh, csrf_token = await create_auth_session_and_tokens(
+        db,
+        user,
+        request,
+        role=token_role,
+        org_id=token_org_id,
+    )
+    _delete_ephemeral_oauth_cookie(response, GOOGLE_LINK_COOKIE_NAME)
+    set_auth_cookies(
+        response,
+        access_jwt=access_jwt,
+        raw_refresh_token=raw_refresh,
+        csrf_token=csrf_token,
+    )
+
+    return LoginResponse(
+        token_type="cookie",
+        session_id=session.id,
+        expires_in=settings.ACCESS_TOKEN_EXPIRE_MINUTES * 60,
+        csrf_token=csrf_token,
+        user=await build_user_auth_response(user, db),
+    )

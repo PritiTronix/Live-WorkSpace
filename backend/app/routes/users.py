@@ -742,7 +742,7 @@ async def change_password(
     db: AsyncSession = Depends(get_db)
 ):
     """Change authenticated user password and invalidate all active sessions."""
-    if not verify_password(payload.current_password, current_user.hashed_password):
+    if not current_user.hashed_password or not verify_password(payload.current_password, current_user.hashed_password):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Current password verification failed",

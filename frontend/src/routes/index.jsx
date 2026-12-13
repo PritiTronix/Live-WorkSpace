@@ -38,6 +38,7 @@ import {
   ForgotPasswordPage,
   ResetPasswordPage,
   VerifyEmailPage,
+  GoogleCallbackPage,
   AcceptInvitationPage,
 } from '../modules/auth';
 import {
@@ -116,6 +117,7 @@ export const AppRoutes = () => {
         <Route path="register" element={<RegisterPage />} />
         <Route path="signup" element={<SignupPage />} />
         <Route path="verify-email" element={<VerifyEmailPage />} />
+        <Route path="google/callback" element={<GoogleCallbackPage />} />
         <Route path="accept-invitation" element={<AcceptInvitationPage />} />
         <Route path="forgot-password" element={<ForgotPasswordPage />} />
         <Route path="reset-password" element={<ResetPasswordPage />} />

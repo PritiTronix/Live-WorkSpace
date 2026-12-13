@@ -24,6 +24,15 @@ class Settings(BaseSettings):
     BREVO_TIMEOUT_SECONDS: float = 10.0
     BREVO_MAX_RETRIES: int = 1
 
+    # Google OAuth 2.0 / OpenID Connect
+    GOOGLE_CLIENT_ID: Optional[str] = None
+    GOOGLE_CLIENT_SECRET: Optional[str] = None
+    GOOGLE_REDIRECT_URI: Optional[str] = None
+    GOOGLE_OAUTH_TIMEOUT_SECONDS: float = 10.0
+    GOOGLE_AUTH_URL: str = "https://accounts.google.com/o/oauth2/v2/auth"
+    GOOGLE_TOKEN_URL: str = "https://oauth2.googleapis.com/token"
+    GOOGLE_JWKS_URL: str = "https://www.googleapis.com/oauth2/v3/certs"
+
     # Security
     SECRET_KEY: str = "default_secret_key_change_in_production"
     JWT_SECRET: str = "default_jwt_secret_change_in_production"
@@ -101,7 +110,7 @@ class Settings(BaseSettings):
     ]
     TRUSTED_PROXY_IPS: List[str] = []
 
-    @field_validator("PUBLIC_API_BASE_URL", "FRONTEND_BASE_URL", "BREVO_API_BASE_URL", mode="before")
+    @field_validator("PUBLIC_API_BASE_URL", "FRONTEND_BASE_URL", "BREVO_API_BASE_URL", "GOOGLE_REDIRECT_URI", mode="before")
     @classmethod
     def assemble_public_api_base_url(cls, v: Optional[str]) -> Optional[str]:
         if not v:
@@ -109,7 +118,7 @@ class Settings(BaseSettings):
         cleaned = str(v).strip().strip('"').strip("'").rstrip("/")
         return cleaned if cleaned else None
 
-    @field_validator("BREVO_API_KEY", "BREVO_SENDER_EMAIL", mode="before")
+    @field_validator("BREVO_API_KEY", "BREVO_SENDER_EMAIL", "GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET", mode="before")
     @classmethod
     def strip_optional_brevo_str(cls, v: Optional[str]) -> Optional[str]:
         if v is None:
@@ -371,6 +380,40 @@ class Settings(BaseSettings):
             if https_non_local:
                 return https_non_local[0]
             return non_local[0]
+        return None
+
+    def resolve_google_redirect_uri(self) -> Optional[str]:
+        """
+        Resolve trusted Google OAuth backend callback URI strictly from server configuration,
+        never from untrusted Host/Origin/Referer headers.
+        """
+        api_prefix = (self.API_V1_PREFIX or "/api/v1").strip()
+        if not api_prefix.startswith("/"):
+            api_prefix = "/" + api_prefix
+        callback_suffix = f"{api_prefix.rstrip('/')}/auth/google/callback"
+
+        if self.GOOGLE_REDIRECT_URI:
+            parts = urlsplit(self.GOOGLE_REDIRECT_URI.strip())
+            if parts.scheme not in ("http", "https") or not parts.netloc or parts.query or parts.fragment:
+                return None
+            if not parts.path.rstrip("/").endswith("/auth/google/callback"):
+                return None
+            if self.is_production and (
+                parts.scheme != "https" or "localhost" in parts.netloc.lower() or "127.0.0.1" in parts.netloc.lower()
+            ):
+                return None
+            return urlunsplit((parts.scheme, parts.netloc, parts.path.rstrip("/"), "", ""))
+
+        if self.PUBLIC_API_BASE_URL:
+            parts = urlsplit(self.PUBLIC_API_BASE_URL.strip())
+            if parts.scheme in ("http", "https") and parts.netloc:
+                base_path = parts.path.rstrip("/")
+                return urlunsplit((parts.scheme, parts.netloc, f"{base_path}{callback_suffix}", "", ""))
+
+        if self.is_explicit_dev_or_test:
+            port_part = f":{self.PORT}" if self.PORT not in (80, 443) else ""
+            return f"http://localhost{port_part}{callback_suffix}"
+
         return None
 
     model_config = SettingsConfigDict(

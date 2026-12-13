@@ -48,8 +48,16 @@ def validate_password_strength(password: str) -> None:
         raise ValueError("Password is too common and easily guessable. Please choose a stronger password.")
 
 
-def verify_password(plain_password: str, hashed_password: str) -> bool:
+def verify_password(plain_password: str, hashed_password: Optional[str]) -> bool:
     """Safely verify a plain text password against a stored bcrypt hash."""
+    if (
+        not plain_password
+        or not isinstance(plain_password, str)
+        or not hashed_password
+        or not isinstance(hashed_password, str)
+        or not hashed_password.startswith("$2")
+    ):
+        return False
     try:
         pw_bytes = plain_password.encode("utf-8")[:72]
         hash_bytes = hashed_password.encode("utf-8")

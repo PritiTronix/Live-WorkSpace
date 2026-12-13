@@ -1,4 +1,4 @@
-import React, { useState, useId } from 'react';
+import React, { useState, useId, useCallback } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { Lock, Mail, User, Eye, EyeOff, AlertCircle, ArrowRight, CheckCircle2, RotateCw, Zap, Ticket, Users, ShieldCheck, BarChart3 } from 'lucide-react';
 import { authService } from '../../../services/api';
@@ -17,6 +17,7 @@ import {
   validatePasswordRules,
   calculatePasswordStrength,
 } from '../constants/authConstants';
+import { useGoogleOAuth } from '../hooks/useGoogleOAuth';
 
 /**
  * Screen: Live Workspace - Sign Up (Redesign)
@@ -66,6 +67,22 @@ export const RegisterPage = () => {
   const passwordStrength = calculatePasswordStrength(password);
   const passwordsMatch = Boolean(password && confirmPassword && password === confirmPassword);
   const emailTypoSuggestion = getEmailTypoSuggestion(email);
+
+  const handleGoogleError = useCallback((msg) => {
+    setGenericError(msg);
+    setIsNetworkError(false);
+  }, []);
+
+  const {
+    googleAvailable,
+    googleUnavailableReason,
+    isGoogleLoading,
+    handleGoogleAuth,
+  } = useGoogleOAuth({
+    intent: 'register',
+    safeRedirect,
+    onError: handleGoogleError,
+  });
 
   const getFeatureIcon = (icon) => {
     switch (icon) {
@@ -750,7 +767,13 @@ export const RegisterPage = () => {
 
             {/* Social SSO Buttons: Google, Microsoft, GitHub (Three equal squares, equal gaps) */}
             <div className="w-full">
-              <SocialAuthButtons />
+              <SocialAuthButtons
+                onGoogleClick={handleGoogleAuth}
+                googleLoading={isGoogleLoading}
+                googleAvailable={googleAvailable}
+                googleUnavailableReason={googleUnavailableReason}
+                disabled={isLoading || isSuccess}
+              />
             </div>
 
             {/* Footer Link: Already have an account? Log In (centered with space under it) */}

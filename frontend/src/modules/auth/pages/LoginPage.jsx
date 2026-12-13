@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import { Link, useNavigate, useLocation, useSearchParams } from 'react-router-dom';
 import { Lock, Mail, Eye, EyeOff, AlertCircle, CheckCircle2, ArrowRight, Zap, Ticket, Users, ShieldCheck, BarChart3 } from 'lucide-react';
 import { authService, getApiErrorMessage } from '../../../services/api';
@@ -7,8 +7,9 @@ import { useToast } from '../../../context/ToastContext';
 import AuthBrandShowcase from '../components/AuthBrandShowcase';
 import SocialAuthButtons from '../components/SocialAuthButtons';
 import AppLogo from '../components/AppLogo';
-import { AUTH_TEXT, AUTH_FEATURES } from '../constants/authConstants';
+import { AUTH_TEXT, AUTH_FEATURES, getGoogleOAuthErrorMessage } from '../constants/authConstants';
 import { normalizeEmail, validateEmail } from '../../../utils/emailValidation';
+import { useGoogleOAuth } from '../hooks/useGoogleOAuth';
 
 /**
  * Screen: Live Workspace - Login (Redesign)
@@ -28,6 +29,7 @@ export const LoginPage = () => {
   const toast = useToast();
   const rawRedirect = searchParams.get('redirect') || '';
   const safeRedirect = rawRedirect.startsWith('/') && !rawRedirect.startsWith('//') ? rawRedirect : null;
+  const oauthErrorParam = searchParams.get('oauth_error') || '';
   const infoMessage = location.state?.message || '';
 
   // Form states - starting strictly EMPTY with no demo or prefilled values
@@ -35,7 +37,35 @@ export const LoginPage = () => {
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
-  const [errorMessage, setErrorMessage] = useState('');
+  const [errorMessage, setErrorMessage] = useState(() =>
+    oauthErrorParam ? getGoogleOAuthErrorMessage(oauthErrorParam) : ''
+  );
+
+  useEffect(() => {
+    if (oauthErrorParam) {
+      const msg = getGoogleOAuthErrorMessage(oauthErrorParam);
+      setErrorMessage(msg);
+    }
+  }, [oauthErrorParam]);
+
+  const handleGoogleError = useCallback(
+    (msg) => {
+      setErrorMessage(msg);
+      toast.error(msg, { dedupeKey: 'auth-google-error' });
+    },
+    [toast]
+  );
+
+  const {
+    googleAvailable,
+    googleUnavailableReason,
+    isGoogleLoading,
+    handleGoogleAuth,
+  } = useGoogleOAuth({
+    intent: 'login',
+    safeRedirect,
+    onError: handleGoogleError,
+  });
 
   const getFeatureIcon = (icon) => {
     switch (icon) {
@@ -410,7 +440,13 @@ export const LoginPage = () => {
 
             {/* Social Authentication Grid */}
             <div className="auth-social-wrap">
-              <SocialAuthButtons />
+              <SocialAuthButtons
+                onGoogleClick={handleGoogleAuth}
+                googleLoading={isGoogleLoading}
+                googleAvailable={googleAvailable}
+                googleUnavailableReason={googleUnavailableReason}
+                disabled={isLoading}
+              />
             </div>
 
             {/* Sign Up Prompt */}
