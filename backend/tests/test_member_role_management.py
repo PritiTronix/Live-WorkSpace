@@ -15,6 +15,7 @@ from sqlalchemy.pool import StaticPool
 from backend.app.core.config import settings
 from backend.app.core.security import create_access_token, get_password_hash
 from backend.app.database import Base, get_db
+from backend.app.services.email_service import email_service
 from backend.app.main import app
 from backend.app.models import (
     AuditLog,
@@ -377,9 +378,13 @@ async def test_update_member_role_authorization_and_safety_boundaries(role_mgmt_
 
 @pytest.mark.anyio
 async def test_invite_member_role_validation(role_mgmt_env, monkeypatch):
-    monkeypatch.setattr(settings, "MANUAL_INVITATION_LINKS_ENABLED", True)
     client = role_mgmt_env["client"]
     headers = role_mgmt_env["headers"]
+    monkeypatch.setattr(settings, "BREVO_API_KEY", "test-brevo-key")
+    monkeypatch.setattr(settings, "BREVO_SENDER_EMAIL", "no-reply@alpha.example.com")
+    email_service.set_transport(
+        httpx.MockTransport(lambda req: httpx.Response(201, json={"messageId": "<invite-role-test@brevo>"}))
+    )
 
     # Admin cannot invite owner -> 403
     res_owner_inv = await client.post(

@@ -1,55 +1,170 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
-import { MailCheck, Key, CheckCircle2, AlertCircle, ArrowRight, ArrowLeft, Info } from 'lucide-react';
-import { authService } from '../../../services/api';
+import {
+  MailCheck,
+  Key,
+  CheckCircle2,
+  AlertCircle,
+  ArrowRight,
+  ArrowLeft,
+  Send,
+  Mail,
+} from 'lucide-react';
+import { authService, getApiErrorMessage } from '../../../services/api';
+import { useAuth } from '../../../context/AuthContext';
+import { normalizeEmail, validateEmail } from '../../../utils/emailValidation';
 
 /**
  * Screen 7: Live Workspace - Email Verification (Prompt 03)
- * Stitch ID: fa85ca673aca4156960012c9c52d1ab0
  * Route: /auth/verify-email
  */
 export const VerifyEmailPage = () => {
   const [searchParams] = useSearchParams();
   const queryToken = searchParams.get('token') || '';
+  const { isAuthenticated, user, refreshUser } = useAuth();
 
   const [token, setToken] = useState(queryToken);
   const [isLoading, setIsLoading] = useState(false);
   const [verificationResult, setVerificationResult] = useState(null);
   const [errorMessage, setErrorMessage] = useState('');
 
-  const handleVerify = async (tokenToVerify) => {
-    const t = tokenToVerify || token;
-    if (!t.trim()) {
-      setErrorMessage('Please provide an email verification token.');
+  const [resendEmail, setResendEmail] = useState('');
+  const [resending, setResending] = useState(false);
+  const [resendFeedback, setResendFeedback] = useState(null);
+  const autoVerifiedTokenRef = useRef(null);
+  const inFlightVerifyTokenRef = useRef(null);
+
+  const handleVerify = useCallback(
+    async (tokenToVerify) => {
+      const t = (tokenToVerify ?? token).trim();
+      if (!t) {
+        setErrorMessage('Please provide an email verification token.');
+        return;
+      }
+      if (inFlightVerifyTokenRef.current === t) {
+        return;
+      }
+
+      inFlightVerifyTokenRef.current = t;
+      setIsLoading(true);
+      setErrorMessage('');
+      try {
+        const response = await authService.verifyEmail(t);
+        setVerificationResult({
+          verified: true,
+          alreadyVerified: false,
+          email: response?.email,
+          message: response?.message || 'Email address verified.',
+        });
+        if (isAuthenticated) {
+          refreshUser({ force: true }).catch(() => {});
+        }
+      } catch (err) {
+        const detail = err.response?.data?.detail;
+        if (typeof detail === 'object' && detail?.already_verified) {
+          setVerificationResult({
+            verified: true,
+            alreadyVerified: true,
+            message: detail.message || 'Your email address is already verified.',
+          });
+          if (isAuthenticated) {
+            refreshUser({ force: true }).catch(() => {});
+          }
+        } else {
+          setErrorMessage(
+            getApiErrorMessage(err, 'Verification failed. The link or token is invalid or has expired.')
+          );
+        }
+      } finally {
+        if (inFlightVerifyTokenRef.current === t) {
+          inFlightVerifyTokenRef.current = null;
+        }
+        setIsLoading(false);
+      }
+    },
+    [token, isAuthenticated, refreshUser]
+  );
+
+  const handleVerifyRef = useRef(handleVerify);
+  handleVerifyRef.current = handleVerify;
+
+  useEffect(() => {
+    const trimmedQueryToken = queryToken.trim();
+    if (trimmedQueryToken && autoVerifiedTokenRef.current !== trimmedQueryToken) {
+      autoVerifiedTokenRef.current = trimmedQueryToken;
+      handleVerifyRef.current(trimmedQueryToken);
+    }
+  }, [queryToken]);
+
+  const handleResend = async (e) => {
+    if (e) e.preventDefault();
+    setResendFeedback(null);
+
+    if (isAuthenticated) {
+      setResending(true);
+      try {
+        const res = await authService.resendVerification();
+        if (res?.verified) {
+          setVerificationResult({
+            verified: true,
+            alreadyVerified: true,
+            email: res.email,
+            message: res.message || 'Email address is already verified.',
+          });
+          refreshUser({ force: true }).catch(() => {});
+        } else {
+          setResendFeedback({
+            type: 'success',
+            message: res?.message || 'Verification email sent. Please check your inbox.',
+          });
+        }
+      } catch (err) {
+        setResendFeedback({
+          type: 'error',
+          message: getApiErrorMessage(err, 'Failed to resend verification email.'),
+        });
+      } finally {
+        setResending(false);
+      }
       return;
     }
 
-    setIsLoading(true);
-    setErrorMessage('');
+    const emailCheck = validateEmail(resendEmail, {
+      requiredMessage: 'Enter your registered email address to resend verification.',
+      invalidMessage: 'Please enter a valid email address.',
+    });
+    if (!emailCheck.valid) {
+      setResendFeedback({ type: 'error', message: emailCheck.error });
+      return;
+    }
+
+    setResending(true);
     try {
-      const response = await authService.verifyEmail(t.trim());
-      setVerificationResult({
-        verified: true,
-        email: response?.email,
-        message: response?.message || 'Email address successfully verified.',
+      const res = await authService.requestVerification(normalizeEmail(resendEmail));
+      setResendFeedback({
+        type: 'success',
+        message: res?.message || 'If an unverified account exists for this email, a verification link has been sent.',
       });
     } catch (err) {
-      const detail = err.response?.data?.detail;
-      if (typeof detail === 'string') {
-        setErrorMessage(detail);
-      } else {
-        setErrorMessage('Verification failed. The token is invalid or has expired.');
-      }
+      setResendFeedback({
+        type: 'error',
+        message: getApiErrorMessage(err, 'Unable to send verification email right now.'),
+      });
     } finally {
-      setIsLoading(false);
+      setResending(false);
     }
   };
 
-  useEffect(() => {
-    if (queryToken) {
-      handleVerify(queryToken);
-    }
-  }, [queryToken]);
+  const nextPath = isAuthenticated
+    ? user?.organization_required
+      ? '/onboarding'
+      : '/workspace/dashboard'
+    : '/auth/login';
+  const nextLabel = isAuthenticated
+    ? user?.organization_required
+      ? 'Continue Onboarding'
+      : 'Go to Workspace'
+    : 'Proceed to Sign In';
 
   return (
     <div className="w-full">
@@ -66,41 +181,35 @@ export const VerifyEmailPage = () => {
         </p>
       </div>
 
-      {/* Success State */}
+      {/* Success / Already Verified State */}
       {verificationResult ? (
         <div className="space-y-5 animate-in fade-in duration-200">
           <div className="p-4 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-800 flex items-start gap-3">
             <CheckCircle2 className="w-5 h-5 text-emerald-600 flex-shrink-0 mt-0.5" />
             <div className="font-body-sm text-body-sm">
-              <span className="font-semibold block">Email Address Verified</span>
+              <span className="font-semibold block">
+                {verificationResult.alreadyVerified ? 'Email Already Verified' : 'Email Address Verified'}
+              </span>
               <span>{verificationResult.message}</span>
             </div>
           </div>
 
           <Link
-            to="/auth/login"
+            to={nextPath}
             className="w-full py-2.5 px-4 rounded-lg bg-btn-primary hover:bg-primary-hover text-white font-label-lg text-label-lg transition-all shadow-sm flex items-center justify-center gap-2"
           >
-            <span>Proceed to Sign In</span>
+            <span>{nextLabel}</span>
             <ArrowRight className="w-4 h-4" />
           </Link>
         </div>
       ) : (
         <div className="space-y-4">
-          {/* Error Alert */}
           {errorMessage && (
             <div className="p-3.5 rounded-xl bg-error-container/40 border border-error/20 flex items-start gap-3 text-error">
               <AlertCircle className="w-5 h-5 flex-shrink-0 mt-0.5" />
               <span className="font-body-sm text-body-sm leading-tight">{errorMessage}</span>
             </div>
           )}
-
-          <div className="p-4 rounded-xl bg-amber-50 border border-amber-200 text-amber-800 flex items-start gap-2.5 text-xs font-body-sm">
-            <Info className="w-4 h-4 text-amber-600 flex-shrink-0 mt-0.5" />
-            <span>
-              Automated verification email delivery is currently unavailable in this environment. If you have a valid verification token, enter it below.
-            </span>
-          </div>
 
           <div>
             <label className="block font-label-md text-label-md text-text-primary mb-1">
@@ -112,7 +221,7 @@ export const VerifyEmailPage = () => {
                 type="text"
                 value={token}
                 onChange={(e) => setToken(e.target.value)}
-                placeholder="Paste security token here"
+                placeholder="Paste verification token from your email"
                 className="w-full pl-10 pr-4 py-2 rounded-lg border border-border-subtle bg-white text-text-primary placeholder:text-text-muted font-mono text-xs focus:outline-none focus:ring-2 focus:ring-primary/30 focus:border-btn-primary transition-all"
               />
             </div>
@@ -122,16 +231,64 @@ export const VerifyEmailPage = () => {
             type="button"
             disabled={isLoading || !token.trim()}
             onClick={() => handleVerify(token)}
-            className="w-full py-2.5 px-4 rounded-lg bg-btn-primary hover:bg-primary-hover text-white font-label-lg text-label-lg transition-all shadow-sm focus:outline-none focus:ring-2 focus:ring-primary/30 disabled:opacity-60 flex items-center justify-center gap-2 mt-2"
+            className="w-full py-2.5 px-4 rounded-lg bg-btn-primary hover:bg-primary-hover text-white font-label-lg text-label-lg transition-all shadow-sm focus:outline-none focus:ring-2 focus:ring-primary/30 disabled:opacity-60 flex items-center justify-center gap-2 cursor-pointer"
           >
             {isLoading && (
               <span className="w-4 h-4 border-2 border-white border-t-transparent rounded-full animate-spin" />
             )}
-            <span>{isLoading ? 'Validating Token...' : 'Verify Email Token'}</span>
+            <span>{isLoading ? 'Verifying Email...' : 'Verify Email'}</span>
           </button>
 
-          {/* Return to Sign in */}
-          <div className="pt-4 text-center border-t border-border-subtle/60">
+          {/* Resend Verification Section */}
+          <div className="pt-4 border-t border-border-subtle/60 space-y-2.5">
+            <p className="text-xs font-medium text-text-secondary">
+              Need a new verification link?
+            </p>
+            {isAuthenticated ? (
+              <button
+                type="button"
+                disabled={resending}
+                onClick={handleResend}
+                className="w-full py-2 px-3.5 rounded-lg border border-border-subtle bg-canvas-main hover:bg-canvas-lavender text-text-primary text-xs font-semibold transition-colors flex items-center justify-center gap-2 disabled:opacity-60 cursor-pointer"
+              >
+                <Send className={`w-3.5 h-3.5 text-btn-primary ${resending ? 'animate-pulse' : ''}`} />
+                <span>{resending ? 'Sending Verification Email...' : `Resend Verification Email (${user?.email})`}</span>
+              </button>
+            ) : (
+              <form onSubmit={handleResend} className="flex flex-col sm:flex-row gap-2">
+                <div className="relative flex-1">
+                  <Mail className="w-3.5 h-3.5 text-text-muted absolute left-3 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="email"
+                    value={resendEmail}
+                    onChange={(e) => setResendEmail(e.target.value)}
+                    placeholder="Enter your email"
+                    className="w-full pl-8 pr-3 py-2 rounded-lg border border-border-subtle bg-white text-text-primary placeholder:text-text-muted text-xs focus:outline-none focus:ring-2 focus:ring-primary/30"
+                  />
+                </div>
+                <button
+                  type="submit"
+                  disabled={resending}
+                  className="px-3.5 py-2 rounded-lg border border-border-subtle bg-canvas-main hover:bg-canvas-lavender text-text-primary text-xs font-semibold transition-colors flex items-center justify-center gap-1.5 disabled:opacity-60 cursor-pointer shrink-0"
+                >
+                  <Send className={`w-3.5 h-3.5 text-btn-primary ${resending ? 'animate-pulse' : ''}`} />
+                  <span>{resending ? 'Sending...' : 'Resend Link'}</span>
+                </button>
+              </form>
+            )}
+
+            {resendFeedback && (
+              <p
+                className={`text-xs font-medium ${
+                  resendFeedback.type === 'success' ? 'text-emerald-700' : 'text-error'
+                }`}
+              >
+                {resendFeedback.message}
+              </p>
+            )}
+          </div>
+
+          <div className="pt-2 text-center border-t border-border-subtle/60">
             <Link
               to="/auth/login"
               className="inline-flex items-center gap-1.5 font-label-md text-label-md text-text-secondary hover:text-text-primary transition-colors"
@@ -147,4 +304,3 @@ export const VerifyEmailPage = () => {
 };
 
 export default VerifyEmailPage;
-

@@ -209,6 +209,12 @@ class UserRead(UserBase):
         return data
 
 
+class RegistrationResponse(UserRead):
+    verification_email_sent: bool = False
+    verification_delivery_status: Optional[str] = None
+    message: Optional[str] = None
+
+
 class SwitchOrganizationRequest(BaseSchema):
     organization_id: str
 

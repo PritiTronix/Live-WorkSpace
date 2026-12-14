@@ -113,9 +113,15 @@ export const CreateOrgPage = () => {
     setResendStatus(null);
     try {
       const res = await authService.resendVerification();
+      if (res?.verified) {
+        await refreshUser({ force: true }).catch(() => {});
+        setErrorState(null);
+        toast.success(res?.message || 'Email address is already verified. You can now create your organization.');
+        return;
+      }
       setResendStatus({
         success: true,
-        message: res?.message || 'Verification status updated.',
+        message: res?.message || 'Verification email sent. Please check your inbox and click the verification link.',
       });
     } catch (err) {
       setResendStatus({

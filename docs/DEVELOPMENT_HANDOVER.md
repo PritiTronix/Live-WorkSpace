@@ -1,8 +1,8 @@
 # Link-Workspace — Development Handover & Synchronized Context
 
 **Branch:** `feature/phase1-remaining-development` (synchronized from `main`)  
-**Database:** Shared Neon PostgreSQL (`alembic` current and head on Neon: `029_add_teams_and_team_members`, verified read-only)  
-**Collaboration:** Preserve both Ashlesha's and Priti's existing implementations; Bhavesh manages `main`, production deployment, and Git operations.
+**Database:** Shared Neon PostgreSQL (`alembic` current and head on Neon: `030_google_oauth_identity`, verified read-only)  
+**Collaboration:** Preserve both Ashlesha's and Priti's existing implementations; Bhavesh manages `main`, production deployment, DB cleanup, and Git operations.
 
 ---
 
@@ -108,28 +108,47 @@
   - **Residual Legacy Membership Gating (`audit_logs.py`, `dashboard.py`, `rca.py`, `users.py`, `workforce.py`):** Gated remaining unconditional `User.organization_id == org_id` fallback queries behind `LEGACY_MEMBERSHIP_FALLBACK_ENABLED` (default `False`) and excluded non-active `Membership.status != "active"` users across audit actors, dashboard export assignees, RCA reviewer lookups, team directory listing, and workforce summaries.
   - **Attachment Header Sanitization (`discussions.py`, `tickets.py`):** Reused `_safe_header_filename` from `files.py` on ticket and discussion attachment download/preview `Content-Disposition` headers.
   - **Query Bounds & Frontend Mount Optimization (`analytics.py`, `audit_logs.py`, `TeamMembersPage.jsx`):** Pushed `Ticket.created_at >= prev_window_start` into SQL `WHERE` in `/analytics/dashboard`, added `limit: int = Query(200, ge=1, le=500)` `.limit(limit)` to `/audit-logs/summary-legacy`, and removed `currentUser?.id` dependency churn in `TeamMembersPage.jsx` (`useEffect` via `currentUserIdRef`) to prevent duplicate initial API fetches and duplicate WebSocket connect/disconnect cycles.
-  - **Verification:** Read-only Neon verification confirmed `029_add_teams_and_team_members` tables (`teams`, `team_members`), 7 FKs, and indexes/unique constraints (`uq_teams_org_name_lower`, `uq_team_members_team_user`). `pip check` found zero broken package requirements (no local CVE scanner installed; vulnerability DB audit unverified locally). Esbuild JS/JSX transform + relative import check passed across all 221 files in `frontend/src` (`parseErrors: []`, `importErrors: []`). All 44 isolated regression tests across 8 backend suites passed (`test_security_perf_batch14.py` plus Batch 10B, membership security, Batch 1 RBAC/security, Batch 12 SLA scheduler, Batch 2 RCA, Batch 8 mandatory ack alerts, and Batch 13 exports/teams).
+  - **Verification:** Read-only Neon verification confirmed `029_add_teams_and_team_members` tables (`teams`, `team_members`), 7 FKs, and indexes/unique constraints (`uq_teams_org_name_lower`, `uq_team_members_team_user`). All 44 isolated regression tests across 8 backend suites passed.
+
+- **Batch 15 — DB Connectivity, Pool Sizing & WebSocket Lifecycle (Completed):**
+  - Updated `DATABASE_URL` normalization to preserve SSL query handling cleanly without breaking `?channel_binding` stripping, tuned async engine pooling, ensured short-lived WebSocket DB sessions release connections before idle waits, and added sanitized `503` responses with CORS headers on transient DB outages (`test_db_connectivity_batch15.py`).
+
+- **Batch 16 — Transactional Brevo Email Integration (Completed & Live Verified for Registration/Verification/Reset):**
+  - Added centralized async Brevo client (`backend/app/services/email_service.py`) and HTML/text templates (`email_templates.py`), enforcing `REQUIRE_EMAIL_VERIFICATION=True` in production (`config.py`), trusted `FRONTEND_BASE_URL` links, non-blocking assignment/SLA notification emails respecting user/workspace preferences, and no secret/token logging. Registration, live Brevo delivery, email verification, org onboarding, and forgot/reset password passed live manual checks (`12/12`).
+
+- **BUG-007 & BUG-008 Stability Corrections (Completed):**
+  - **BUG-007:** Fixed unbounded WebSocket reconnect & `/auth/csrf` `401` retry cascades in `frontend/src/services/api.js` / `ticketsService.js` (bounded exponential backoff + jitter, tab-level socket deduplication, clean teardown on logout/org switch), removed blocking `v7_startTransition` navigation stalls in React Router, and resolved the `Maximum update depth exceeded` render loop in `FileUploadModal.jsx` when closed or given unstable `projects` props.
+  - **BUG-008:** Fixed missing `searchQuery` state declaration causing `ReferenceError` in `TicketsDashboardPage.jsx` with isolated frontend regression tests.
+
+- **Batch 17 — Google OAuth 2.0 / OIDC Integration (Implemented; Pending Google Cloud URI Setup):**
+  - Implemented backend authorization-code + PKCE + `state` + `nonce` + JWKS verification flow (`backend/app/services/google_oauth.py`, `backend/app/routes/auth.py`, `030_google_oauth_identity`), requiring explicit authenticated linking rather than silent email merge, preserving HttpOnly cookies/CSRF/sessions, and connecting `LoginPage.jsx`, `RegisterPage.jsx`, and `GoogleCallbackPage.jsx`. Tested cleanly against mocked Google responses (`test_google_oauth_batch17.py`).
+
+- **Batch 18 — Persistent Object Storage & Correctness Review (Implemented; Live Read/List Verified):**
+  - Added centralized S3-compatible + local storage service (`backend/app/services/storage_service.py` using `boto3` path-style SigV4 with bounded timeouts, no silent local fallback on S3 `503`, tenant-scoped keys, and post-commit deletion ordering with explicit `503 storage_cleanup_failed` reporting). Integrated project documents (`files.py`), ticket/discussion attachments (`tickets.py`, `discussions.py`), real binary task attachments (`tasks.py`, `taskService.js`, `CommentComposerAndAttachmentPicker.jsx`), user avatars (`users.py`), and org logos (`settings.py`), with anti-resurrection guards (`avatar_url`/`logo_path` DB checks) and idempotent legacy migration CLI (`backend/scripts/migrate_local_storage_to_s3.py`).
+  - Live Neon S3 endpoint connectivity passed read-only `head_bucket` & `list_objects_v2` (`HTTP 200`); live write/delete permissions remain unverified until controlled manual testing.
+
+- **Batch 20 — Final Build, Documentation & Deployment Readiness (Completed Audit; Lead Cutover Actions Pending):**
+  - Added missing `pillow>=10.3.0` (and verified `boto3>=1.34.0`) across root `requirements.txt` and `backend/requirements.txt`; fixed production startup `AttributeError` (`validate_google_oauth_config().enabled` in `main.py`), rejected `DEBUG=True` in production (`config.py`), kept OpenAPI/Swagger UI disabled in production regardless of `DEBUG`, guarded `030_google_oauth_identity.py` against minimal schemas without `hashed_password`, mitigated React Router `<Link>`/`useNavigate` backslash/tab open-redirect vectors across `LoginPage.jsx`/`RegisterPage.jsx`/`GoogleCallbackPage.jsx` via `sanitizeInternalRedirect`, moved Render `alembic upgrade head` to `preDeployCommand`, and aligned `Dockerfile`, `render.yaml`, `docker-compose.yml`, and `.env.example` to single-worker `--workers 1 --proxy-headers`.
 
 ---
 
-## 3. Deferred Integrations
+## 3. Deferred Integrations & Operational Limitations
 
-Do **not** implement fake workarounds, request credentials, or start these integrations unless explicitly approved:
-- **AWS / Neon S3-Compatible Object Storage:** Storage adapter/connectivity and task attachment binary upload/download are deferred; local file storage remains in use.
-- **Brevo Email Delivery:** Email sending, OTP/verification-link ownership confirmation, and email notifications are deferred; never fake email delivery.
-- **Redis:** Distributed WebSocket, multi-worker pub/sub, and distributed rate limiting are deferred; preserve single-process real-time sync, process-local rate limiting, and polling fallbacks.
-- **DNS Mail-Routing Checks:** Deferred (`dnspython` not installed; non-blocking cached MX/A/AAAA check with Null MX rejection and transient DNS failure tolerance recommended only when approved).
+Do **not** implement fake workarounds or deploy multi-worker topologies without addressing these constraints:
+- **Redis (Intentionally Deferred):** WebSocket rooms (`WorkspaceWebSocketManager`) and rate-limit stores (`RateLimitMiddleware`, `LoginAttemptThrottle`) are process-local in memory. Production must deploy with **`--workers 1`** until Redis pub/sub & shared rate-limit stores are introduced.
+- **Durable Email Retry Queue (No Redis/Worker Queue):** Brevo transactional emails execute inline asynchronously without background durability; provider outages log safely and fail cleanly without rolling back DB state.
+- **DNS Mail-Routing Checks (`dnspython`):** Deferred; syntax validation + Brevo verification confirm ownership.
+- **Same-Site vs Cross-Site Cookies:** Prefer same-site custom domain subdomains (`AUTH_COOKIE_SAMESITE=lax`); cross-site domains (`*.pages.dev` + `*.onrender.com`) rely on `SameSite=None`, which Safari ITP / strict privacy browsers can block.
+- **Dependency Advisories (`npm audit` & `pip-audit`):**
+  - `react-router` / `react-router-dom@6.30.6` (`npm audit`: 1 moderate, 1 high; upgrade to `react-router-dom@7.18.7+` is a breaking major change tracked for post-v1; open-redirect vectors via backslashes/tabs are mitigated in auth redirects, and SSR hydration `deserializeErrors()` is N/A for client SPA).
+  - `pip-audit --local`: `ecdsa 0.19.2` (`PYSEC-2026-1325`, no upstream fix — ECDSA signing not used for HS256 JWTs), `python-jose 3.5.0` (`PYSEC-2026-4298`, no patched release published yet — evaluate migration to `PyJWT` post-v1), and dev-only `tornado 6.6` (`CVE-2026-126347`, fix `6.6.1`, absent from `requirements.txt`).
 
 ---
 
-## 4. Remaining Development Roadmap
+## 4. Remaining Lead & QA Actions Before Production Go-Live
 
-### Phase 1 (Pending Batches — Do Not Start Until Prompted)
-- **Batch 13:** Completed (Migration `029_add_teams_and_team_members` applied & verified on Neon).
-- **Batch 14 — Application Security & Performance Improvements:** Completed.
-- **Post-Batch 14:** Combined comprehensive browser-level manual testing, consolidated bug reporting, and targeted bug fixes.
-- **Batch 15 — Complete Functional & Regression Testing** (Do not start until prompted.)
-
-### Phase 2 & Phase 3
-- **Phase 2:** Deferred external integrations (S3-compatible object storage, Brevo, Redis), subject to approval and availability.
-- **Phase 3:** Final integration testing, documentation, and development handover.
+- Configure authorized Google OAuth redirect URIs in Google Cloud Console (`https://<api-domain>/api/v1/auth/google/callback` and `http://localhost:8000/api/v1/auth/google/callback`) and test live Google Sign-In/linking.
+- Perform controlled live Neon S3 upload/download/preview/delete testing to verify `PutObject`/`GetObject`/`DeleteObject` permissions.
+- Complete remaining organization onboarding, invitation, tenant-isolation, and Batch 19 module-wise manual tests.
+- Inspect browser console errors observed immediately after automatic token refresh.
+- Rotate any secrets/credentials prior to cutover, perform production DB cleanup, deploy, and execute post-deploy `/health`, `/health/db`, and end-to-end smoke verification.

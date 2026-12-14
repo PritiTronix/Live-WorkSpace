@@ -315,9 +315,9 @@ Ensure `myenv` is activated and run from the workspace root:
 uvicorn backend.app.main:app --host 0.0.0.0 --port 8000 --reload
 ```
 - API Base URL: `http://localhost:8000/api/v1`
-- OpenAPI Swagger UI: `http://localhost:8000/api/v1/docs`
-- ReDoc Documentation: `http://localhost:8000/api/v1/redoc`
-- Health Check: `http://localhost:8000/api/v1/health`
+- OpenAPI Swagger UI (dev/test only; disabled in `ENVIRONMENT=production` unless `DEBUG=True`): `http://localhost:8000/api/v1/docs`
+- ReDoc Documentation (dev/test only): `http://localhost:8000/api/v1/redoc`
+- Health Check: `http://localhost:8000/health` and `http://localhost:8000/health/db`
 
 ### 2. Run the Frontend Development Server
 In a separate terminal:
@@ -326,9 +326,7 @@ cd frontend
 npm run dev
 ```
 - Client Application: `http://localhost:5173`
-- **Default Administrator Credentials:**
-  - **Owner / Founder:** `bhaveshburad729@gmail.com` | **Password:** `bhavesh729` (Bhavesh Burad)
-  - **Admin / Co-Founder:** `shubhaam.tronix365@gmail.com` | **Password:** `shubham` (Shubhaam Tronix)
+- Provision initial accounts locally via UI registration (`/register`) or explicit lead-approved seed scripts; never store real user credentials in repository files.
 
 ### 3. Database Management Scripts (Migrations, Seeding, Cleaning & Reset)
 Industrial-grade automation scripts located in `backend/scripts/`:
@@ -375,45 +373,63 @@ Generates optimized, minified production assets in `frontend/dist/`.
 
 ## Testing Strategy & Test Results
 
-### Automated Pytest Suite
-Execute full integration and security tests directly against Neon PostgreSQL:
-```bash
-.\myenv\Scripts\pytest.exe -v
+### Isolated Automated Test Suites
+All automated suites under `backend/tests/` use isolated in-memory SQLite databases and mocked external providers (Brevo HTTP transport, Google OAuth HTTP/JWKS, and in-memory `MockS3Client`). **Never run automated tests against the shared Neon PostgreSQL database or live Neon S3 bucket.**
+
+```powershell
+# Isolated Batch 14-18 backend suites
+python -m pytest backend/tests/test_brevo_email_batch16.py backend/tests/test_google_oauth_batch17.py backend/tests/test_object_storage_batch18.py backend/tests/test_security_perf_batch14.py backend/tests/test_db_connectivity_batch15.py -v --tb=short
+
+# Isolated auth/session/attachment/profile/settings regression suites
+python -m pytest backend/tests/test_auth_sessions_invitations_batch10b.py backend/tests/test_membership_session_security.py backend/tests/test_ticket_attachments.py backend/tests/test_discussion_attachments.py backend/tests/test_batch6_profile_and_appearance.py backend/tests/test_workspace_settings.py -q --tb=short
+
+# Frontend automated unit/regression tests
+$tests = Get-ChildItem -Path frontend/src -Recurse -Filter *.test.js | ForEach-Object { $_.FullName }; node --test $tests
 ```
 
-### Test Verification Status:
-- `tests/backend/test_integration.py` $\rightarrow$ **9 PASSED** (Health, Task CRUD, Unauthenticated 401 Rejections, Notifications, SLA, Multi-Tenant Isolation, RBAC Authorization).
-- `tests/backend/test_security_rbac.py` $\rightarrow$ **6 PASSED** (Password Strength Enforcement, Bcrypt 12-Round Hashing, JWT Lifecycle, Refresh Token Endpoint, RBAC Hierarchy Matrix, SQL Injection Immunity).
-- **Total: 15 PASSED (100% Success Rate in 64s).**
+### Batch 20 Automated Verification Status:
+- **Frontend Unit/Regression Tests (`node --test`):** **71 passed, 0 failed** (`7.02s`).
+- **Frontend Production Build (`vite build`):** **Passed** (`65s`, `1769` modules transformed).
+- **Isolated Backend Suites (37 of 38 files under `backend/tests/`):** **196 passed, 0 failed, 1 unsafe file skipped** across chunked SQLite/mocked runs (`46` Group 1 + `35` Group 2 + `50` Group 3 + `33` Batch 14–18 + `32` Auth/Media/Settings). `test_organization_onboarding_phase1.py` is **skipped** because it connects directly to `DATABASE_URL` (shared Neon PostgreSQL).
 
 ---
 
 ## Environment Variables & Secrets Management
 
-All sensitive credentials and environment-specific parameters are stored in `.env` (excluded from Git via `.gitignore`). Never commit `.env` or plain text secrets to version control.
+All sensitive credentials and environment-specific parameters are stored in `.env` (excluded from Git via `.gitignore`) or `.env.example` placeholders. Never commit `.env` or plain text secrets to version control.
 
 | Variable Name | Required | Example Placeholder | Description |
 | :--- | :--- | :--- | :--- |
-| `ENVIRONMENT` | Yes | `production` | Runtime environment (`development`, `staging`, `production`) |
-| `DEBUG` | Yes | `False` | Disables interactive debug stack traces in production |
+| `ENVIRONMENT` | Yes | `production` | Runtime environment (`development`, `testing`, `production`) |
+| `DEBUG` | Yes | `False` | Rejected if `True` in `production`; API docs are always disabled in prod |
 | `HOST` | Yes | `0.0.0.0` | Backend bind host address |
 | `PORT` | Yes | `8000` | Backend server listening port |
 | `API_V1_PREFIX` | Yes | `/api/v1` | URL routing prefix for API version 1 |
-| `SECRET_KEY` | **Yes** | `your_secret_key_32_bytes_hex` | Cryptographic secret for cookies & session tokens |
-| `JWT_SECRET` | **Yes** | `your_jwt_secret_32_bytes_hex` | Secret key for JWT signature verification |
+| `PUBLIC_API_BASE_URL` | **Prod Yes** | `https://api.yourdomain.com` | Trusted public API URL (used for OAuth callbacks) |
+| `FRONTEND_BASE_URL` | **Prod Yes** | `https://app.yourdomain.com` | Trusted frontend URL (used for Brevo email links & OAuth redirects) |
+| `SECRET_KEY` | **Yes** | `<32+-char-random-secret>` | Required >=32-char non-default key for sessions & CSRF HMAC |
+| `JWT_SECRET` | **Yes** | `<32+-char-random-jwt-secret>` | Required >=32-char non-default key for JWT signing |
 | `ALGORITHM` | Yes | `HS256` | JWT cryptographic signing algorithm |
-| `ACCESS_TOKEN_EXPIRE_MINUTES` | Yes | `1440` | Lifespan of JWT access tokens in minutes |
-| `REFRESH_TOKEN_EXPIRE_DAYS` | Yes | `7` | Lifespan of refresh tokens in days |
-| `DATABASE_URL` | **Yes** | `postgresql+asyncpg://<user>:<pwd>@<host>/<db>?ssl=require` | Asynchronous Neon PostgreSQL connection URI |
-| `DATABASE_URL_POOLED` | No | `postgresql+asyncpg://<user>:<pwd>@<host-pooler>/<db>?ssl=require` | Pooled Neon PgBouncer connection URI |
-| `SYNC_DATABASE_URL` | Yes | `postgresql+psycopg2://<user>:<pwd>@<host>/<db>?sslmode=require` | Synchronous PostgreSQL URI for Alembic migrations |
-| `BACKEND_CORS_ORIGINS` | Yes | `["https://app.yourdomain.com"]` | Whitelist of permitted client origins |
-| `AWS_ENDPOINT_URL_S3` | No | `https://<s3-host>` | Neon S3-compatible object storage endpoint |
-| `AWS_ACCESS_KEY_ID` | No | `<access-key>` | Object storage access key identifier |
-| `AWS_SECRET_ACCESS_KEY` | No | `<secret-key>` | Object storage secret key |
-| `S3_BUCKET` | No | `uploads` | Object storage bucket name |
-| `NEON_REALTIME_URL` | No | `https://<realtime-host>/` | Neon Realtime live subscription endpoint |
-| `NEON_REALTIME_SECRET` | No | `<realtime-secret>` | Secret key for Realtime query authorization |
+| `ACCESS_TOKEN_EXPIRE_MINUTES` | Yes | `15` | Access token TTL in minutes (capped at `15` at runtime) |
+| `REFRESH_TOKEN_EXPIRE_DAYS` | Yes | `7` | Refresh token TTL in days (capped at `7` at runtime) |
+| `REQUIRE_EMAIL_VERIFICATION` | **Prod Yes** | `true` | Mandatory email verification (`false` fails startup in production) |
+| `AUTH_COOKIE_SAMESITE` | Yes | `none` / `lax` | `none` for cross-site HTTPS SPA+API; `lax` for same-site |
+| `AUTH_COOKIE_SECURE` | **Prod Yes** | `true` | Automatically `true` in production (required when `SameSite=none`) |
+| `DATABASE_URL` | **Yes** | `postgresql://<user>:<pwd>@<host>/<db>?sslmode=require` | Single PostgreSQL URI (async/sync/Alembic URLs auto-derived) |
+| `BACKEND_CORS_ORIGINS` | **Yes** | `["https://app.yourdomain.com"]` | Explicit JSON origin list (`*` rejected in production) |
+| `TRUSTED_PROXY_IPS` | Prod Rec | `["10.0.0.0/8"]` | Proxy IPs/CIDRs trusted for `X-Forwarded-Proto` / `X-Forwarded-For` |
+| `BREVO_API_KEY` | Mail Yes | `<brevo-api-key>` | Brevo API key for verification, reset, invites & notifications |
+| `BREVO_SENDER_EMAIL` | Mail Yes | `no-reply@example.com` | Verified Brevo sender email address |
+| `GOOGLE_CLIENT_ID` | OAuth | `<google-client-id>` | Google Cloud OAuth 2.0 Client ID |
+| `GOOGLE_CLIENT_SECRET` | OAuth | `<google-client-secret>` | Google Cloud OAuth 2.0 Client Secret |
+| `GOOGLE_REDIRECT_URI` | OAuth | `https://api.yourdomain.com/api/v1/auth/google/callback` | Exact HTTPS callback registered in Google Cloud Console |
+| `STORAGE_PROVIDER` | **Prod Yes** | `s3` | `s3` for persistent S3-compatible storage; `local` for dev only |
+| `AWS_ENDPOINT_URL_S3` | S3 Yes | `https://<s3-host>` | S3-compatible object storage endpoint (path-style enforced) |
+| `AWS_ACCESS_KEY_ID` | S3 Yes | `<access-key>` | Object storage access key |
+| `AWS_SECRET_ACCESS_KEY` | S3 Yes | `<secret-key>` | Object storage secret key |
+| `AWS_REGION` | S3 Yes | `ap-southeast-1` | Object storage region |
+| `S3_BUCKET` | S3 Yes | `uploads` | Private object storage bucket name |
+| `SLA_BACKGROUND_MONITOR_ENABLED` | Optional | `false` / `true` | Explicit opt-in SLA monitor (`false` locally; enable on single worker in prod) |
 
 ---
 
@@ -425,10 +441,10 @@ All sensitive credentials and environment-specific parameters are stored in `.en
 > 2. **Git Protection**: Comprehensive `.gitignore` ignores all `.env*` files, private keys (`*.pem`, `*.key`), certificates (`*.crt`), credentials, and build directories.
 > 3. **SQL Injection Resilience**: All database queries strictly utilize SQLAlchemy 2.0 ORM expressions (`select`, `where`, `join`, `or_`) with parameterized bind variables. Raw SQL string concatenation is strictly forbidden. User search inputs sanitize wildcards (`%` and `_`).
 
-### 1. JWT Authentication & Refresh Token Rotation
-- **Token Claims**: Access tokens encode `jti` (unique UUIDv4 to prevent replay attacks), `iat` (issued-at), `nbf` (not-before), `exp` (expiration), `sub` (user UUID), `role` (user role), `org_id` (organization tenant context), and `email`.
-- **Refresh Token Lifecycle**: Dedicated long-lived refresh tokens (`type: "refresh"`) can be exchanged at `/api/v1/auth/refresh-token` to issue new access tokens seamlessly without re-prompting users for credentials.
-- **Frontend Axios Interceptor**: Automatically injects Bearer token on all requests. When receiving a `401 Unauthorized`, it transparently attempts silent token refresh via `/auth/refresh-token`, retries the failed request, or logs the user out cleanly if the session has expired.
+### 1. HttpOnly Cookies, CSRF Protection & Refresh Token Rotation
+- **Server-Side Sessions & Claims**: Short-lived JWT access tokens (15m max TTL) include `jti`, `iat`, `nbf`, `exp`, `sub`, `sid` (`AuthSession.id`), and `tv` (`User.token_version`), delivered via `HttpOnly` cookies (`lw_access_token`, `lw_refresh_token`) alongside session-bound double-submit CSRF tokens (`lw_csrf_token` / `X-CSRF-Token`).
+- **Atomic Rotation & Replay Detection**: `POST /api/v1/auth/refresh-token` rotates single-use SHA-256 hashed refresh tokens atomically in PostgreSQL; token replay revokes the entire `AuthSession`.
+- **Frontend Auth Sync**: `frontend/src/services/api.js` never stores JWTs in `localStorage`/`sessionStorage`; concurrent `401` refreshes are deduplicated and synchronized across browser tabs using `navigator.locks` + `BroadcastChannel`.
 
 ### 2. Standardized Role-Based Access Control (RBAC)
 Role hierarchy is enforced numerically via `ROLE_HIERARCHY`:
@@ -536,12 +552,22 @@ The Live Workspace system is architected for turnkey, zero-downtime hosting usin
 For complete step-by-step instructions, see the dedicated [Production Deployment Guide](docs/DEPLOYMENT_GUIDE.md).
 
 ### 1. Render Blueprint (`render.yaml`)
-A native `render.yaml` file is placed in the project root. It automates:
-- Dependency installation (`pip install -r requirements.txt`)
-- Production ASGI server startup (`uvicorn backend.app.main:app --host 0.0.0.0 --port $PORT --workers 2`)
+A native `render.yaml` file is placed in the project root. It configures:
+- Build step (`pip install -r requirements.txt`) followed by controlled pre-deploy migration (`preDeployCommand: "python -m alembic upgrade head"` to `030_google_oauth_identity`) before traffic cutover
+- Production ASGI server startup (`uvicorn backend.app.main:app --host 0.0.0.0 --port $PORT --workers 1 --proxy-headers` — single worker required while WebSockets and rate limits remain in-memory without Redis)
 - Automated health monitoring on `/health`
 - Cryptographic generation of `SECRET_KEY` and `JWT_SECRET`
-- Zero database mutations: connects directly to your existing hosted database without running migrations or seeding
+- Persistent S3 object storage (`STORAGE_PROVIDER=s3`) and explicit `sync: false` secrets for Brevo, Google OAuth, and Neon PostgreSQL
+
+#### Legacy Local File Migration (On-Demand Only)
+If pre-Batch-18 local uploads exist on disk before switching to `STORAGE_PROVIDER=s3`, use the explicit idempotent migration utility only after lead approval:
+```bash
+# 1. Inspect missing objects without modifying S3 or DB (default dry-run):
+python -m backend.scripts.migrate_local_storage_to_s3 --dry-run
+
+# 2. Apply only after lead sign-off:
+python -m backend.scripts.migrate_local_storage_to_s3 --apply
+```
 
 ### 2. Cloudflare Pages Configuration
 - **Framework Preset**: Vite

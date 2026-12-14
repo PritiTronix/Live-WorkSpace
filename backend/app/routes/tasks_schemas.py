@@ -69,6 +69,7 @@ class TaskAttachmentRead(BaseSchema):
     file_size: int
     mime_type: str
     storage_key: str
+    file_url: Optional[str] = None
     uploader_id: str
     task_id: str
     created_at: datetime

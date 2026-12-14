@@ -8,6 +8,7 @@ import logging
 import secrets
 from datetime import datetime, timezone, timedelta
 from typing import List, Dict, Any, Optional
+from urllib.parse import quote
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status, UploadFile, File, Query
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
@@ -23,6 +24,17 @@ from backend.app.database import get_db
 from backend.app.dependencies import get_current_active_user, get_current_user_id, require_roles, oauth2_scheme
 from backend.app.core.security import decode_jwt_token, verify_password, get_password_hash, generate_opaque_token, hash_token_sha256
 from backend.app.services.auth_sessions import clear_auth_cookies, is_auth_session_active, revoke_all_user_sessions
+from backend.app.services.email_service import email_service, validate_brevo_config
+from backend.app.services.email_templates import render_invitation_email
+from backend.app.services.storage_service import (
+    StorageError,
+    build_avatar_key,
+    build_avatar_prefix,
+    build_binary_response,
+    raise_post_commit_cleanup_failure,
+    storage_service,
+    validate_storage_configuration,
+)
 from backend.app.models import (
     AuditLog, User, Ticket, Task, ProjectMember, Project, UserInvitation,
     ProjectActivity, Organization, RCARecord, Membership, WorkspaceSetting
@@ -70,24 +82,16 @@ logger = logging.getLogger("tronix.users")
 router = APIRouter()
 
 AVATARS_DIR = os.path.abspath(os.path.join(settings.UPLOAD_DIR, "avatars"))
-os.makedirs(AVATARS_DIR, exist_ok=True)
 
 
-def delete_user_avatar_file(user_id: str) -> None:
-    """Delete any avatar files on disk belonging to user_id."""
-    if not os.path.isdir(AVATARS_DIR):
-        return
-    prefix = f"avatar_{user_id}_"
-    try:
-        for fname in os.listdir(AVATARS_DIR):
-            if fname.startswith(prefix):
-                fpath = os.path.join(AVATARS_DIR, fname)
-                try:
-                    os.remove(fpath)
-                except Exception as e:
-                    logger.warning("Failed to delete old avatar file %s: %s", fpath, e)
-    except Exception as e:
-        logger.warning("Error scanning avatar directory for user %s: %s", user_id, e)
+async def delete_user_avatar_file(user_id: str, exclude_key: Optional[str] = None) -> None:
+    """Delete avatar objects in configured storage (and any legacy local files) for user_id."""
+    await storage_service.delete_prefix(
+        build_avatar_prefix(user_id),
+        exclude_key=exclude_key,
+        legacy_dir=AVATARS_DIR,
+        legacy_prefix=f"avatar_{user_id}_",
+    )
 
 
 
@@ -368,11 +372,16 @@ async def _process_user_profile_update(
         current_user.phone = payload.phone.strip() if payload.phone else None
     if "slack_handle" in fields_set:
         current_user.slack_handle = payload.slack_handle.strip().lstrip("@") if payload.slack_handle else None
+    cleared_avatar = False
     if "avatar_url" in fields_set:
         clean_avatar = payload.avatar_url.strip() if payload.avatar_url else ""
         if not clean_avatar:
-            delete_user_avatar_file(current_user.id)
+            try:
+                validate_storage_configuration()
+            except StorageError as exc:
+                raise exc.to_http_exception() from exc
             current_user.avatar_url = None
+            cleared_avatar = True
         else:
             current_user.avatar_url = clean_avatar
     if "timezone" in fields_set:
@@ -384,6 +393,11 @@ async def _process_user_profile_update(
 
     await db.commit()
     await db.refresh(current_user)
+    if cleared_avatar:
+        try:
+            await delete_user_avatar_file(current_user.id)
+        except StorageError as exc:
+            raise_post_commit_cleanup_failure("User avatar", current_user.id, exc)
     return await build_user_profile_response(current_user, db)
 
 
@@ -466,22 +480,38 @@ async def _process_avatar_upload(current_user: User, file: UploadFile, db: Async
 
     reencoded = out_buffer.getvalue()
 
-    # Delete previous avatar file
-    delete_user_avatar_file(current_user.id)
+    # Upload new avatar first, commit DB update, then remove previous objects
+    ts_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+    random_hex = uuid.uuid4().hex[:8]
+    filename = f"avatar_{current_user.id}_{ts_ms:013d}{random_hex}.{ext}"
+    object_key = build_avatar_key(current_user.id, filename)
+    content_type = "image/jpeg" if ext in ("jpg", "jpeg") else ("image/png" if ext == "png" else "image/webp")
 
-    # Save to disk with random filename
-    random_hex = uuid.uuid4().hex
-    filename = f"avatar_{current_user.id}_{random_hex}.{ext}"
-    dest_path = os.path.abspath(os.path.join(AVATARS_DIR, filename))
-    if not dest_path.startswith(AVATARS_DIR):
-        raise HTTPException(status_code=400, detail="Invalid destination path.")
-
-    with open(dest_path, "wb") as f_out:
-        f_out.write(reencoded)
+    try:
+        await storage_service.put_bytes(
+            object_key,
+            reencoded,
+            content_type=content_type,
+        )
+    except StorageError as exc:
+        raise exc.to_http_exception()
 
     current_user.avatar_url = generate_avatar_signed_url(current_user.id)
-    await db.commit()
+    try:
+        await db.commit()
+    except Exception:
+        await db.rollback()
+        try:
+            await storage_service.delete(object_key)
+        except Exception:
+            pass
+        raise
     await db.refresh(current_user)
+
+    try:
+        await delete_user_avatar_file(current_user.id, exclude_key=object_key)
+    except StorageError as exc:
+        logger.warning("Failed to clean up previous avatar object(s) for user %s: %s", current_user.id, exc.code)
 
     return await build_user_profile_response(current_user, db)
 
@@ -492,10 +522,17 @@ async def delete_my_avatar(
     db: AsyncSession = Depends(get_db)
 ):
     """Remove user avatar and reset to initials."""
-    delete_user_avatar_file(current_user.id)
+    try:
+        validate_storage_configuration()
+    except StorageError as exc:
+        raise exc.to_http_exception() from exc
     current_user.avatar_url = None
     await db.commit()
     await db.refresh(current_user)
+    try:
+        await delete_user_avatar_file(current_user.id)
+    except StorageError as exc:
+        raise_post_commit_cleanup_failure("User avatar", current_user.id, exc)
     return await build_user_profile_response(current_user, db)
 
 
@@ -514,10 +551,17 @@ async def delete_user_avatar_by_id(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="You are not authorized to delete another user's avatar."
         )
-    delete_user_avatar_file(current_user.id)
+    try:
+        validate_storage_configuration()
+    except StorageError as exc:
+        raise exc.to_http_exception() from exc
     current_user.avatar_url = None
     await db.commit()
     await db.refresh(current_user)
+    try:
+        await delete_user_avatar_file(current_user.id)
+    except StorageError as exc:
+        raise_post_commit_cleanup_failure("User avatar", current_user.id, exc)
     return await build_user_profile_response(current_user, db)
 
 
@@ -591,6 +635,8 @@ async def get_user_avatar_file(
             )
 
         if caller.id == user_id:
+            if not caller.avatar_url:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Avatar image not found")
             authorized = True
         else:
             caller_ctx = await resolve_user_membership_context(caller, db=db, check_pending_invite=True)
@@ -620,6 +666,8 @@ async def get_user_avatar_file(
                     status_code=status.HTTP_403_FORBIDDEN,
                     detail="You are not authorized to access avatars outside your active organization.",
                 )
+            if not target_user.avatar_url:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Avatar image not found")
             authorized = True
 
     if not authorized:
@@ -630,33 +678,32 @@ async def get_user_avatar_file(
         )
 
     if used_signed_url:
-        target_active_res = await db.execute(select(User.is_active).where(User.id == user_id))
-        target_active = target_active_res.scalar_one_or_none()
-        if not target_active:
+        target_row = (
+            await db.execute(select(User.is_active, User.avatar_url).where(User.id == user_id))
+        ).first()
+        if not target_row or not target_row[0] or not target_row[1]:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Avatar image not found")
 
-    # Locate avatar file
-    prefix = f"avatar_{user_id}_"
-    found_file = None
-    if os.path.isdir(AVATARS_DIR):
-        for fname in os.listdir(AVATARS_DIR):
-            if fname.startswith(prefix):
-                found_file = os.path.join(AVATARS_DIR, fname)
-                break
+    try:
+        obj = await storage_service.get_latest_by_prefix(
+            build_avatar_prefix(user_id),
+            legacy_dir=AVATARS_DIR,
+            legacy_prefix=f"avatar_{user_id}_",
+        )
+    except StorageError as exc:
+        raise exc.to_http_exception()
 
-    if not found_file or not os.path.isfile(found_file):
+    if not obj:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Avatar image not found")
 
-    ext = os.path.splitext(found_file)[1].lower()
+    ext = os.path.splitext(obj.key)[1].lower()
     media_type = "image/jpeg" if ext in (".jpg", ".jpeg") else ("image/png" if ext == ".png" else "image/webp")
 
-    return FileResponse(
-        found_file,
-        media_type=media_type,
-        headers={
-            "X-Content-Type-Options": "nosniff",
-            "Cache-Control": "private, max-age=3600"
-        }
+    return build_binary_response(
+        obj,
+        inline=True,
+        media_type_override=media_type,
+        cache_control="private, max-age=3600",
     )
 
 
@@ -739,7 +786,7 @@ async def change_password(
     db: AsyncSession = Depends(get_db)
 ):
     """Change authenticated user password and invalidate all active sessions."""
-    if not verify_password(payload.current_password, current_user.hashed_password):
+    if not current_user.hashed_password or not verify_password(payload.current_password, current_user.hashed_password):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Current password verification failed",
@@ -897,6 +944,7 @@ async def invite_member(
                 )
 
     validated_project_id: Optional[str] = None
+    project_name: Optional[str] = None
     if payload.project_id:
         p_res = await db.execute(
             select(Project).where(
@@ -911,15 +959,24 @@ async def invite_member(
                 detail="Target project not found in this organization.",
             )
         validated_project_id = proj.id
+        project_name = proj.name
 
-    if not getattr(settings, "MANUAL_INVITATION_LINKS_ENABLED", False):
+    brevo_cfg = validate_brevo_config()
+    frontend_base = settings.resolve_frontend_base_url()
+    can_send_email = bool(brevo_cfg.valid and frontend_base)
+    manual_links_enabled = bool(getattr(settings, "MANUAL_INVITATION_LINKS_ENABLED", False))
+
+    if not can_send_email and not manual_links_enabled:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail={
-                "code": "email_delivery_unavailable",
+                "code": brevo_cfg.error_code or "email_delivery_unavailable",
                 "message": "Outbound invitation email delivery is currently unavailable and manual invitation links are not enabled.",
             },
         )
+
+    org_res = await db.execute(select(Organization.name).where(Organization.id == org_id))
+    org_name = org_res.scalar_one_or_none() or "Live Workspace"
 
     raw_token = generate_opaque_token(32)
     token_hash = hash_token_sha256(raw_token)
@@ -969,9 +1026,86 @@ async def invite_member(
         raise
     await db.refresh(invitation)
 
+    role_labels = {
+        "owner": "Organization Owner",
+        "admin": "Administrator",
+        "manager": "Manager",
+        "lead": "Team Lead",
+        "member": "Member",
+        "viewer": "Viewer",
+    }
+    role_label = role_labels.get(invite_role, invite_role.title())
+    inviter_name = (current_user.display_name or current_user.full_name or current_user.email).strip()
+
+    if can_send_email:
+        invite_url = f"{frontend_base.rstrip('/')}/auth/accept-invitation?token={quote(raw_token, safe='')}"
+        rendered = render_invitation_email(
+            organization_name=org_name,
+            inviter_name=inviter_name,
+            role_label=role_label,
+            invite_url=invite_url,
+            expires_days=7,
+            project_name=project_name,
+            note=payload.note.strip()[:500] if payload.note and payload.note.strip() else None,
+        )
+        send_res = await email_service.send_email(
+            to_email=email_clean,
+            subject=rendered.subject,
+            html_content=rendered.html_content,
+            text_content=rendered.text_content,
+            tags=["org_invitation"],
+            event_tag="org_invitation",
+        )
+        if send_res.accepted:
+            resp: Dict[str, Any] = {
+                "success": True,
+                "delivery_mode": "email",
+                "email_accepted": True,
+                "provider_message_id": send_res.provider_message_id,
+                "message": f"Invitation created and sent to {email_clean}.",
+                "invitation_id": invitation.id,
+                "expires_at": expires_at.isoformat(),
+                "email": email_clean,
+                "role": invite_role,
+            }
+            if manual_links_enabled:
+                resp["manual_invite_token"] = raw_token
+                resp["manual_invite_link"] = f"/auth/accept-invitation?token={raw_token}"
+            return resp
+
+        if manual_links_enabled:
+            return {
+                "success": True,
+                "delivery_mode": "manual_link_fallback",
+                "email_accepted": False,
+                "delivery_state": send_res.delivery_state,
+                "error_code": send_res.error_code,
+                "message": "Invitation created, but email delivery failed. Use the manual link below or resend later.",
+                "invitation_id": invitation.id,
+                "manual_invite_token": raw_token,
+                "manual_invite_link": f"/auth/accept-invitation?token={raw_token}",
+                "expires_at": expires_at.isoformat(),
+                "email": email_clean,
+                "role": invite_role,
+            }
+
+        return {
+            "success": True,
+            "delivery_mode": "delivery_failed",
+            "email_accepted": False,
+            "delivery_state": send_res.delivery_state,
+            "error_code": send_res.error_code,
+            "message": "Invitation record was created, but email delivery failed. Use Resend from Pending Invitations to retry without duplicating the invitation.",
+            "invitation_id": invitation.id,
+            "expires_at": expires_at.isoformat(),
+            "email": email_clean,
+            "role": invite_role,
+        }
+
     return {
         "success": True,
         "delivery_mode": "manual_link",
+        "email_accepted": False,
         "message": "Invitation created for manual sharing. Outbound email delivery is not configured.",
         "invitation_id": invitation.id,
         "manual_invite_token": raw_token,
@@ -1197,6 +1331,155 @@ async def revoke_invitation(
     )
     await db.commit()
     return {"success": True, "invitation_id": inv.id, "status": "revoked"}
+
+
+@router.post("/invitations/{invitation_id}/resend")
+async def resend_org_invitation(
+    invitation_id: str,
+    current_user: User = Depends(require_roles(["owner", "admin"])),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Rotate token hash & expiration on an existing pending organization invitation
+    and resend the invitation email via Brevo without creating duplicate invitation rows.
+    """
+    org_id, caller_role = await _verify_caller_org_admin_or_owner(current_user, db)
+    res = await db.execute(
+        select(UserInvitation).where(
+            UserInvitation.id == invitation_id,
+            UserInvitation.organization_id == org_id,
+        )
+    )
+    inv = res.scalars().first()
+    if not inv:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Invitation not found in this organization.",
+        )
+
+    if (inv.status or "").strip().lower() != "pending" or inv.revoked_at is not None or inv.accepted_at is not None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Cannot resend invitation with status '{inv.status}'.",
+        )
+
+    invite_role = normalize_org_role(inv.role)
+    if invite_role == "owner" and caller_role != "owner":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only workspace owners can resend invitations with the Owner role.",
+        )
+
+    brevo_cfg = validate_brevo_config()
+    frontend_base = settings.resolve_frontend_base_url()
+    manual_links_enabled = bool(getattr(settings, "MANUAL_INVITATION_LINKS_ENABLED", False))
+    if not (brevo_cfg.valid and frontend_base) and not manual_links_enabled:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={
+                "code": brevo_cfg.error_code or "email_delivery_unavailable",
+                "message": "Outbound invitation email delivery is currently unavailable.",
+            },
+        )
+
+    org_res = await db.execute(select(Organization.name).where(Organization.id == org_id))
+    org_name = org_res.scalar_one_or_none() or "Live Workspace"
+    project_name: Optional[str] = None
+    if inv.project_id:
+        p_res = await db.execute(
+            select(Project.name).where(
+                Project.id == inv.project_id,
+                Project.organization_id == org_id,
+            )
+        )
+        project_name = p_res.scalar_one_or_none()
+
+    now = datetime.now(timezone.utc)
+    raw_token = generate_opaque_token(32)
+    inv.token = None
+    inv.token_hash = hash_token_sha256(raw_token)
+    inv.expires_at = now + timedelta(days=7)
+    db.add(
+        AuditLog(
+            id=f"aud_{uuid.uuid4().hex[:8]}",
+            organization_id=org_id,
+            actor_id=current_user.id,
+            action="invitation_resent",
+            details=f"Resent invitation {inv.id} for {inv.email}",
+            created_at=now,
+        )
+    )
+    await db.commit()
+
+    if brevo_cfg.valid and frontend_base:
+        role_labels = {
+            "owner": "Organization Owner",
+            "admin": "Administrator",
+            "manager": "Manager",
+            "lead": "Team Lead",
+            "member": "Member",
+            "viewer": "Viewer",
+        }
+        role_label = role_labels.get(invite_role, invite_role.title())
+        inviter_name = (current_user.display_name or current_user.full_name or current_user.email).strip()
+        invite_url = f"{frontend_base.rstrip('/')}/auth/accept-invitation?token={quote(raw_token, safe='')}"
+        rendered = render_invitation_email(
+            organization_name=org_name,
+            inviter_name=inviter_name,
+            role_label=role_label,
+            invite_url=invite_url,
+            expires_days=7,
+            project_name=project_name,
+            note=html.unescape(inv.note) if inv.note else None,
+        )
+        send_res = await email_service.send_email(
+            to_email=inv.email,
+            subject=rendered.subject,
+            html_content=rendered.html_content,
+            text_content=rendered.text_content,
+            tags=["org_invitation_resend"],
+            event_tag="org_invitation_resend",
+        )
+        if not send_res.accepted:
+            http_status = (
+                status.HTTP_429_TOO_MANY_REQUESTS
+                if send_res.error_code == "email_rate_limited"
+                else status.HTTP_503_SERVICE_UNAVAILABLE
+            )
+            raise HTTPException(
+                status_code=http_status,
+                detail={
+                    "code": send_res.error_code or "email_delivery_failed",
+                    "message": "Invitation could not be delivered via email right now. No duplicate invitation was created.",
+                    "invitation_id": inv.id,
+                },
+            )
+        resp: Dict[str, Any] = {
+            "success": True,
+            "delivery_mode": "email",
+            "email_accepted": True,
+            "provider_message_id": send_res.provider_message_id,
+            "invitation_id": inv.id,
+            "email": inv.email,
+            "expires_at": inv.expires_at.isoformat(),
+            "message": f"Invitation resent to {inv.email}.",
+        }
+        if manual_links_enabled:
+            resp["manual_invite_token"] = raw_token
+            resp["manual_invite_link"] = f"/auth/accept-invitation?token={raw_token}"
+        return resp
+
+    return {
+        "success": True,
+        "delivery_mode": "manual_link",
+        "email_accepted": False,
+        "invitation_id": inv.id,
+        "email": inv.email,
+        "manual_invite_token": raw_token,
+        "manual_invite_link": f"/auth/accept-invitation?token={raw_token}",
+        "expires_at": inv.expires_at.isoformat(),
+        "message": "Invitation token refreshed for manual sharing.",
+    }
 
 
 async def get_organization_team_members(

@@ -167,6 +167,7 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
             f"{api_prefix}/auth/refresh-token",
             f"{api_prefix}/auth/verify-email",
             f"{api_prefix}/auth/resend-verification",
+            f"{api_prefix}/auth/request-verification",
             f"{api_prefix}/auth/switch-organization",
         )
         self.monitored_paths = self.auth_paths + (

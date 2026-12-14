@@ -1,14 +1,16 @@
-import React, { useState } from 'react';
-import { Link, useNavigate, useLocation } from 'react-router-dom';
-import { Lock, Mail, Eye, EyeOff, AlertCircle, ArrowRight, Zap, Ticket, Users, ShieldCheck, BarChart3 } from 'lucide-react';
+import React, { useState, useEffect, useCallback } from 'react';
+import { Link, useNavigate, useLocation, useSearchParams } from 'react-router-dom';
+import { Lock, Mail, Eye, EyeOff, AlertCircle, CheckCircle2, ArrowRight, Zap, Ticket, Users, ShieldCheck, BarChart3 } from 'lucide-react';
 import { authService, getApiErrorMessage } from '../../../services/api';
 import { useAuth } from '../../../context/AuthContext';
 import { useToast } from '../../../context/ToastContext';
 import AuthBrandShowcase from '../components/AuthBrandShowcase';
 import SocialAuthButtons from '../components/SocialAuthButtons';
 import AppLogo from '../components/AppLogo';
-import { AUTH_TEXT, AUTH_FEATURES } from '../constants/authConstants';
+import { AUTH_TEXT, AUTH_FEATURES, getGoogleOAuthErrorMessage } from '../constants/authConstants';
 import { normalizeEmail, validateEmail } from '../../../utils/emailValidation';
+import { sanitizeInternalRedirect } from '../../../utils/authCookieHelpers';
+import { useGoogleOAuth } from '../hooks/useGoogleOAuth';
 
 /**
  * Screen: Live Workspace - Login (Redesign)
@@ -23,15 +25,47 @@ import { normalizeEmail, validateEmail } from '../../../utils/emailValidation';
 export const LoginPage = () => {
   const navigate = useNavigate();
   const location = useLocation();
+  const [searchParams] = useSearchParams();
   const { refreshUser } = useAuth();
   const toast = useToast();
+  const safeRedirect = sanitizeInternalRedirect(searchParams.get('redirect') || '');
+  const oauthErrorParam = searchParams.get('oauth_error') || '';
+  const infoMessage = location.state?.message || '';
 
   // Form states - starting strictly EMPTY with no demo or prefilled values
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
-  const [errorMessage, setErrorMessage] = useState('');
+  const [errorMessage, setErrorMessage] = useState(() =>
+    oauthErrorParam ? getGoogleOAuthErrorMessage(oauthErrorParam) : ''
+  );
+
+  useEffect(() => {
+    if (oauthErrorParam) {
+      const msg = getGoogleOAuthErrorMessage(oauthErrorParam);
+      setErrorMessage(msg);
+    }
+  }, [oauthErrorParam]);
+
+  const handleGoogleError = useCallback(
+    (msg) => {
+      setErrorMessage(msg);
+      toast.error(msg, { dedupeKey: 'auth-google-error' });
+    },
+    [toast]
+  );
+
+  const {
+    googleAvailable,
+    googleUnavailableReason,
+    isGoogleLoading,
+    handleGoogleAuth,
+  } = useGoogleOAuth({
+    intent: 'login',
+    safeRedirect,
+    onError: handleGoogleError,
+  });
 
   const getFeatureIcon = (icon) => {
     switch (icon) {
@@ -75,7 +109,9 @@ export const LoginPage = () => {
       });
       const refreshedUser = await refreshUser({ force: true });
       toast.success('Signed in successfully.');
-      if (refreshedUser && !refreshedUser.organization_required) {
+      if (safeRedirect) {
+        navigate(safeRedirect, { replace: true });
+      } else if (refreshedUser && !refreshedUser.organization_required) {
         const destination = location.state?.from?.pathname || '/workspace/dashboard';
         navigate(destination, { replace: true });
       } else {
@@ -273,6 +309,17 @@ export const LoginPage = () => {
               </p>
             </div>
 
+            {/* Info / Registration Success Banner */}
+            {infoMessage && !errorMessage && (
+              <div
+                role="status"
+                className="mb-4 p-3 rounded-xl bg-emerald-50 border border-emerald-200 flex items-start gap-2.5 text-emerald-800 animate-in fade-in"
+              >
+                <CheckCircle2 className="w-4 h-4 text-emerald-600 flex-shrink-0 mt-0.5" aria-hidden="true" />
+                <span className="font-body text-xs sm:text-sm leading-tight">{infoMessage}</span>
+              </div>
+            )}
+
             {/* Error Banner */}
             {errorMessage && (
               <div
@@ -393,7 +440,13 @@ export const LoginPage = () => {
 
             {/* Social Authentication Grid */}
             <div className="auth-social-wrap">
-              <SocialAuthButtons />
+              <SocialAuthButtons
+                onGoogleClick={handleGoogleAuth}
+                googleLoading={isGoogleLoading}
+                googleAvailable={googleAvailable}
+                googleUnavailableReason={googleUnavailableReason}
+                disabled={isLoading}
+              />
             </div>
 
             {/* Sign Up Prompt */}

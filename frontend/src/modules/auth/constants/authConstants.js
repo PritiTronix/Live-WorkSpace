@@ -197,11 +197,40 @@ export function calculatePasswordStrength(password) {
   };
 }
 
+export const GOOGLE_OAUTH_ERROR_MESSAGES = {
+  cancelled: 'Google sign-in was cancelled. You can try again or sign in with your email and password.',
+  google_oauth_unconfigured: 'Google Sign-In is not configured in this environment yet.',
+  google_redirect_uri_unconfigured: 'Google Sign-In callback URL is not configured.',
+  frontend_url_unconfigured: 'Application redirect URL is not configured.',
+  oauth_state_mismatch: 'Your Google sign-in verification expired or did not match your browser session. Please try again.',
+  invalid_or_expired_state: 'Your Google sign-in session expired. Please try again.',
+  invalid_callback_request: 'Invalid Google sign-in callback parameters. Please try again.',
+  google_code_invalid_or_expired: 'Google authorization expired before completion. Please try again.',
+  google_token_exchange_failed: 'Unable to complete Google sign-in verification. Please try again.',
+  google_id_token_invalid: 'Google identity verification failed. Please try again.',
+  google_nonce_invalid: 'Google security nonce check failed. Please try again.',
+  google_email_unverified: 'Your Google email address must be verified before signing in.',
+  google_email_invalid: 'Your Google account email address is not valid for sign-in.',
+  oauth_account_inactive: 'This account is inactive or suspended. Contact your workspace administrator.',
+  oauth_account_conflict: 'An account conflict prevented Google sign-in. Contact your workspace administrator.',
+  google_identity_conflict: 'This Google account is already linked to a different workspace user.',
+  oauth_email_mismatch: 'The Google account email must match your signed-in account email to link.',
+  oauth_link_session_invalid: 'Please sign in again before linking your Google account.',
+  google_provider_timeout: 'Google authentication timed out. Please try again.',
+  google_provider_unavailable: 'Unable to reach Google authentication services right now.',
+  provider_error: 'Google could not complete authentication. Please try again.',
+};
+
+export function getGoogleOAuthErrorMessage(code) {
+  if (!code || typeof code !== 'string') return '';
+  return GOOGLE_OAUTH_ERROR_MESSAGES[code.trim().toLowerCase()] || GOOGLE_OAUTH_ERROR_MESSAGES.provider_error;
+}
+
 export const SOCIAL_PROVIDERS = [
   {
     id: 'google',
     name: 'Google',
-    available: false,
+    available: true,
   },
   {
     id: 'microsoft',

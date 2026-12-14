@@ -1,5 +1,5 @@
-import React, { useState, useId } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
+import React, { useState, useId, useCallback } from 'react';
+import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { Lock, Mail, User, Eye, EyeOff, AlertCircle, ArrowRight, CheckCircle2, RotateCw, Zap, Ticket, Users, ShieldCheck, BarChart3 } from 'lucide-react';
 import { authService } from '../../../services/api';
 import AuthBrandShowcase from '../components/AuthBrandShowcase';
@@ -17,6 +17,8 @@ import {
   validatePasswordRules,
   calculatePasswordStrength,
 } from '../constants/authConstants';
+import { useGoogleOAuth } from '../hooks/useGoogleOAuth';
+import { sanitizeInternalRedirect } from '../../../utils/authCookieHelpers';
 
 /**
  * Screen: Live Workspace - Sign Up (Redesign)
@@ -33,7 +35,9 @@ import {
  */
 export const RegisterPage = () => {
   const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
   const formId = useId();
+  const safeRedirect = sanitizeInternalRedirect(searchParams.get('redirect') || '');
 
   // Form states - starting strictly EMPTY with no demo or prefilled values
   const [fullName, setFullName] = useState('');
@@ -63,6 +67,22 @@ export const RegisterPage = () => {
   const passwordStrength = calculatePasswordStrength(password);
   const passwordsMatch = Boolean(password && confirmPassword && password === confirmPassword);
   const emailTypoSuggestion = getEmailTypoSuggestion(email);
+
+  const handleGoogleError = useCallback((msg) => {
+    setGenericError(msg);
+    setIsNetworkError(false);
+  }, []);
+
+  const {
+    googleAvailable,
+    googleUnavailableReason,
+    isGoogleLoading,
+    handleGoogleAuth,
+  } = useGoogleOAuth({
+    intent: 'register',
+    safeRedirect,
+    onError: handleGoogleError,
+  });
 
   const getFeatureIcon = (icon) => {
     switch (icon) {
@@ -227,16 +247,23 @@ export const RegisterPage = () => {
 
     setIsLoading(true);
     try {
-      await authService.register({
+      const regRes = await authService.register({
         full_name: fullName.trim(),
         email: normalizeEmail(email),
         password: password,
       });
 
+      const loginMsg = regRes?.verification_email_sent
+        ? 'Account created! Please check your email for a verification link, then sign in.'
+        : 'Account created! Please sign in and use Resend Verification to confirm your email address.';
+      const loginTarget = safeRedirect
+        ? `/auth/login?redirect=${encodeURIComponent(safeRedirect)}`
+        : '/auth/login';
+
       setIsSuccess(true);
       setTimeout(() => {
-        navigate('/auth/login', {
-          state: { message: 'Account registered successfully! Please log in.' },
+        navigate(loginTarget, {
+          state: { message: loginMsg },
         });
       }, 1500);
     } catch (err) {
@@ -740,7 +767,13 @@ export const RegisterPage = () => {
 
             {/* Social SSO Buttons: Google, Microsoft, GitHub (Three equal squares, equal gaps) */}
             <div className="w-full">
-              <SocialAuthButtons />
+              <SocialAuthButtons
+                onGoogleClick={handleGoogleAuth}
+                googleLoading={isGoogleLoading}
+                googleAvailable={googleAvailable}
+                googleUnavailableReason={googleUnavailableReason}
+                disabled={isLoading || isSuccess}
+              />
             </div>
 
             {/* Footer Link: Already have an account? Log In (centered with space under it) */}

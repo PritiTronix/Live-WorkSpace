@@ -211,6 +211,16 @@ def test_production_secret_validation_fails_safely_and_never_prints_secrets():
     )
     assert prod_ok.is_production is True
 
+    # DEBUG=True is rejected in production
+    with pytest.raises(ValidationError):
+        Settings(
+            _env_file=None,
+            ENVIRONMENT="production",
+            DEBUG=True,
+            SECRET_KEY="A" * 40,
+            JWT_SECRET="B" * 40,
+        )
+
     # Explicit development/testing preserves local workflow
     dev_ok = Settings(_env_file=None, ENVIRONMENT="development")
     assert dev_ok.is_explicit_dev_or_test is True

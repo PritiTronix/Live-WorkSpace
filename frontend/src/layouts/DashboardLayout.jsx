@@ -70,6 +70,7 @@ export const DashboardLayout = () => {
   const badgeRefreshTimerRef = useRef(null);
   const badgeRequestSeqRef = useRef(0);
   const badgeAbortRef = useRef(null);
+  const badgeLastFetchedAtRef = useRef(0);
 
   // Sync global persisted sidebar display preference
   useEffect(() => {
@@ -109,6 +110,7 @@ export const DashboardLayout = () => {
     const controller = new AbortController();
     badgeAbortRef.current = controller;
     badgeRequestSeqRef.current += 1;
+    badgeLastFetchedAtRef.current = Date.now();
     const reqSeq = badgeRequestSeqRef.current;
 
     try {
@@ -287,6 +289,7 @@ export const DashboardLayout = () => {
       if (notifWs) safeCloseWebSocket(notifWs);
     };
     window.addEventListener('workspace-access-revoked', handleWorkspaceRevoked);
+    window.addEventListener('auth-session-expired', handleWorkspaceRevoked);
 
     return () => {
       window.removeEventListener('workspace-settings-updated', handleWorkspaceSettingsUpdated);
@@ -299,6 +302,7 @@ export const DashboardLayout = () => {
       window.removeEventListener('ticket-updated', handleNotifUpdate);
       window.removeEventListener('ticket-deleted', handleNotifUpdate);
       window.removeEventListener('workspace-access-revoked', handleWorkspaceRevoked);
+      window.removeEventListener('auth-session-expired', handleWorkspaceRevoked);
       if (badgeRefreshTimerRef.current) clearTimeout(badgeRefreshTimerRef.current);
       if (badgeAbortRef.current) badgeAbortRef.current.abort();
       if (ws) safeCloseWebSocket(ws);
@@ -307,7 +311,9 @@ export const DashboardLayout = () => {
   }, []);
 
   useEffect(() => {
-    scheduleRefreshBadges();
+    if (Date.now() - badgeLastFetchedAtRef.current >= 15000) {
+      scheduleRefreshBadges();
+    }
   }, [location.pathname]);
 
   // Dynamic breadcrumbs based on active route and verified tenant data
@@ -594,7 +600,7 @@ export const DashboardLayout = () => {
         {/* Content Viewport */}
         <main className="flex-1 pt-16 md:pt-20 px-3 sm:px-4 md:px-6 lg:px-8 py-4 sm:py-6 min-h-screen overflow-y-auto pb-24 md:pb-8 w-full max-w-full">
           <div className="w-full max-w-[1720px] mx-auto min-w-0">
-            <ErrorBoundary>
+            <ErrorBoundary key={location.pathname}>
               <Outlet />
             </ErrorBoundary>
           </div>

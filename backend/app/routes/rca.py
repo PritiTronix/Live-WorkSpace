@@ -37,6 +37,10 @@ from backend.app.routes.notifications import (
     create_in_app_notifications,
 )
 from backend.app.services.membership_auth import normalize_org_role
+from backend.app.services.notification_emails import (
+    dispatch_generic_notification_emails,
+    resolve_authorized_email_recipients,
+)
 from backend.app.services.ticket_ack import ensure_ticket_acknowledged_for_mutation
 from backend.app.services.project_auth import (
     accessible_project_filter,
@@ -1270,6 +1274,8 @@ async def create_rca_record(
     )
 
     ws_notif_events = []
+    rca_create_email_recs = []
+    rca_create_body = ""
     if target_status == "under_review":
         reviewer_ids = await _get_rca_reviewer_ids(db, ticket.project, current_user.organization_id)
         eligible_recipients = await _filter_rca_notification_recipients(
@@ -1277,17 +1283,27 @@ async def create_rca_record(
         )
         if eligible_recipients:
             actor_name = _user_display_name(current_user) or "A team member"
+            rca_create_body = f"{actor_name} submitted RCA v{created_version_num} for {ticket.ticket_number}: {rca.title}"
             ws_notif_events = create_in_app_notifications(
                 db,
                 organization_id=current_user.organization_id,
                 recipient_ids=eligible_recipients,
                 notif_type="rca_submitted",
                 title="RCA Submitted for Review",
-                body=f"{actor_name} submitted RCA v{created_version_num} for {ticket.ticket_number}: {rca.title}",
+                body=rca_create_body,
                 actor_id=current_user.id,
                 target_id=rca.id,
                 target_type="rca",
                 target_route=f"/workspace/rca/{rca.id}",
+            )
+            rca_create_email_recs = await resolve_authorized_email_recipients(
+                db,
+                organization_id=current_user.organization_id,
+                recipient_ids=eligible_recipients,
+                event_key="rca_submitted",
+                notif_type="rca_submitted",
+                project=ticket.project,
+                exclude_user_id=current_user.id,
             )
 
     try:
@@ -1307,6 +1323,19 @@ async def create_rca_record(
 
     if ws_notif_events:
         await broadcast_notification_events(ws_notif_events)
+    if rca_create_email_recs:
+        await dispatch_generic_notification_emails(
+            rca_create_email_recs,
+            subject=f"[RCA Submitted] {ticket.ticket_number}: {rca.title}",
+            heading="RCA Submitted for Review",
+            summary_text=rca_create_body,
+            target_route=f"/workspace/rca/{rca.id}",
+            action_label="Review RCA",
+            details=[("Ticket", ticket.ticket_number), ("RCA", rca.title)],
+            badge_text="RCA Review",
+            badge_tone="primary",
+            event_tag="rca_submitted",
+        )
 
     created = await _fetch_authorized_rca_or_404(db, rca.id, current_user)
     await broadcast_project_ws(
@@ -1585,19 +1614,31 @@ async def submit_rca_record(
         db, rca.ticket.project, reviewer_ids, current_user.id, "rca_submitted"
     )
     ws_notif_events = []
+    rca_sub_email_recs = []
+    rca_sub_body = ""
     if eligible_recipients:
         actor_name = _user_display_name(current_user) or "A team member"
+        rca_sub_body = f"{actor_name} submitted RCA v{v_row.version_number} for {rca.ticket.ticket_number}: {rca.title}"
         ws_notif_events = create_in_app_notifications(
             db,
             organization_id=current_user.organization_id,
             recipient_ids=eligible_recipients,
             notif_type="rca_submitted",
             title="RCA Submitted for Review",
-            body=f"{actor_name} submitted RCA v{v_row.version_number} for {rca.ticket.ticket_number}: {rca.title}",
+            body=rca_sub_body,
             actor_id=current_user.id,
             target_id=rca.id,
             target_type="rca",
             target_route=f"/workspace/rca/{rca.id}",
+        )
+        rca_sub_email_recs = await resolve_authorized_email_recipients(
+            db,
+            organization_id=current_user.organization_id,
+            recipient_ids=eligible_recipients,
+            event_key="rca_submitted",
+            notif_type="rca_submitted",
+            project=rca.ticket.project,
+            exclude_user_id=current_user.id,
         )
 
     try:
@@ -1620,6 +1661,19 @@ async def submit_rca_record(
 
     if ws_notif_events:
         await broadcast_notification_events(ws_notif_events)
+    if rca_sub_email_recs:
+        await dispatch_generic_notification_emails(
+            rca_sub_email_recs,
+            subject=f"[RCA Submitted] {rca.ticket.ticket_number}: {rca.title}",
+            heading="RCA Submitted for Review",
+            summary_text=rca_sub_body,
+            target_route=f"/workspace/rca/{rca.id}",
+            action_label="Review RCA",
+            details=[("Ticket", rca.ticket.ticket_number), ("RCA", rca.title)],
+            badge_text="RCA Review",
+            badge_tone="primary",
+            event_tag="rca_submitted",
+        )
 
     refreshed = await _fetch_authorized_rca_or_404(db, rca.id, current_user)
     await broadcast_project_ws(
@@ -1758,25 +1812,50 @@ async def return_rca_to_draft(
         db, rca.ticket.project, candidate_ids, current_user.id, "rca_returned"
     )
     ws_notif_events = []
+    rca_ret_email_recs = []
+    rca_ret_body = ""
     if eligible_recipients:
         actor_name = _user_display_name(current_user) or "A reviewer"
         ver_label = f" v{expected_ver}" if expected_ver > 0 else ""
+        rca_ret_body = f"{actor_name} requested changes on RCA{ver_label} for {rca.ticket.ticket_number}: {reason}"
         ws_notif_events = create_in_app_notifications(
             db,
             organization_id=current_user.organization_id,
             recipient_ids=eligible_recipients,
             notif_type="rca_returned",
             title="RCA Changes Requested",
-            body=f"{actor_name} requested changes on RCA{ver_label} for {rca.ticket.ticket_number}: {reason}",
+            body=rca_ret_body,
             actor_id=current_user.id,
             target_id=rca.id,
             target_type="rca",
             target_route=f"/workspace/rca/{rca.id}",
         )
+        rca_ret_email_recs = await resolve_authorized_email_recipients(
+            db,
+            organization_id=current_user.organization_id,
+            recipient_ids=eligible_recipients,
+            event_key="rca_returned",
+            notif_type="rca_returned",
+            project=rca.ticket.project,
+            exclude_user_id=current_user.id,
+        )
 
     await db.commit()
     if ws_notif_events:
         await broadcast_notification_events(ws_notif_events)
+    if rca_ret_email_recs:
+        await dispatch_generic_notification_emails(
+            rca_ret_email_recs,
+            subject=f"[RCA Changes Requested] {rca.ticket.ticket_number}: {rca.title}",
+            heading="RCA Changes Requested",
+            summary_text=rca_ret_body,
+            target_route=f"/workspace/rca/{rca.id}",
+            action_label="Revise RCA",
+            details=[("Ticket", rca.ticket.ticket_number), ("RCA", rca.title)],
+            badge_text="Changes Requested",
+            badge_tone="warning",
+            event_tag="rca_returned",
+        )
 
     refreshed = await _fetch_authorized_rca_or_404(db, rca.id, current_user)
     await broadcast_project_ws(
@@ -1922,25 +2001,50 @@ async def approve_rca_record(
         db, rca.ticket.project, candidate_ids, current_user.id, "rca_approved"
     )
     ws_notif_events = []
+    rca_app_email_recs = []
+    rca_app_body = ""
     if eligible_recipients:
         actor_name = _user_display_name(current_user) or "A reviewer"
         ver_label = f" v{expected_ver}" if expected_ver > 0 else ""
+        rca_app_body = f"{actor_name} approved RCA{ver_label} for {rca.ticket.ticket_number}: {rca.title}"
         ws_notif_events = create_in_app_notifications(
             db,
             organization_id=current_user.organization_id,
             recipient_ids=eligible_recipients,
             notif_type="rca_approved",
             title="RCA Approved",
-            body=f"{actor_name} approved RCA{ver_label} for {rca.ticket.ticket_number}: {rca.title}",
+            body=rca_app_body,
             actor_id=current_user.id,
             target_id=rca.id,
             target_type="rca",
             target_route=f"/workspace/rca/{rca.id}",
         )
+        rca_app_email_recs = await resolve_authorized_email_recipients(
+            db,
+            organization_id=current_user.organization_id,
+            recipient_ids=eligible_recipients,
+            event_key="rca_approved",
+            notif_type="rca_approved",
+            project=rca.ticket.project,
+            exclude_user_id=current_user.id,
+        )
 
     await db.commit()
     if ws_notif_events:
         await broadcast_notification_events(ws_notif_events)
+    if rca_app_email_recs:
+        await dispatch_generic_notification_emails(
+            rca_app_email_recs,
+            subject=f"[RCA Approved] {rca.ticket.ticket_number}: {rca.title}",
+            heading="RCA Approved",
+            summary_text=rca_app_body,
+            target_route=f"/workspace/rca/{rca.id}",
+            action_label="View RCA",
+            details=[("Ticket", rca.ticket.ticket_number), ("RCA", rca.title)],
+            badge_text="Approved",
+            badge_tone="success",
+            event_tag="rca_approved",
+        )
 
     refreshed = await _fetch_authorized_rca_or_404(db, rca.id, current_user)
     await broadcast_project_ws(
@@ -2044,24 +2148,49 @@ async def close_rca_record(
         db, rca.ticket.project, candidate_ids, current_user.id, "rca_closed"
     )
     ws_notif_events = []
+    rca_cls_email_recs = []
+    rca_cls_body = ""
     if eligible_recipients:
         actor_name = _user_display_name(current_user) or "A reviewer"
+        rca_cls_body = f"{actor_name} closed RCA for {rca.ticket.ticket_number}: {rca.title}"
         ws_notif_events = create_in_app_notifications(
             db,
             organization_id=current_user.organization_id,
             recipient_ids=eligible_recipients,
             notif_type="rca_closed",
             title="RCA Closed",
-            body=f"{actor_name} closed RCA for {rca.ticket.ticket_number}: {rca.title}",
+            body=rca_cls_body,
             actor_id=current_user.id,
             target_id=rca.id,
             target_type="rca",
             target_route=f"/workspace/rca/{rca.id}",
         )
+        rca_cls_email_recs = await resolve_authorized_email_recipients(
+            db,
+            organization_id=current_user.organization_id,
+            recipient_ids=eligible_recipients,
+            event_key="rca_closed",
+            notif_type="rca_closed",
+            project=rca.ticket.project,
+            exclude_user_id=current_user.id,
+        )
 
     await db.commit()
     if ws_notif_events:
         await broadcast_notification_events(ws_notif_events)
+    if rca_cls_email_recs:
+        await dispatch_generic_notification_emails(
+            rca_cls_email_recs,
+            subject=f"[RCA Closed] {rca.ticket.ticket_number}: {rca.title}",
+            heading="RCA Closed",
+            summary_text=rca_cls_body,
+            target_route=f"/workspace/rca/{rca.id}",
+            action_label="View RCA",
+            details=[("Ticket", rca.ticket.ticket_number), ("RCA", rca.title)],
+            badge_text="Closed",
+            badge_tone="neutral",
+            event_tag="rca_closed",
+        )
 
     refreshed = await _fetch_authorized_rca_or_404(db, rca.id, current_user)
     await broadcast_project_ws(

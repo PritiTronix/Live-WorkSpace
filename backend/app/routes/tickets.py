@@ -43,6 +43,24 @@ from backend.app.services.sla import (
     resolve_effective_sla_policy_for_ticket,
 )
 from backend.app.services.sla_alerts import evaluate_and_dispatch_sla_alerts
+from backend.app.services.storage_service import (
+    StorageError,
+    build_binary_response,
+    build_ticket_attachment_key,
+    raise_post_commit_cleanup_failure,
+    read_upload_bytes,
+    sanitize_filename,
+    storage_service,
+    validate_storage_configuration,
+)
+from backend.app.services.notification_emails import (
+    EmailRecipient,
+    dispatch_assignment_emails,
+    dispatch_generic_notification_emails,
+    load_org_notification_config,
+    parse_org_notification_config,
+    resolve_authorized_email_recipients,
+)
 from backend.app.routes.files import _safe_header_filename
 from backend.app.routes.sla import DEFAULT_POLICIES
 from backend.app.routes.notifications import (
@@ -423,6 +441,8 @@ async def _enrich_and_notify_overdue_ack(
     sla_config = ws_setting.sla_config if ws_setting else None
     default_minutes = getattr(settings, "TICKET_ACK_DEFAULT_MINUTES", None)
     ws_events = []
+    ack_overdue_email_jobs = []
+    org_notif_cfg = parse_org_notification_config(ws_setting.notification_config if ws_setting else None)
 
     for t in tickets:
         limit_minutes = get_first_response_target_minutes(
@@ -455,6 +475,10 @@ async def _enrich_and_notify_overdue_ack(
                     if getattr(t, "assignee", None)
                     else "the assignee"
                 )
+                overdue_body = (
+                    f"{t.ticket_number} awaiting acknowledgment from {assignee_name} "
+                    f"exceeded the {limit_minutes}m target."
+                )
                 ws_events.extend(
                     create_in_app_notifications(
                         db,
@@ -462,10 +486,7 @@ async def _enrich_and_notify_overdue_ack(
                         recipient_ids=recipients,
                         notif_type="ticket_ack_overdue",
                         title="Ticket Acknowledgment Overdue",
-                        body=(
-                            f"{t.ticket_number} awaiting acknowledgment from {assignee_name} "
-                            f"exceeded the {limit_minutes}m target."
-                        ),
+                        body=overdue_body,
                         actor_id=None,
                         target_id=t.id,
                         target_type="ticket",
@@ -473,10 +494,44 @@ async def _enrich_and_notify_overdue_ack(
                         exclude_actor=False,
                     )
                 )
+                email_recs = await resolve_authorized_email_recipients(
+                    db,
+                    organization_id=organization_id,
+                    recipient_ids=recipients,
+                    event_key="ticket_ack_overdue",
+                    notif_type="ticket_ack_overdue",
+                    project=t.project,
+                    org_notif_config=org_notif_cfg,
+                )
+                if email_recs:
+                    ack_overdue_email_jobs.append(
+                        (
+                            email_recs,
+                            t.id,
+                            t.ticket_number,
+                            t.title,
+                            t.project.name if t.project else "Workspace",
+                            overdue_body,
+                            t.severity,
+                        )
+                    )
 
     if ws_events:
         await db.commit()
         await broadcast_notification_events(ws_events)
+        for email_recs, tid, tnum, ttitle, pname, obody, tsev in ack_overdue_email_jobs:
+            await dispatch_generic_notification_emails(
+                email_recs,
+                subject=f"[Acknowledgment Overdue] {tnum}: {ttitle}",
+                heading="Ticket Acknowledgment Overdue",
+                summary_text=obody,
+                target_route=f"/workspace/tickets/{tid}",
+                action_label="Review Ticket",
+                details=[("Ticket", f"{tnum} — {ttitle}"), ("Project", pname), ("Severity", (tsev or "").upper())],
+                badge_text="Ack Overdue",
+                badge_tone="warning",
+                event_tag="ticket_ack_overdue",
+            )
 
 
 async def get_filtered_tickets_query(
@@ -1083,8 +1138,12 @@ async def create_ticket(
         db.add(t_act_task)
 
     assign_ws_events = []
+    assign_email_recipients: List[EmailRecipient] = []
+    p0_email_recipients: List[EmailRecipient] = []
+    actor_name = current_user.display_name or current_user.full_name or current_user.email
+    org_notif_cfg = await load_org_notification_config(db, project.organization_id)
+
     if ticket_in.assignee_id and ticket_in.assignee_id != current_user.id:
-        actor_name = current_user.display_name or current_user.full_name or current_user.email
         assign_ws_events = create_in_app_notifications(
             db,
             organization_id=project.organization_id,
@@ -1097,10 +1156,74 @@ async def create_ticket(
             target_type="ticket",
             target_route=f"/workspace/tickets/{new_ticket.id}",
         )
+        assign_email_recipients = await resolve_authorized_email_recipients(
+            db,
+            organization_id=project.organization_id,
+            recipient_ids=[ticket_in.assignee_id],
+            event_key="ticket_assigned",
+            notif_type="ticket_assigned",
+            project=project,
+            exclude_user_id=current_user.id,
+            org_notif_config=org_notif_cfg,
+        )
+
+    if (new_ticket.severity or "").lower() == "blocker":
+        p0_candidate_ids = [project.lead_id]
+        lead_mems = await db.execute(
+            select(Membership.user_id).where(
+                Membership.organization_id == project.organization_id,
+                Membership.status == "active",
+                Membership.role.in_(["owner", "admin"]),
+            )
+        )
+        p0_candidate_ids.extend(lead_mems.scalars().all())
+        already_emailed = {r.user_id for r in assign_email_recipients}
+        p0_candidate_ids = [uid for uid in p0_candidate_ids if uid and uid not in already_emailed]
+        if p0_candidate_ids:
+            p0_email_recipients = await resolve_authorized_email_recipients(
+                db,
+                organization_id=project.organization_id,
+                recipient_ids=p0_candidate_ids,
+                event_key="p0_created",
+                notif_type="p0_created",
+                project=project,
+                exclude_user_id=current_user.id,
+                org_notif_config=org_notif_cfg,
+            )
 
     await db.commit()
     if assign_ws_events:
         await broadcast_notification_events(assign_ws_events)
+    if assign_email_recipients:
+        await dispatch_assignment_emails(
+            assign_email_recipients,
+            entity_type="ticket",
+            item_number=new_ticket.ticket_number,
+            title=new_ticket.title,
+            project_name=project.name,
+            actor_name=actor_name,
+            event_heading="New Ticket Assigned to You",
+            summary_text=f"{actor_name} assigned ticket {new_ticket.ticket_number} ({new_ticket.title}) to you.",
+            target_route=f"/workspace/tickets/{new_ticket.id}",
+            action_label="Open & Acknowledge Ticket",
+            priority_or_severity=new_ticket.severity,
+            ack_required=(new_ticket.ack_status or "").lower() == "pending",
+            due_label=new_ticket.deadline.isoformat() if new_ticket.deadline else None,
+            event_tag="ticket_assigned",
+        )
+    if p0_email_recipients:
+        await dispatch_generic_notification_emails(
+            p0_email_recipients,
+            subject=f"[P0 Blocker] {new_ticket.ticket_number}: {new_ticket.title}",
+            heading=f"P0 Blocker Ticket Created: {new_ticket.ticket_number}",
+            summary_text=f"{actor_name} reported a P0 blocker ticket in {project.name}: {new_ticket.title}.",
+            target_route=f"/workspace/tickets/{new_ticket.id}",
+            action_label="Inspect Blocker Ticket",
+            details=[("Ticket", f"{new_ticket.ticket_number} — {new_ticket.title}"), ("Project", project.name), ("Severity", "BLOCKER")],
+            badge_text="P0 Blocker",
+            badge_tone="danger",
+            event_tag="p0_created",
+        )
     if (
         new_ticket.assignee_id
         and new_ticket.assignee_id != current_user.id
@@ -1509,6 +1632,8 @@ async def update_ticket(
     assignee_changed = False
     prev_assignee_id = ticket.assignee_id
     ws_notif_events = []
+    assign_email_recipients: List[EmailRecipient] = []
+    assign_actor_name = current_user.display_name or current_user.full_name or current_user.email
     if "assignee_id" in update_data:
         new_assignee = update_data["assignee_id"] or None
         if new_assignee != ticket.assignee_id:
@@ -1606,6 +1731,15 @@ async def update_ticket(
                         target_type="ticket",
                         target_route=f"/workspace/tickets/{ticket.id}",
                     )
+                )
+                assign_email_recipients = await resolve_authorized_email_recipients(
+                    db,
+                    organization_id=ticket.project.organization_id,
+                    recipient_ids=[new_assignee],
+                    event_key="ticket_assigned",
+                    notif_type="ticket_assigned",
+                    project=ticket.project,
+                    exclude_user_id=current_user.id,
                 )
 
     if "deadline" in update_data:
@@ -1744,6 +1878,23 @@ async def update_ticket(
     await db.commit()
     if ws_notif_events:
         await broadcast_notification_events(ws_notif_events)
+    if assign_email_recipients:
+        await dispatch_assignment_emails(
+            assign_email_recipients,
+            entity_type="ticket",
+            item_number=ticket.ticket_number,
+            title=ticket.title,
+            project_name=ticket.project.name if ticket.project else "Workspace",
+            actor_name=assign_actor_name,
+            event_heading="Ticket Assigned to You",
+            summary_text=f"{assign_actor_name} assigned ticket {ticket.ticket_number} ({ticket.title}) to you.",
+            target_route=f"/workspace/tickets/{ticket.id}",
+            action_label="Open & Acknowledge Ticket",
+            priority_or_severity=ticket.severity,
+            ack_required=(ticket.ack_status or "").lower() == "pending",
+            due_label=ticket.deadline.isoformat() if ticket.deadline else None,
+            event_tag="ticket_assigned",
+        )
     if assignee_changed or prev_assignee_id or ticket.assignee_id:
         affected_ack_users = []
         if assignee_changed:
@@ -2361,20 +2512,22 @@ async def _send_transition_notifications(
     title: str,
     body: str,
     recipient_ids: List[Optional[str]],
-) -> None:
-    """Creates in-app notifications for ticket lifecycle transitions."""
+) -> List[EmailRecipient]:
+    """Creates in-app notifications for ticket lifecycle transitions and resolves eligible email recipients."""
     now = datetime.now(timezone.utc)
     org_id = ticket.project.organization_id if ticket.project else actor.organization_id
     allowed_ids = None
     if ticket.project and is_restricted_project(ticket.project):
         allowed_ids = await get_restricted_project_authorized_user_ids(db, ticket.project)
     seen = set()
+    eligible_uids: List[str] = []
     for uid in recipient_ids:
         if not uid or uid == actor.id or uid in seen:
             continue
         if allowed_ids is not None and uid not in allowed_ids:
             continue
         seen.add(uid)
+        eligible_uids.append(uid)
         notif = Notification(
             id=str(uuid.uuid4()),
             user_id=uid,
@@ -2390,22 +2543,21 @@ async def _send_transition_notifications(
         )
         db.add(notif)
 
-
-async def _try_send_transition_email(to_email: Optional[str], subject: str, message: str) -> None:
-    """Sends email only if an email service is configured and never fails the action if not."""
-    if not to_email:
-        return
-    smtp_host = getattr(settings, "SMTP_HOST", None)
-    if not smtp_host:
-        return
-    try:
-        logger.info(f"Email queued for {to_email}: {subject}")
-    except Exception as e:
-        logger.warning(f"Failed to send email to {to_email}: {e}")
+    if not eligible_uids or not org_id:
+        return []
+    return await resolve_authorized_email_recipients(
+        db,
+        organization_id=org_id,
+        recipient_ids=eligible_uids,
+        event_key="status_transitioned",
+        notif_type="status_transitioned",
+        project=ticket.project,
+        exclude_user_id=actor.id,
+    )
 
 
 def _resolve_attachment_path(att: TicketAttachment) -> Optional[str]:
-    """Locates the attachment on disk safely without path traversal."""
+    """Locates a legacy local attachment on disk safely without path traversal."""
     possible_dirs = [
         getattr(settings, "ATTACHMENT_UPLOAD_DIR", os.path.join(settings.UPLOAD_DIR, "ticket_attachments")),
         os.path.join(settings.UPLOAD_DIR, "tickets"),
@@ -2413,16 +2565,63 @@ def _resolve_attachment_path(att: TicketAttachment) -> Optional[str]:
     for d in possible_dirs:
         abs_d = os.path.abspath(d)
         candidates = []
-        if att.stored_name:
+        if att.stored_name and "/" not in att.stored_name and "\\" not in att.stored_name:
             candidates.append(os.path.abspath(os.path.join(abs_d, att.stored_name)))
         candidates.append(os.path.abspath(os.path.join(abs_d, f"{att.id}_{att.filename}")))
         if att.file_url:
-            candidates.append(os.path.abspath(os.path.join(abs_d, os.path.basename(att.file_url))))
+            url_leaf = os.path.basename(att.file_url.split("?")[0].rstrip("/"))
+            if url_leaf and url_leaf not in ("download", "preview"):
+                candidates.append(os.path.abspath(os.path.join(abs_d, url_leaf)))
 
         for p in candidates:
             if p.startswith(abs_d) and os.path.exists(p) and os.path.isfile(p):
                 return p
     return None
+
+
+def resolve_attachment_storage(att: TicketAttachment) -> tuple[str, Optional[str]]:
+    """Resolve (object_key, optional_legacy_local_path) for ticket/discussion attachments."""
+    legacy_path = _resolve_attachment_path(att)
+    stored = (att.stored_name or "").strip()
+    if stored.startswith("org/"):
+        return stored, legacy_path
+    fallback_leaf = sanitize_filename(stored or f"{att.id}_{att.filename or 'attachment.bin'}")
+    return f"legacy/ticket_attachments/{fallback_leaf}", legacy_path
+
+
+async def fetch_attachment_binary_response(
+    att: TicketAttachment,
+    *,
+    inline: bool = False,
+):
+    """Fetch attachment bytes from active object storage (or legacy disk on 404) with safe headers."""
+    obj_key, legacy_path = resolve_attachment_storage(att)
+    try:
+        obj = await storage_service.get_bytes(
+            obj_key,
+            legacy_local_path=legacy_path,
+            default_content_type=att.content_type or "application/octet-stream",
+        )
+    except StorageError as exc:
+        if exc.status_code == 404:
+            raise HTTPException(
+                status_code=404,
+                detail={"code": "not_found", "message": "Attachment file not found on storage"},
+            ) from exc
+        raise exc.to_http_exception() from exc
+
+    return build_binary_response(
+        obj,
+        filename=att.original_name or att.filename,
+        inline=inline,
+        media_type_override=att.content_type or obj.content_type or "application/octet-stream",
+    )
+
+
+async def delete_attachment_binary(att: TicketAttachment) -> None:
+    """Remove stored attachment object (and any legacy local file) cleanly."""
+    obj_key, legacy_path = resolve_attachment_storage(att)
+    await storage_service.delete(obj_key, legacy_local_path=legacy_path)
 
 
 @router.post("/{ticket_id}/comments", response_model=TicketCommentRead, status_code=status.HTTP_201_CREATED)
@@ -2561,10 +2760,7 @@ async def upload_ticket_attachment(
             detail={"code": "ticket_attachment_limit_exceeded", "message": f"Ticket attachment limit of {max_ticket_files} files reached."}
         )
 
-    raw_filename = file.filename or "attachment.bin"
-    safe_name = os.path.basename(raw_filename).replace("..", "").strip()
-    if not safe_name:
-        safe_name = "attachment.bin"
+    safe_name = sanitize_filename(file.filename, default="attachment.bin")
 
     ext = Path(safe_name).suffix.lower()
     allowed_exts = set(getattr(settings, "ATTACHMENT_ALLOWED_EXTENSIONS", [
@@ -2576,55 +2772,23 @@ async def upload_ticket_attachment(
             detail={"code": "disallowed_file_type", "message": f"File extension '{ext}' is not permitted."}
         )
 
-    upload_dir = getattr(settings, "ATTACHMENT_UPLOAD_DIR", os.path.join(settings.UPLOAD_DIR, "ticket_attachments"))
-    os.makedirs(upload_dir, exist_ok=True)
-
     att_id = str(uuid.uuid4())
-    stored_filename = f"{uuid.uuid4().hex}_{uuid.uuid4().hex}{ext}"
-    destination_path = os.path.abspath(os.path.join(upload_dir, stored_filename))
-
     max_size = getattr(settings, "ATTACHMENT_MAX_FILE_SIZE_BYTES", 10 * 1024 * 1024)
-    total_bytes = 0
-    CHUNK_SIZE = 64 * 1024  # 64 KB
+    full_content = await read_upload_bytes(file, max_size)
+    total_bytes = len(full_content)
+    detected_mime = validate_file_content(full_content, ext)
 
+    org_id = ticket.project.organization_id
+    object_key = build_ticket_attachment_key(org_id, ticket.id, att_id, ext)
     try:
-        with open(destination_path, "wb") as buffer:
-            while True:
-                chunk = await file.read(CHUNK_SIZE)
-                if not chunk:
-                    break
-                total_bytes += len(chunk)
-                if total_bytes > max_size:
-                    buffer.close()
-                    if os.path.exists(destination_path):
-                        os.remove(destination_path)
-                    max_mb = max_size / (1024 * 1024)
-                    raise HTTPException(
-                        status_code=status.HTTP_413_CONTENT_TOO_LARGE,
-                        detail={"code": "file_too_large", "message": f"File exceeds maximum allowed upload size of {max_mb:.0f} MB."}
-                    )
-                buffer.write(chunk)
-    except Exception:
-        if os.path.exists(destination_path):
-            try:
-                os.remove(destination_path)
-            except Exception:
-                pass
-        raise
-    finally:
-        await file.close()
-
-    try:
-        with open(destination_path, "rb") as f:
-            full_content = f.read()
-        detected_mime = validate_file_content(full_content, ext)
-    except HTTPException:
-        if os.path.exists(destination_path):
-            try:
-                os.remove(destination_path)
-            except Exception:
-                pass
-        raise
+        await storage_service.put_bytes(
+            object_key,
+            full_content,
+            content_type=detected_mime,
+            metadata={"org_id": org_id, "ticket_id": ticket.id},
+        )
+    except StorageError as exc:
+        raise exc.to_http_exception() from exc
 
     now = datetime.now(timezone.utc)
     att = TicketAttachment(
@@ -2633,7 +2797,7 @@ async def upload_ticket_attachment(
         uploader_id=current_user.id,
         filename=safe_name,
         original_name=safe_name,
-        stored_name=stored_filename,
+        stored_name=object_key,
         content_type=detected_mime,
         size_bytes=total_bytes,
         file_url=build_ticket_attachment_url(ticket.id, att_id),
@@ -2663,7 +2827,15 @@ async def upload_ticket_attachment(
         created_at=now,
     )
     db.add(act)
-    await db.commit()
+    try:
+        await db.commit()
+    except Exception:
+        await db.rollback()
+        try:
+            await storage_service.delete(object_key)
+        except Exception:
+            pass
+        raise
 
     res_att = await db.execute(
         select(TicketAttachment).options(selectinload(TicketAttachment.uploader)).where(TicketAttachment.id == att.id)
@@ -2734,20 +2906,7 @@ async def download_ticket_attachment(
     if not att:
         raise HTTPException(status_code=404, detail={"code": "not_found", "message": "Attachment record not found"})
 
-    candidate_path = _resolve_attachment_path(att)
-    if not candidate_path or not os.path.exists(candidate_path) or not os.path.isfile(candidate_path):
-        raise HTTPException(status_code=404, detail={"code": "not_found", "message": "Attachment file not found on storage"})
-
-    filename = _safe_header_filename(att.original_name or att.filename)
-    return FileResponse(
-        path=candidate_path,
-        filename=filename,
-        media_type=att.content_type or "application/octet-stream",
-        headers={
-            "Content-Disposition": f'attachment; filename="{filename}"',
-            "X-Content-Type-Options": "nosniff"
-        }
-    )
+    return await fetch_attachment_binary_response(att, inline=False)
 
 
 @router.get("/{ticket_id}/attachments/{attachment_id}/preview")
@@ -2780,20 +2939,7 @@ async def preview_ticket_attachment(
             detail={"code": "preview_not_supported", "message": "Inline preview is only supported for image attachments."}
         )
 
-    candidate_path = _resolve_attachment_path(att)
-    if not candidate_path or not os.path.exists(candidate_path) or not os.path.isfile(candidate_path):
-        raise HTTPException(status_code=404, detail={"code": "not_found", "message": "Attachment file not found on storage"})
-
-    filename = _safe_header_filename(att.original_name or att.filename)
-    return FileResponse(
-        path=candidate_path,
-        filename=filename,
-        media_type=att.content_type,
-        headers={
-            "Content-Disposition": f'inline; filename="{filename}"',
-            "X-Content-Type-Options": "nosniff"
-        }
-    )
+    return await fetch_attachment_binary_response(att, inline=True)
 
 
 @router.delete("/{ticket_id}/attachments/{attachment_id}")
@@ -2831,32 +2977,35 @@ async def delete_ticket_attachment(
             detail={"code": "permission_denied", "message": "Only the uploader and organization owners or admins may delete attachments."}
         )
 
-    file_path = _resolve_attachment_path(att)
-    if file_path and os.path.exists(file_path):
-        try:
-            os.remove(file_path)
-        except Exception as e:
-            logger.warning(f"Failed to delete attachment file from storage: {e}")
+    try:
+        validate_storage_configuration()
+    except StorageError as exc:
+        raise exc.to_http_exception() from exc
 
+    target_key, target_legacy = resolve_attachment_storage(att)
     att_name = att.original_name or att.filename
     att_size = att.size_bytes
+    workspace_id = ticket.project.organization_id
+    project_obj = ticket.project
+    tkt_id = ticket.id
+    tkt_num = ticket.ticket_number
     await db.delete(att)
 
     audit_entry = AuditLog(
-        organization_id=ticket.project.organization_id,
+        organization_id=workspace_id,
         actor_id=current_user.id,
         action="ticket_attachment_deleted",
         details=json.dumps({
             "name": att_name,
             "size_bytes": att_size,
-            "ticket_id": ticket.id,
-            "ticket_number": ticket.ticket_number
+            "ticket_id": tkt_id,
+            "ticket_number": tkt_num
         })
     )
     db.add(audit_entry)
 
     act = TicketActivity(
-        ticket_id=ticket.id,
+        ticket_id=tkt_id,
         actor_id=current_user.id,
         action="attachment_deleted",
         old_value=att_name,
@@ -2866,21 +3015,25 @@ async def delete_ticket_attachment(
     db.add(act)
     await db.commit()
 
-    workspace_id = ticket.project.organization_id
     await broadcast_project_ws(
         db,
-        ticket.project,
+        project_obj,
         workspace_id,
         event_type="attachment_deleted",
-        data={"ticket_id": ticket.id, "attachment_id": attachment_id},
+        data={"ticket_id": tkt_id, "attachment_id": attachment_id},
     )
     await broadcast_project_ws(
         db,
-        ticket.project,
+        project_obj,
         workspace_id,
         event_type="ticket_attachment_changed",
-        data={"ticket_id": ticket.id, "action": "deleted", "attachment_id": attachment_id},
+        data={"ticket_id": tkt_id, "action": "deleted", "attachment_id": attachment_id},
     )
+
+    try:
+        await storage_service.delete(target_key, legacy_local_path=target_legacy)
+    except StorageError as exc:
+        raise_post_commit_cleanup_failure("Ticket attachment", attachment_id, exc)
 
     return {"success": True, "message": "Attachment deleted", "id": attachment_id}
 
@@ -4064,26 +4217,62 @@ async def pass_ticket(
         target_route=f"/workspace/tickets/{ticket.id}",
     )
 
+    pass_transition_email_recs: List[EmailRecipient] = []
+    pass_body = f"{actor_name} passed ticket {ticket.ticket_number} to {target_user.full_name or target_user.email}: {msg[:100]}"
     if ticket.reporter_id and ticket.reporter_id not in (current_user.id, target_user.id):
-        await _send_transition_notifications(
+        pass_transition_email_recs = await _send_transition_notifications(
             db=db,
             ticket=ticket,
             actor=current_user,
             action="passed",
             title="Ticket Passed",
-            body=f"{actor_name} passed ticket {ticket.ticket_number} to {target_user.full_name or target_user.email}: {msg[:100]}",
+            body=pass_body,
             recipient_ids=[ticket.reporter_id],
         )
 
-    await _try_send_transition_email(
-        to_email=target_user.email,
-        subject=f"Ticket {ticket.ticket_number} Passed to You",
-        message=f"{actor_name} passed ticket {ticket.ticket_number} to you.\n\nMessage: {msg}"
+    pass_assign_email_recs = await resolve_authorized_email_recipients(
+        db,
+        organization_id=org_id,
+        recipient_ids=[target_user.id],
+        event_key="ticket_assigned",
+        notif_type="ticket_assigned",
+        project=ticket.project,
+        exclude_user_id=current_user.id,
     )
 
     await db.commit()
     if ws_notif_events:
         await broadcast_notification_events(ws_notif_events)
+    if pass_assign_email_recs:
+        await dispatch_assignment_emails(
+            pass_assign_email_recs,
+            entity_type="ticket",
+            item_number=ticket.ticket_number,
+            title=ticket.title,
+            project_name=ticket.project.name if ticket.project else "Workspace",
+            actor_name=actor_name,
+            event_heading="Ticket Passed to You",
+            summary_text=f"{actor_name} passed ticket {ticket.ticket_number} to you: {msg[:300]}",
+            target_route=f"/workspace/tickets/{ticket.id}",
+            action_label="Open & Acknowledge Ticket",
+            priority_or_severity=ticket.severity,
+            ack_required=True,
+            due_label=ticket.deadline.isoformat() if ticket.deadline else None,
+            event_tag="ticket_passed",
+        )
+    if pass_transition_email_recs:
+        await dispatch_generic_notification_emails(
+            pass_transition_email_recs,
+            subject=f"[{ticket.ticket_number}] Ticket Passed: {ticket.title}",
+            heading="Ticket Passed",
+            summary_text=pass_body,
+            target_route=f"/workspace/tickets/{ticket.id}",
+            action_label="View Ticket",
+            details=[("Ticket", f"{ticket.ticket_number} — {ticket.title}"), ("Project", ticket.project.name if ticket.project else "Workspace")],
+            badge_text="Ticket Update",
+            badge_tone="neutral",
+            event_tag="ticket_status_transition",
+        )
     await _broadcast_mandatory_ack_sync(
         org_id,
         [current_user.id, target_user.id],
@@ -4224,17 +4413,31 @@ async def hold_ticket(
     )
     db.add(audit)
 
-    await _send_transition_notifications(
+    hold_body = f"Ticket {ticket.ticket_number} placed on hold: {reason}"
+    hold_email_recs = await _send_transition_notifications(
         db=db,
         ticket=ticket,
         actor=current_user,
         action="hold",
         title="Ticket Placed on Hold",
-        body=f"Ticket {ticket.ticket_number} placed on hold: {reason}",
+        body=hold_body,
         recipient_ids=[ticket.reporter_id],
     )
 
     await db.commit()
+    if hold_email_recs:
+        await dispatch_generic_notification_emails(
+            hold_email_recs,
+            subject=f"[{ticket.ticket_number}] Ticket Placed on Hold",
+            heading="Ticket Placed on Hold",
+            summary_text=hold_body,
+            target_route=f"/workspace/tickets/{ticket.id}",
+            action_label="View Ticket",
+            details=[("Ticket", f"{ticket.ticket_number} — {ticket.title}"), ("Status", "On Hold")],
+            badge_text="On Hold",
+            badge_tone="warning",
+            event_tag="ticket_hold",
+        )
     if ticket.assignee_id:
         await _broadcast_mandatory_ack_sync(
             ticket.project.organization_id,
@@ -4419,17 +4622,31 @@ async def resume_ticket(
     )
     db.add(audit)
 
-    await _send_transition_notifications(
+    resume_body = f"{current_user.full_name or current_user.email} resumed ticket {ticket.ticket_number}"
+    resume_email_recs = await _send_transition_notifications(
         db=db,
         ticket=ticket,
         actor=current_user,
         action="resumed",
         title="Ticket Resumed",
-        body=f"{current_user.full_name or current_user.email} resumed ticket {ticket.ticket_number}",
+        body=resume_body,
         recipient_ids=[ticket.reporter_id],
     )
 
     await db.commit()
+    if resume_email_recs:
+        await dispatch_generic_notification_emails(
+            resume_email_recs,
+            subject=f"[{ticket.ticket_number}] Ticket Resumed",
+            heading="Ticket Resumed",
+            summary_text=resume_body,
+            target_route=f"/workspace/tickets/{ticket.id}",
+            action_label="View Ticket",
+            details=[("Ticket", f"{ticket.ticket_number} — {ticket.title}"), ("Status", "In Progress")],
+            badge_text="Resumed",
+            badge_tone="primary",
+            event_tag="ticket_resumed",
+        )
     if ticket.assignee_id:
         await _broadcast_mandatory_ack_sync(
             ticket.project.organization_id,
@@ -4591,17 +4808,31 @@ async def close_ticket(
     )
     db.add(audit)
 
-    await _send_transition_notifications(
+    close_body = f"Ticket {ticket.ticket_number} was closed: {close_msg}"
+    close_email_recs = await _send_transition_notifications(
         db=db,
         ticket=ticket,
         actor=current_user,
         action="closed",
         title="Ticket Closed",
-        body=f"Ticket {ticket.ticket_number} was closed: {close_msg}",
+        body=close_body,
         recipient_ids=[ticket.reporter_id, ticket.assignee_id],
     )
 
     await db.commit()
+    if close_email_recs:
+        await dispatch_generic_notification_emails(
+            close_email_recs,
+            subject=f"[{ticket.ticket_number}] Ticket Closed",
+            heading="Ticket Closed",
+            summary_text=close_body,
+            target_route=f"/workspace/tickets/{ticket.id}",
+            action_label="View Ticket",
+            details=[("Ticket", f"{ticket.ticket_number} — {ticket.title}"), ("Status", "Closed")],
+            badge_text="Closed",
+            badge_tone="success",
+            event_tag="ticket_closed",
+        )
     if ticket.assignee_id:
         await _broadcast_mandatory_ack_sync(
             org_id,
@@ -4738,17 +4969,31 @@ async def reopen_ticket(
     db.add(audit)
 
     reopen_actor_role = "owner" if actor_role_label == "organization owner" else actor_role_label
-    await _send_transition_notifications(
+    reopen_body = f"Ticket {ticket.ticket_number} was reopened by {reopen_actor_role}: {reopen_msg}"
+    reopen_email_recs = await _send_transition_notifications(
         db=db,
         ticket=ticket,
         actor=current_user,
         action="reopened",
         title="Ticket Reopened",
-        body=f"Ticket {ticket.ticket_number} was reopened by {reopen_actor_role}: {reopen_msg}",
+        body=reopen_body,
         recipient_ids=[ticket.reporter_id, ticket.assignee_id],
     )
 
     await db.commit()
+    if reopen_email_recs:
+        await dispatch_generic_notification_emails(
+            reopen_email_recs,
+            subject=f"[{ticket.ticket_number}] Ticket Reopened",
+            heading="Ticket Reopened",
+            summary_text=reopen_body,
+            target_route=f"/workspace/tickets/{ticket.id}",
+            action_label="View Ticket",
+            details=[("Ticket", f"{ticket.ticket_number} — {ticket.title}"), ("Status", "Open")],
+            badge_text="Reopened",
+            badge_tone="warning",
+            event_tag="ticket_reopened",
+        )
 
     refreshed = await db.execute(
         select(Ticket).options(
@@ -5025,26 +5270,65 @@ async def reassign_ticket_endpoint(
 
     reassign_actor_title = "Owner" if actor_role_label == "organization owner" else actor_role_label.title()
     other_recipients = [uid for uid in [prev_holder_id, ticket.reporter_id] if uid and uid not in (current_user.id, target_user.id)]
+    reassign_other_body = f"{reassign_actor_title} reassigned ticket {ticket.ticket_number} to {target_user.full_name or target_user.email}: {msg[:100]}"
+    reassign_other_email_recs: List[EmailRecipient] = []
     if other_recipients:
-        await _send_transition_notifications(
+        reassign_other_email_recs = await _send_transition_notifications(
             db=db,
             ticket=ticket,
             actor=current_user,
             action="reassigned",
             title="Ticket Reassigned",
-            body=f"{reassign_actor_title} reassigned ticket {ticket.ticket_number} to {target_user.full_name or target_user.email}: {msg[:100]}",
+            body=reassign_other_body,
             recipient_ids=other_recipients,
         )
 
-    await _try_send_transition_email(
-        to_email=target_user.email,
-        subject=f"Ticket {ticket.ticket_number} Reassigned to You",
-        message=f"{reassign_actor_title} reassigned ticket {ticket.ticket_number} to you.\n\nMessage: {msg}"
-    )
+    reassign_target_email_recs: List[EmailRecipient] = []
+    if not is_self_assign:
+        reassign_target_email_recs = await resolve_authorized_email_recipients(
+            db,
+            organization_id=org_id,
+            recipient_ids=[target_user.id],
+            event_key="ticket_assigned",
+            notif_type="ticket_assigned",
+            project=ticket.project,
+            exclude_user_id=current_user.id,
+        )
 
     await db.commit()
     if ws_notif_events:
         await broadcast_notification_events(ws_notif_events)
+    if reassign_target_email_recs:
+        actor_display = current_user.display_name or current_user.full_name or current_user.email
+        await dispatch_assignment_emails(
+            reassign_target_email_recs,
+            entity_type="ticket",
+            item_number=ticket.ticket_number,
+            title=ticket.title,
+            project_name=ticket.project.name if ticket.project else "Workspace",
+            actor_name=actor_display,
+            event_heading="Ticket Reassigned to You",
+            summary_text=f"{reassign_actor_title} reassigned ticket {ticket.ticket_number} to you: {msg[:300]}",
+            target_route=f"/workspace/tickets/{ticket.id}",
+            action_label="Open & Acknowledge Ticket",
+            priority_or_severity=ticket.severity,
+            ack_required=True,
+            due_label=ticket.deadline.isoformat() if ticket.deadline else None,
+            event_tag="ticket_reassigned",
+        )
+    if reassign_other_email_recs:
+        await dispatch_generic_notification_emails(
+            reassign_other_email_recs,
+            subject=f"[{ticket.ticket_number}] Ticket Reassigned",
+            heading="Ticket Reassigned",
+            summary_text=reassign_other_body,
+            target_route=f"/workspace/tickets/{ticket.id}",
+            action_label="View Ticket",
+            details=[("Ticket", f"{ticket.ticket_number} — {ticket.title}"), ("Project", ticket.project.name if ticket.project else "Workspace")],
+            badge_text="Reassigned",
+            badge_tone="neutral",
+            event_tag="ticket_status_transition",
+        )
     await _broadcast_mandatory_ack_sync(
         org_id,
         [prev_holder_id, None if is_self_assign else target_user.id],

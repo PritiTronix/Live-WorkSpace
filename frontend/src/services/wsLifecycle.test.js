@@ -142,7 +142,12 @@ const {
   connectNotificationsWebSocket,
   connectTasksWebSocket,
   createTicketsWebSocket,
+  getCurrentUserSync,
 } = apiMod;
+void getCurrentUserSync;
+const { calculateReconnectDelayMs, getActiveWsChannelStats, disposeAllManagedWebSockets } = await import(
+  '../utils/wsConnectionManager.js'
+);
 
 apiClient.defaults.adapter = async (config) => {
   if (config.url?.includes('/auth/me')) {
@@ -356,4 +361,245 @@ test('BUG-006 refreshToken deduplicates concurrent refreshes, avoids 422 body, a
     Date.now = origDateNow;
     axiosMod.default.defaults.adapter = prevGlobalAdapter;
   }
+});
+
+test('BUG-007 WS backoff with jitter stops at max retries on backend outage and resumes on connectivity recovery', async () => {
+  disposeAllManagedWebSockets('test reset');
+  MockWebSocket.instances = [];
+  windowListeners.clear();
+  await authService.getMe({ force: true });
+
+  // Deterministic check of bounded exponential backoff + jitter
+  assert.equal(calculateReconnectDelayMs(0, { randomFn: () => 0.5 }), 1000);
+  assert.equal(calculateReconnectDelayMs(1, { randomFn: () => 0.5 }), 2000);
+  assert.equal(calculateReconnectDelayMs(2, { randomFn: () => 0.5 }), 4000);
+  assert.equal(calculateReconnectDelayMs(3, { randomFn: () => 0.5 }), 8000);
+  assert.equal(calculateReconnectDelayMs(4, { randomFn: () => 0.5 }), 16000);
+  assert.equal(calculateReconnectDelayMs(10, { randomFn: () => 1 }), 30000);
+  const lowJitter = calculateReconnectDelayMs(0, { randomFn: () => 0 });
+  const highJitter = calculateReconnectDelayMs(0, { randomFn: () => 1 });
+  assert.ok(lowJitter >= 750 && lowJitter <= 1250);
+  assert.ok(highJitter >= 750 && highJitter <= 1250 && highJitter > lowJitter);
+
+  const origSetTimeout = globalThis.setTimeout;
+  const origClearTimeout = globalThis.clearTimeout;
+  const scheduled = [];
+  let nextTimerId = 1;
+  globalThis.setTimeout = (fn, delay) => {
+    const id = nextTimerId++;
+    scheduled.push({ id, fn, delay, cleared: false });
+    return id;
+  };
+  globalThis.clearTimeout = (id) => {
+    const item = scheduled.find((t) => t.id === id);
+    if (item) item.cleared = true;
+  };
+
+  try {
+    const statuses = [];
+    const ticketStatuses = [];
+    const dashCtrl = connectDashboardWebSocket(() => {}, () => {}, (s) => statuses.push(s));
+    const ticketCleanup = createTicketsWebSocket('org_test_1', () => {}, (s) => ticketStatuses.push(s));
+
+    // Initial connection for each channel
+    assert.equal(MockWebSocket.instances.length, 2);
+
+    // Exhaust all 5 reconnect cycles on both channels (ERR_CONNECTION_REFUSED / close 1006)
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      for (const sock of MockWebSocket.instances.slice(-2)) {
+        sock.close(1006, 'Connection refused');
+      }
+      const pending = scheduled.filter((t) => !t.cleared && typeof t.fn === 'function');
+      assert.equal(pending.length, 2);
+      // Consume timers to trigger next attempt
+      for (const timer of pending) {
+        timer.cleared = true;
+        timer.fn();
+      }
+    }
+
+    // 6th failure (after 5 retries) must stop scheduling and pause offline
+    for (const sock of MockWebSocket.instances.slice(-2)) {
+      sock.close(1006, 'Connection refused');
+    }
+    const remainingPending = scheduled.filter((t) => !t.cleared);
+    assert.equal(remainingPending.length, 0);
+    assert.equal(MockWebSocket.instances.length, 12); // (1 initial + 5 retries) * 2 channels
+    assert.equal(statuses[statuses.length - 1], 'offline');
+    assert.equal(ticketStatuses[ticketStatuses.length - 1], false);
+
+    // Recovery on browser online / backend reachable wakes paused channels once and resets attempt counter
+    window.dispatchEvent(new CustomEvent('online'));
+    assert.equal(MockWebSocket.instances.length, 14);
+    for (const sock of MockWebSocket.instances.slice(-2)) {
+      sock.emitOpen();
+    }
+    assert.equal(statuses[statuses.length - 1], 'connected');
+    assert.equal(ticketStatuses[ticketStatuses.length - 1], true);
+
+    // Exhausted retry budget must allow at most one HTTP-triggered probe; repeated HTTP 200 polls must NOT reset retry limit when WS stays down
+    safeCloseWebSocket(dashCtrl);
+    safeCloseWebSocket(ticketCleanup);
+
+    windowListeners.clear();
+    MockWebSocket.instances = [];
+    const dash2Statuses = [];
+    const dash2Ctrl = connectDashboardWebSocket(() => {}, () => {}, (s) => dash2Statuses.push(s));
+    assert.equal(MockWebSocket.instances.length, 1);
+
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      MockWebSocket.instances[MockWebSocket.instances.length - 1].close(1006, 'WS down');
+      const nextTimers = scheduled.filter((t) => !t.cleared && typeof t.fn === 'function');
+      assert.equal(nextTimers.length, 1);
+      for (const timer of nextTimers) {
+        timer.cleared = true;
+        timer.fn();
+      }
+    }
+    MockWebSocket.instances[MockWebSocket.instances.length - 1].close(1006, 'WS still down');
+    assert.equal(MockWebSocket.instances.length, 6);
+    assert.equal(dash2Statuses[dash2Statuses.length - 1], 'offline');
+
+    // First successful HTTP response triggers a single probe WITHOUT resetting reconnectAttempt
+    await apiClient.get('/tickets/pending-acknowledgments');
+    assert.equal(MockWebSocket.instances.length, 7);
+    MockWebSocket.instances[MockWebSocket.instances.length - 1].close(1006, 'WS endpoint still unavailable');
+    assert.equal(scheduled.filter((t) => !t.cleared).length, 0);
+
+    // Wait >2s throttle window cleanly and trigger multiple HTTP polling 200s -> 0 more WS connections!
+    const realDateNow = Date.now;
+    let fakePollNow = realDateNow() + 5000;
+    Date.now = () => fakePollNow;
+    try {
+      for (let i = 0; i < 4; i += 1) {
+        fakePollNow += 15000;
+        await apiClient.get('/tickets/pending-acknowledgments');
+      }
+      assert.equal(MockWebSocket.instances.length, 7);
+      assert.equal(scheduled.filter((t) => !t.cleared).length, 0);
+    } finally {
+      Date.now = realDateNow;
+    }
+
+    safeCloseWebSocket(dash2Ctrl);
+  } finally {
+    globalThis.setTimeout = origSetTimeout;
+    globalThis.clearTimeout = origClearTimeout;
+    disposeAllManagedWebSockets('test end');
+  }
+});
+
+test('BUG-007 deduplicates concurrent same-tab WS connections and tears down on logout/org switch/session expiry', async () => {
+  disposeAllManagedWebSockets('test reset');
+  MockWebSocket.instances = [];
+  windowListeners.clear();
+  await authService.getMe({ force: true });
+
+  // Duplicate subscriptions in the same tab reuse ONE socket per channel
+  const dash1 = connectDashboardWebSocket(() => {});
+  const dash2 = connectDashboardWebSocket(() => {});
+  const ticket1 = createTicketsWebSocket('org_test_1', () => {}, () => {});
+  const ticket2 = createTicketsWebSocket('org_test_1', () => {}, () => {});
+  const notif1 = connectNotificationsWebSocket(() => {});
+  const notif2 = connectNotificationsWebSocket(() => {});
+
+  assert.equal(MockWebSocket.instances.length, 3);
+  for (const ws of MockWebSocket.instances) ws.emitOpen();
+
+  // Closing one subscriber must NOT close the shared socket for the remaining subscriber
+  safeCloseWebSocket(dash1);
+  safeCloseWebSocket(ticket1);
+  safeCloseWebSocket(notif1);
+  assert.equal(MockWebSocket.instances[0].closeCalls.length, 0);
+  assert.equal(MockWebSocket.instances[1].closeCalls.length, 0);
+  assert.equal(MockWebSocket.instances[2].closeCalls.length, 0);
+
+  // Session expiration / logout disposes all remaining sockets & listeners cleanly
+  window.dispatchEvent(new CustomEvent('auth-session-expired'));
+  assert.equal(MockWebSocket.instances[0].closeCalls.length, 1);
+  assert.equal(MockWebSocket.instances[1].closeCalls.length, 1);
+  assert.equal(MockWebSocket.instances[2].closeCalls.length, 1);
+  assert.deepEqual(getActiveWsChannelStats(), {});
+  assert.equal(windowListeners.get('workspace-access-revoked')?.size || 0, 0);
+
+  safeCloseWebSocket(dash2);
+  safeCloseWebSocket(ticket2);
+  safeCloseWebSocket(notif2);
+});
+
+test('BUG-007 prevents 401 /auth/csrf retry cascades when session is confirmed unauthenticated', async () => {
+  await authService.getMe({ force: true });
+  const prevAdapter = apiClient.defaults.adapter;
+  const axiosMod = await import('axios');
+  const prevAxiosAdapter = axiosMod.default.defaults.adapter;
+
+  let meCalls = 0;
+  let memberMeCalls = 0;
+  let userMeCalls = 0;
+  let csrfCalls = 0;
+
+  apiClient.defaults.adapter = async (config) => {
+    if (config.url?.includes('/auth/me')) {
+      meCalls += 1;
+      const err = new Error('Unauthorized');
+      err.response = { status: 401, data: { detail: 'Unauthorized' }, headers: {}, config };
+      err.config = config;
+      throw err;
+    }
+    if (config.url?.includes('/members/me')) memberMeCalls += 1;
+    if (config.url?.includes('/users/me')) userMeCalls += 1;
+    return { status: 200, data: {}, headers: {}, config };
+  };
+  axiosMod.default.defaults.adapter = async (config) => {
+    if (config.url?.includes('/auth/csrf')) {
+      csrfCalls += 1;
+      const err = new Error('Unauthorized');
+      err.response = { status: 401, data: { detail: 'Active authentication session required' }, headers: {}, config };
+      err.config = config;
+      throw err;
+    }
+    return { status: 200, data: {}, headers: {}, config };
+  };
+
+  try {
+    // First unauthenticated check probes refresh/csrf once, confirms unauthenticated, and does NOT cascade to /members/me or /users/me
+    const u1 = await authService.getCurrentUser({ force: true });
+    assert.equal(u1.id, '');
+    assert.equal(meCalls, 1);
+    assert.equal(csrfCalls, 1);
+    assert.equal(memberMeCalls, 0);
+    assert.equal(userMeCalls, 0);
+
+    // Subsequent 401 calls while unauthenticated must NOT keep hitting /auth/csrf with 401
+    apiClient.defaults.adapter = async (config) => {
+      const err = new Error('Unauthorized');
+      err.response = { status: 401, data: {}, headers: {}, config };
+      err.config = config;
+      throw err;
+    };
+    await assert.rejects(() => apiClient.get('/notifications/unread-count'));
+    await assert.rejects(() => apiClient.get('/projects'));
+    assert.equal(csrfCalls, 1);
+  } finally {
+    apiClient.defaults.adapter = prevAdapter;
+    axiosMod.default.defaults.adapter = prevAxiosAdapter;
+  }
+});
+
+test('BUG-007 sidebar navigation removes v7_startTransition blocking and deduplicates email verification submit', () => {
+  const mainSource = fs.readFileSync(path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../main.jsx'), 'utf8');
+  assert.equal(mainSource.includes('v7_startTransition'), false);
+
+  const layoutSource = fs.readFileSync(
+    path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../layouts/DashboardLayout.jsx'),
+    'utf8'
+  );
+  assert.equal(layoutSource.includes('<ErrorBoundary key={location.pathname}>'), true);
+
+  const verifySource = fs.readFileSync(
+    path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../modules/auth/pages/VerifyEmailPage.jsx'),
+    'utf8'
+  );
+  assert.equal(verifySource.includes('autoVerifiedTokenRef'), true);
+  assert.equal(verifySource.includes('inFlightVerifyTokenRef'), true);
 });

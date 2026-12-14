@@ -23,6 +23,7 @@ export const AuthProvider = ({ children }) => {
 
   const isMountedRef = useRef(true);
   const autoRetryCountRef = useRef(0);
+  const autoRetryTimerRef = useRef(null);
   const lastRevocationSyncRef = useRef(0);
 
   /**
@@ -92,7 +93,11 @@ export const AuthProvider = ({ children }) => {
       // Timeouts, network errors and 5xx must NOT log the user out
       if (!options?.isAutoRetry && autoRetryCountRef.current === 0) {
         autoRetryCountRef.current = 1;
-        setTimeout(() => {
+        if (autoRetryTimerRef.current) {
+          clearTimeout(autoRetryTimerRef.current);
+        }
+        autoRetryTimerRef.current = setTimeout(() => {
+          autoRetryTimerRef.current = null;
           if (isMountedRef.current) {
             refreshUser({ ...options, isAutoRetry: true });
           }
@@ -197,6 +202,15 @@ export const AuthProvider = ({ children }) => {
         syncChannel = new BroadcastChannel(AUTH_SYNC_CHANNEL);
         syncChannel.onmessage = (msg) => {
           if (msg?.data?.type === 'logged_out' && isMountedRef.current) {
+            if (autoRetryTimerRef.current) {
+              clearTimeout(autoRetryTimerRef.current);
+              autoRetryTimerRef.current = null;
+            }
+            autoRetryCountRef.current = 0;
+            authService.setCurrentUserCache(null);
+            if (typeof window !== 'undefined') {
+              window.dispatchEvent(new CustomEvent('auth-session-expired'));
+            }
             setAuthState({
               isLoading: false,
               isAuthenticated: false,
@@ -213,6 +227,10 @@ export const AuthProvider = ({ children }) => {
     }
 
     const handleSessionExpired = () => {
+      if (autoRetryTimerRef.current) {
+        clearTimeout(autoRetryTimerRef.current);
+        autoRetryTimerRef.current = null;
+      }
       if (isMountedRef.current) {
         autoRetryCountRef.current = 0;
         setAuthState({
@@ -232,6 +250,10 @@ export const AuthProvider = ({ children }) => {
     window.addEventListener('auth-user-updated', handleUserSync);
     return () => {
       isMountedRef.current = false;
+      if (autoRetryTimerRef.current) {
+        clearTimeout(autoRetryTimerRef.current);
+        autoRetryTimerRef.current = null;
+      }
       syncChannel?.close();
       window.removeEventListener('workspace-access-revoked', handleWorkspaceRevoked);
       window.removeEventListener('auth-session-expired', handleSessionExpired);

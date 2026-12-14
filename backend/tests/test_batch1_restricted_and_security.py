@@ -14,6 +14,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
 
+from backend.app.core.config import settings
 from backend.app.core.security import create_access_token, get_password_hash
 from backend.app.core.websockets import revalidate_ws_membership, ws_manager
 from backend.app.database import Base, get_db
@@ -78,6 +79,7 @@ def anyio_backend():
 async def iso_env(tmp_path, monkeypatch):
     files_dir = str(tmp_path / "files")
     logos_dir = str(tmp_path / "org_logos")
+    monkeypatch.setattr(settings, "UPLOAD_DIR", str(tmp_path))
     monkeypatch.setattr(files_route, "FILES_DIR", files_dir)
     monkeypatch.setattr(settings_route, "ORG_LOGOS_DIR", logos_dir)
 
@@ -688,11 +690,15 @@ async def test_logo_signed_url_expiry_appearance_rbac_last_owner_and_transient_o
     assert verify_org_logo_signature("org_a", sig, exp=1) is False
     assert verify_org_logo_signature("org_a", sig, exp=None) is False
 
-    # Create dummy logo file in patched ORG_LOGOS_DIR
+    # Create dummy logo file in patched ORG_LOGOS_DIR and set DB logo_path (matching active legacy org state)
     import os
     os.makedirs(settings_route.ORG_LOGOS_DIR, exist_ok=True)
     with open(os.path.join(settings_route.ORG_LOGOS_DIR, "logo_org_a_test.png"), "wb") as f:
         f.write(b"\x89PNG\r\n\x1a\n")
+    async with db_factory() as db:
+        org_a_obj = (await db.execute(select(Organization).where(Organization.id == "org_a"))).scalar_one()
+        org_a_obj.logo_path = url
+        await db.commit()
 
     assert (await client.get(f"/api/v1/settings/workspace/logo/org_a?sig={sig}&exp={exp}")).status_code == 200
     assert (await client.get(f"/api/v1/settings/workspace/logo/org_a?sig={sig}&exp=100")).status_code == 401

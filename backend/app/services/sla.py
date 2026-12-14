@@ -8,7 +8,7 @@ the entire platform.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import date, datetime, time as dt_time, timedelta, timezone
+from datetime import date, datetime, time as dt_time, timedelta, timezone, tzinfo
 from typing import Any, Dict, Iterable, List, NamedTuple, Optional, Set, Tuple
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import json
@@ -93,7 +93,7 @@ class EffectiveSLAPolicy:
     configured: bool
     working_schedule: str
     timezone_name: str
-    tz: ZoneInfo
+    tz: tzinfo
     is_business_hours: bool
     business_start_hour: int = 8
     business_end_hour: int = 18
@@ -244,7 +244,10 @@ def resolve_effective_sla_policy(
         tz = ZoneInfo(str(tz_name).strip() or "UTC")
         tz_clean = str(tz_name).strip() or "UTC"
     except (ZoneInfoNotFoundError, Exception):
-        tz = ZoneInfo("UTC")
+        try:
+            tz = ZoneInfo("UTC")
+        except (ZoneInfoNotFoundError, Exception):
+            tz = timezone.utc
         tz_clean = "UTC"
 
     sched_lower = str(working_schedule).lower()

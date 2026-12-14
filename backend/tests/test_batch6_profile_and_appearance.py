@@ -17,6 +17,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
 
+from backend.app.core.config import settings
 from backend.app.core.security import create_access_token, get_password_hash
 from backend.app.database import Base, get_db
 from backend.app.main import app
@@ -31,9 +32,12 @@ def anyio_backend():
 
 @pytest.fixture
 async def iso_env(tmp_path, monkeypatch):
-    avatars_dir = str(tmp_path / "avatars")
+    legacy_avatars_dir = str(tmp_path / "avatars")
+    os.makedirs(legacy_avatars_dir, exist_ok=True)
+    monkeypatch.setattr(settings, "UPLOAD_DIR", str(tmp_path))
+    monkeypatch.setattr(users_route, "AVATARS_DIR", legacy_avatars_dir)
+    avatars_dir = str(tmp_path / "users" / "u_viewer" / "avatars")
     os.makedirs(avatars_dir, exist_ok=True)
-    monkeypatch.setattr(users_route, "AVATARS_DIR", avatars_dir)
 
     engine = create_async_engine(
         "sqlite+aiosqlite:///:memory:",

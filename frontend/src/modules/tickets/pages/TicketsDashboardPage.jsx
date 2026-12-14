@@ -187,6 +187,25 @@ export const TicketsDashboardPage = () => {
     updateUrlParams({ status: nextVal });
   };
 
+  const handleClearAllFilters = useCallback(() => {
+    setAssigneeFilter('all');
+    setAckFilter('all');
+    setSlaFilter('all');
+    setStatusFilter('all');
+    setSeverityFilter('all');
+    setTaskFilter('all');
+    setSearch('');
+    updateUrlParams({
+      assignee: 'all',
+      ack: 'all',
+      sla: 'all',
+      status: 'all',
+      severity: 'all',
+      task_id: 'all',
+      search: '',
+    });
+  }, [setAckFilter, setSlaFilter, setStatusFilter, setSeverityFilter, setTaskFilter, setSearch, updateUrlParams]);
+
   const handleSearchChange = (val) => {
     setSearch(val);
     updateUrlParams({ search: val });
@@ -620,16 +639,7 @@ export const TicketsDashboardPage = () => {
 
           <button
             type="button"
-            onClick={() => {
-              setAssigneeFilter('all');
-              setAckFilter('all');
-              setSlaFilter('all');
-              setStatusFilter('all');
-              setSeverityFilter('all');
-              setTaskFilter('all');
-              setSearch('');
-              updateUrlParams({ assignee: 'all', ack: 'all', sla: 'all', status: 'all', severity: 'all', task_id: 'all', search: '' });
-            }}
+            onClick={handleClearAllFilters}
             className="text-xs text-text-muted hover:text-text-primary underline ml-1 cursor-pointer"
           >
             Clear all
@@ -669,14 +679,14 @@ export const TicketsDashboardPage = () => {
               loading: displayedLoading,
               error: displayedError,
               items: displayedTickets,
-              searchQuery,
+              searchQuery: search,
               hasActiveFilters:
                 statusFilter !== 'all' ||
                 severityFilter !== 'all' ||
                 slaFilter !== 'all' ||
                 ackFilter !== 'all' ||
                 assigneeFilter !== 'all' ||
-                taskIdFilter !== 'all',
+                taskFilter !== 'all',
             });
             const isSearch = ticketViewState === COLLECTION_STATES.EMPTY_SEARCH;
             const isFiltered = ticketViewState === COLLECTION_STATES.EMPTY_FILTERED;
@@ -702,21 +712,13 @@ export const TicketsDashboardPage = () => {
                   canPerformAction={canCreateTicket}
                   action={{
                     label: 'New Ticket',
-                    onClick: () => setIsCreateModalOpen(true),
+                    onClick: () => setShowCreateModal(true),
                   }}
                   secondaryAction={
                     isSearch || isFiltered
                       ? {
                           label: 'Clear Filters',
-                          onClick: () => {
-                            setSearchQuery('');
-                            setStatusFilter('all');
-                            setSeverityFilter('all');
-                            setSlaFilter('all');
-                            setAckFilter('all');
-                            setAssigneeFilter('all');
-                            setTaskIdFilter('all');
-                          },
+                          onClick: handleClearAllFilters,
                         }
                       : null
                   }

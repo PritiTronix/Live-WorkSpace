@@ -59,6 +59,7 @@ export const MemberManagementSection = ({
   const [drawerMemberId, setDrawerMemberId] = useState(null);
   const [drawerMemberData, setDrawerMemberData] = useState(null);
   const [isDrawerOpen, setIsDrawerOpen] = useState(false);
+  const [invActionId, setInvActionId] = useState(null);
 
   const callerRole = String(currentUser?.role || rbacData?.caller_role || '').trim().toLowerCase();
   const isOwnerOrAdmin = callerRole === 'owner' || callerRole === 'admin';
@@ -165,6 +166,31 @@ export const MemberManagementSection = ({
     onMembersOrRolesChanged?.();
     if (toastMsg) {
       onNotify?.(toastMsg);
+    }
+  };
+
+  const handleResendOrgInvitation = async (invitationId) => {
+    setInvActionId(invitationId);
+    try {
+      const res = await membersService.resendOrgInvitation(invitationId);
+      fetchData();
+      onNotify?.(res?.message || 'Invitation resent via email.');
+    } catch (err) {
+      onNotify?.(getApiErrorMessage(err, 'Failed to resend invitation.'), 'error');
+    } finally {
+      setInvActionId(null);
+    }
+  };
+
+  const handleRevokeOrgInvitation = async (invitationId) => {
+    setInvActionId(invitationId);
+    try {
+      await membersService.revokeOrgInvitation(invitationId);
+      handleMutationRefresh('Invitation revoked.');
+    } catch (err) {
+      onNotify?.(getApiErrorMessage(err, 'Failed to revoke invitation.'), 'error');
+    } finally {
+      setInvActionId(null);
     }
   };
 
@@ -577,6 +603,7 @@ export const MemberManagementSection = ({
               <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
                 {invitations.map((inv) => {
                   const roleMeta = getOrgRoleMeta(inv.role, rbacData?.organization_roles);
+                  const isBusy = invActionId === inv.id;
                   return (
                     <div
                       key={inv.id}
@@ -590,11 +617,33 @@ export const MemberManagementSection = ({
                           Invited {inv.created_at ? new Date(inv.created_at).toLocaleDateString() : 'Pending'}
                         </span>
                       </div>
-                      <span
-                        className={`px-2 py-0.5 rounded-full text-[11px] font-bold shrink-0 ${roleMeta.badgeClass}`}
-                      >
-                        {roleMeta.label}
-                      </span>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <span
+                          className={`px-2 py-0.5 rounded-full text-[11px] font-bold ${roleMeta.badgeClass}`}
+                        >
+                          {roleMeta.label}
+                        </span>
+                        {isOwnerOrAdmin && (
+                          <>
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => handleResendOrgInvitation(inv.id)}
+                              className="px-2 py-1 rounded-lg bg-[#eeecff] dark:bg-[#2e2f41] hover:bg-[#6040F0] hover:text-white text-[#6040F0] text-[11px] font-semibold transition-colors disabled:opacity-50 cursor-pointer"
+                            >
+                              {isBusy ? '...' : 'Resend'}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => handleRevokeOrgInvitation(inv.id)}
+                              className="px-2 py-1 rounded-lg bg-[#ffdad6]/50 hover:bg-[#F55354] hover:text-white text-[#ba1a1a] text-[11px] font-semibold transition-colors disabled:opacity-50 cursor-pointer"
+                            >
+                              Revoke
+                            </button>
+                          </>
+                        )}
+                      </div>
                     </div>
                   );
                 })}
@@ -608,7 +657,15 @@ export const MemberManagementSection = ({
       <InviteMemberModal
         isOpen={isInviteModalOpen}
         onClose={() => setIsInviteModalOpen(false)}
-        onMemberInvited={() => handleMutationRefresh('Member invitation successfully sent.')}
+        onMemberInvited={(res) => {
+          if (res?.email_accepted === false) {
+            handleMutationRefresh(
+              res?.message || 'Invitation saved, but email delivery failed. You can resend it from Pending Invitations.'
+            );
+          } else {
+            handleMutationRefresh(res?.message || 'Member invitation successfully sent.');
+          }
+        }}
       />
 
       {/* Role Editor Modal */}

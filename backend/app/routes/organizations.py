@@ -140,8 +140,8 @@ async def create_organization(
     Authenticated, email-verified user creates an organization and becomes its owner.
     Creates the organization plus owner membership in one transaction.
     """
-    # 1. Require email verification
-    if settings.REQUIRE_EMAIL_VERIFICATION and not current_user.email_verified:
+    # 1. Require email verification (mandatory in production; configurable in dev/test)
+    if (settings.REQUIRE_EMAIL_VERIFICATION or settings.is_production) and not current_user.email_verified:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail={
