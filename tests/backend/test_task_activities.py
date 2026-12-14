@@ -252,7 +252,7 @@ async def test_task_activities_lifecycle():
                     "filename": "architecture_diagram.png",
                     "file_size": 204800,
                     "mime_type": "image/png",
-                    "storage_key": "s3://bucket/diagram.png"
+                    "storage_key": f"task-attachments/{task_id}/diagram.png"
                 }
             )
             assert res_att.status_code == 201, res_att.text

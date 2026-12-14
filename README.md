@@ -213,6 +213,8 @@ All backend packages are installed strictly inside the `myenv` virtual environme
 - `python-jose[cryptography]` (`>=3.3.0`) $\rightarrow$ JWT creation, signing, and cryptographic decoding.
 - `bcrypt` (`>=4.1.2`) & `passlib[bcrypt]` (`>=1.7.4`) $\rightarrow$ Industry-standard salted password hashing with 12 rounds.
 - `python-multipart` (`>=0.0.9`) $\rightarrow$ Streaming multipart form data parser supporting file uploads.
+- `pillow` (`>=10.3.0`) $\rightarrow$ Server-side image validation, verification, and metadata stripping for avatars/logos.
+- `boto3` (`>=1.34.0`) $\rightarrow$ S3-compatible object storage client for persistent file, avatar, and attachment storage.
 - `python-dotenv` (`>=1.0.1`) $\rightarrow$ Parses `.env` configuration files for local development.
 - `httpx` (`>=0.27.0`) $\rightarrow$ Asynchronous HTTP client for FastAPI endpoint testing.
 - `pytest` (`>=8.2.0`) $\rightarrow$ Unit and integration test runner.
