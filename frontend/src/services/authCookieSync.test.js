@@ -10,6 +10,7 @@ const {
   extractCsrfTokenFromResponse,
   getCookieValue,
   isWsWorkspaceRevocationClose,
+  sanitizeInternalRedirect,
   shouldAttemptWsAuthRefresh,
 } = await import('../utils/authCookieHelpers.js');
 
@@ -74,4 +75,14 @@ test('WebSocket refresh & revocation classifiers prevent infinite loops and fals
   assert.equal(isWsWorkspaceRevocationClose({ code: 1008, reason: 'Invalid or expired token' }), false);
   assert.equal(isWsWorkspaceRevocationClose({ code: 1008, reason: 'membership_suspended' }), true);
   assert.equal(isWsWorkspaceRevocationClose({ code: 1008, reason: 'cross_org_denied' }), true);
+});
+
+test('sanitizeInternalRedirect blocks backslash/tab open-redirect payloads and preserves safe workspace paths', () => {
+  assert.equal(sanitizeInternalRedirect('/workspace/projects?tab=files'), '/workspace/projects?tab=files');
+  assert.equal(sanitizeInternalRedirect('/\\evil.com'), null);
+  assert.equal(sanitizeInternalRedirect('//evil.com'), null);
+  assert.equal(sanitizeInternalRedirect('/workspace/\tevil'), null);
+  assert.equal(sanitizeInternalRedirect('https://evil.com'), null);
+  assert.equal(sanitizeInternalRedirect('/auth/google/callback?code=1'), null);
+  assert.equal(sanitizeInternalRedirect(''), null);
 });

@@ -1,112 +1,36 @@
 # Live Workspace — Implementation Tracker
 
-> Comprehensive feature and screen implementation progress tracker for Live Workspace SaaS.
+> Accurate Batch 20 implementation, verification, pending, and deferred status tracker across Live Workspace SaaS.
+> Database Revision: `030_google_oauth_identity (head)` (applied on Neon PostgreSQL, verified read-only).
 
-| Module | Discovered Screens | Components Count | Backend Routes | Test Coverage | Status |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| **Authentication & Onboarding** | 7 Screens | 7 Components | `/api/v1/auth/*` | Planned | Ready for Implementation |
-| **Organization & Workspaces** | 3 Screens | 3 Components | `/api/v1/organizations/*` | Planned | Ready for Implementation |
-| **Workspace Navigation & Frame**| 6 Screens | 6 Components | Layout Shell | Planned | Ready for Implementation |
-| **Projects Module** | 12 Screens | 12 Components| `/api/v1/projects/*` | Planned | Ready for Implementation |
-| **Tasks Module** | 6 Screens | 6 Components | `/api/v1/tasks/*` | Planned | Ready for Implementation |
-| **Tickets Module** | 8 Screens | 8 Components | `/api/v1/tickets/*` | Planned | Ready for Implementation |
-| **SLA Engine & Timers** | 3 Screens | 3 Components | `/api/v1/sla/*` | Planned | Ready for Implementation |
-| **Root Cause Analysis (RCA)** | 2 Screens | 2 Components | `/api/v1/rca/*` | Planned | Ready for Implementation |
-| **Discussions & Collaboration** | 2 Screens | 2 Components | Realtime / REST | Planned | Ready for Implementation |
-| **Files & Asset Management** | 1 Screen | 3 Components | `/api/v1/files/*` | Planned | Ready for Implementation |
-| **Analytics & Reporting** | 1 Screen | 2 Components | `/api/v1/analytics/*` | Planned | Ready for Implementation |
-| **Team & Member Directory** | 2 Screens | 2 Components | `/api/v1/users/*` | Planned | Ready for Implementation |
-| **Roles, Permissions & RBAC** | 1 Screen | 4 Components | `/api/v1/settings/*` | Planned | Ready for Implementation |
-| **System Activity & Audit Logs**| 2 Screens | 2 Components | `/api/v1/audit-logs/*`| Planned | Ready for Implementation |
-| **User Profile & Settings** | 2 Screens | 4 Components | `/api/v1/users/me` | Planned | Ready for Implementation |
-| **Design System & Feedback** | 4 Screens | 4 Catalogs | Shared Primitives | Ready | Implemented / Tokens Ready |
+| Module / Capability | Implementation Status | Automated Verification (Isolated) | Live / Manual Verification Status |
+| :--- | :--- | :--- | :--- |
+| **Authentication, HttpOnly Cookies & Sessions** | Implemented (Batches 10A, 10B, 14, 15) | Passed (`test_auth_sessions_invitations_batch10b.py`, `test_security_perf_batch14.py`) | **10/10 Manual Tests Passed**; post-refresh console errors require inspection |
+| **Email Validation & Brevo Verification / Reset** | Implemented (Batches 9, 16) | Passed (`test_brevo_email_batch16.py`) | **12/12 Manual Tests Passed** |
+| **Google OAuth 2.0 / OIDC Sign-In & Account Linking** | Implemented (Batch 17) | Passed (7 tests, mocked Google provider) | **Blocked / Pending** (requires Google Cloud Console redirect URI configuration & live E2E check) |
+| **Organizations, Onboarding, RBAC & Invitations** | Implemented (Batches 1, 10B, 13, 14, 16) | Passed (`test_membership_session_security.py`, `test_workspace_settings.py`, `test_brevo_email_batch16.py`) | **Partially Tested** (remaining onboarding, invite & tenant-isolation checks pending) |
+| **Persistent Object Storage (Neon S3 & Local Dev)** | Implemented + Post-Commit Cleanup (Batch 18) | Passed (7 tests in `test_object_storage_batch18.py`, `MockS3Client`) | **Live Read/List Verified Only** (`HeadBucket`/`ListObjectsV2` 200); live upload/download/delete pending |
+| **Projects, Tasks, Tickets & Discussions** | Implemented + BUG-007/BUG-008 + Redirect Sanitizer | Passed (`test_batch1`..`test_ticket_*`, `71/71` frontend) | **Batch 19 Paused** (remaining module-wise manual testing pending) |
+| **SLA Engine, Background Scheduler & Alerts** | Implemented (Batches 3, 12) | Passed (`test_sla_batch3.py`, `test_sla_background_scheduler_batch12.py`, `test_sla_breach_consistency.py`) | Pending Batch 19 manual verification |
+| **Root Cause Analysis (RCA) & Version History** | Implemented (Batch 2) | Passed (`test_rca_batch2.py`, `rcaPermissions.test.js`) | Pending Batch 19 manual verification |
+| **Analytics Exports (CSV/XLSX/PDF) & Teams** | Implemented (Batch 13) | Passed (`test_exports_and_teams_batch13.py`, `test_team_members_route.py`) | Pending Batch 19 manual verification |
+| **Mandatory Ticket Acknowledgment & WebSockets** | Implemented + BUG-007 Hardened (Batches 8, 15, BUG-007) | Passed (`test_db_connectivity_batch15.py`, `test_mandatory_ticket_ack_alerts.py`, `wsLifecycle.test.js`) | Pending full Batch 19 & post-refresh console check |
+| **Production API Docs, Build & Deploy Config** | Updated (Batch 20: `DEBUG=true` & docs rejected in prod, `preDeployCommand`, `--workers 1`, `pillow`/`boto3` pinned) | Passed (`vite build`, `pip check`, `PROD_DOCS_DISABLED_EVEN_WITH_DEBUG_MUTATION_OK`) | **Pending** (deployment, secret rotation, prod DB cleanup & smoke test by lead) |
 
 ---
 
-## Detailed Screen Checklist
+## Deferred & Explicit Pending Items
 
-### 1. Authentication & Onboarding
-- [ ] `Account Registration & Signup` (`f9bc7e5e...`)
-- [ ] `Login (Reference Matched)` (`f4c2bd96...`)
-- [ ] `Signup (Reference Matched)` (`0d32ef82...`)
-- [ ] `Email Verification (Prompt 03)` (`fa85ca67...`)
-- [ ] `Create Organization (Prompt 04)` (`976a0a9f...`)
-- [ ] `Join Organization (Prompt 05)` (`1d769fa2...`)
-- [ ] `Forgot Password (Prompt 07)` (`7d53cd20...`)
-- [ ] `Reset Password (Prompt 08)` (`cf6b6a3e...`)
-- [ ] `First-Time Welcome Popup (Prompt 09)` (`a2f137cf...`)
-- [ ] `Profile Completion (Prompt 10)` (`b1b381d1...`)
+### Intentionally Deferred
+- **Redis Pub/Sub & Distributed Rate Limiting:** Intentionally deferred by project lead. Backend must run as a **single Uvicorn worker (`--workers 1`)** so in-memory WebSocket rooms and process-local sliding-window rate limits operate consistently.
+- **DNS MX Mail-Routing Checks (`dnspython`):** Deferred; syntax validation + Brevo verification confirm ownership.
+- **Durable Background Email Queue:** Brevo email dispatch runs asynchronously inline without a persistent retry queue; delivery failures are logged/returned gracefully without rolling back business mutations.
 
-### 2. Workspace Layout & Navigation
-- [ ] `Home Dashboard (Prompt 11)` (`6b54f0dc...`)
-- [ ] `Sidebar Component States (Prompt 12)` (`0d3a5278...`)
-- [ ] `Global Top Bar Component (Prompt 13)` (`e0acb3d4...`)
-- [ ] `Global Plus Button & Menu (Prompt 14)` (`dd0a8105...`)
-- [ ] `Global Search Overlay (Prompt 15)` (`4e60e376...`)
-- [ ] `Notification Dropdown (Prompt 16)` (`829df37d...`)
-- [ ] `Notification Center Page (Prompt 17)` (`526fa76f...`)
-
-### 3. Projects
-- [x] `Projects Listing Page (Prompt 18)` (`c70f329e...`) — ✅ Implemented (Batch 01)
-- [x] `Create Project Modal (Prompt 19)` (`d5318c34...`) — ✅ Implemented (Batch 01)
-- [x] `Edit Project Modal (Prompt 20)` (`94181963...`) — ✅ Implemented (Batch 01)
-- [x] `Project Options & Confirmation (Prompt 21)` (`859f7eb7...`) — ✅ Implemented (Batch 01)
-- [x] `Manage Project Members Modal (Prompt 22)` (`f7b8ef9f...`) — ✅ Implemented (Batch 01)
-- [x] `Project Workspace Header & Tabs (Prompt 23)` (`976abc6c...` & `e454a6f6...`) — ✅ Implemented (Batch 02)
-- [x] `Project Overview Tab (Prompt 24)` (`2de47248...`) — ✅ Implemented (Batch 02)
-- [x] `Project Kanban Board (Prompt 25)` (`9c73b43a...`) — ✅ Implemented (Batch 02)
-- [x] `Project Timeline Tab (Prompt 26)` (`1a5e5014...`) — ✅ Implemented (Batch 02)
-- [x] `Project Discussion Tab (Prompt 27)` (`60fb1d69...`) — ✅ Implemented (Batch 02)
-- [x] `Project Files Tab (Prompt 28)` (`a8ea0deb...`) — ✅ Implemented (Batch 02)
-- [x] `Project Activity Tab (Prompt 29)` (`b45736dd...`) — ✅ Implemented (Batch 02)
-
-### 4. Tasks
-- [ ] `All Tasks Page (Prompt 30)` (`72fb6100...`)
-- [ ] `My Tasks Page (Prompt 31)` (`c197ef11...`)
-- [ ] `Create Task Modal (Prompt 32)` (`1aa5f047...`)
-- [ ] `Task Details Right Drawer (Prompt 33)` (`439e5ee5...`)
-- [ ] `Edit Task & Status Popover (Prompt 34)` (`0d8addb8...`)
-- [ ] `Comment Composer & Attachment Picker (Prompt 35)` (`888faf15...`)
-
-### 5. Tickets, Severity & SLAs
-- [x] **Screen 61**: `Ticket Management Dashboard (Prompts 36 & 37)` (`5af6a129...`) — ✅ Implemented (Batch 03)
-- [x] **Screen 62**: `Ticket Board View (Prompt 38)` (`38c0cd47...`) — ✅ Implemented (Batch 03)
-- [x] **Screen 63**: `Ticket Priority View (Prompt 39)` (`976689d5...`) — ✅ Implemented (Batch 03)
-- [x] **Screen 64**: `Create Ticket Modal (Prompt 40)` (`b6d37663...`) — ✅ Implemented (Batch 03)
-- [x] **Screen 65**: `Ticket Details Experience (Prompt 41)` (`4bc3fbb4...`) — ✅ Implemented (Batch 03)
-- [x] **Screen 66**: `Edit Ticket & Status Change Modals (Prompts 42 & 43)` (`d0f01464...`) — ✅ Implemented (Batch 04)
-- [x] **Screen 67**: `Severity Change & Reassignment Modals (Prompts 44 & 45)` (`6c9fdbde...`) — ✅ Implemented (Batch 04)
-- [x] **Screen 68**: `Deadline, Reopen & Close Modals (Prompts 46, 47 & 48)` (`d8c9f445...`) — ✅ Implemented (Batch 04)
-- [ ] `SLA Timer Component Matrix (Prompt 49)` (`30eabb3cb...`)
-- [ ] `SLA Overview Page (Prompt 50)` (`3c2bffeb...`)
-- [ ] `SLA Warning & Breach Alert Components (Prompt 51)` (`f1784a41...`)
-
-### 6. Incident Management, RCA & Audit Logs
-- [ ] `Root Cause Analysis (RCA) Form (Prompt 52)` (`1ebc0a0f...`)
-- [ ] `RCA Submitted View & Version History (Prompt 53)` (`cf15ae6b...`)
-- [x] **Screen 69**: `Priority Issues Page (Prompt 54)` (`0da79e32...`) — ✅ Implemented (Batch 04)
-- [ ] `System Activity Logs Page (Prompt 55)` (`fbe598f3...`)
-- [ ] `Log Detail Drawer & Export Dialog (Prompts 56 & 57)` (`72adc753...`)
-
-### 7. Collaboration, Team & Files
-- [x] `Team Members Directory (Prompt 58)` (`2d2765d4...`)
-- [x] `Member Details Drawer & Invite Modal (Prompts 59 & 60)` (`cf049b04...`)
-- [x] `Team Discussions Page (Prompt 61)` (`c8bd34fff...`)
-- [x] `Discussion Thread & Create Modal (Prompts 62 & 63)` (`36736e09...`)
-- [x] `Central Files, Upload Modal & Preview Drawer (Prompts 64, 65 & 66)` (`8fe42f54...`)
-
-### 8. Analytics & Workspace Settings
-- [x] `Reports & Analytics Dashboard & Export Modal (Prompts 67 & 68)` (`5da08357...`)
-- [x] `User Profile, Edit Profile & Change Password (Prompts 69, 70 & 71)` (`27f3aeeaa...`)
-- [ ] `Workspace Settings, RBAC & Member Management (Prompts 72-75)` (`35124cea...`)
-- [x] `SLA Config, Notifications & Appearance (Prompts 76, 77 & 78)` (`764e7373...`)
-- [ ] `Help & Support & Logout Modal (Prompts 79 & 80)` (`3fb84ccc...`)
-- [ ] `Logout Confirmation Modal (Prompt 80)` (`f3c70d48...`)
-
-### 9. Shared Design System Catalogs
-- [x] `Design System Tokens & Theme Specs` (Configured in `DESIGN_SYSTEM.md` & `tailwind.config.js`)
-- [ ] `Modal Library & Confirmation Dialogs (Prompts 81-83)` (`4fa65d21...`)
-- [ ] `Toast Notification System (Prompt 84)` (`e8611f68...`)
-- [ ] `Empty States Catalog (Prompt 85)` (`68c12e0b...`)
-- [ ] `Skeleton Loading, Error & RBAC States (Prompts 86-88)` (`9401addd...`)
-- [ ] `Mobile App Experience (Prompt 89)` (`93ae5c9b...`)
+### Explicit Pending Items Before Production Go-Live
+1. Configure Google Cloud Console authorized redirect URIs (`https://<api-domain>/api/v1/auth/google/callback` and `http://localhost:8000/api/v1/auth/google/callback`) and run end-to-end Google Sign-In / account-linking tests.
+2. Execute live Neon S3 upload, download, preview, replacement, and delete smoke tests to confirm `PutObject`/`GetObject`/`DeleteObject` bucket permissions.
+3. Complete remaining organization onboarding, invitation, and cross-tenant isolation manual checks.
+4. Resume and complete paused Batch 19 module-wise manual testing across Projects, Tasks, Tickets, SLA, RCA, Discussions, Files, Analytics, Audit Logs, Teams, and Settings.
+5. Inspect browser console errors observed immediately after automatic token refresh.
+6. Rotate production secrets/credentials, perform lead-managed production DB cleanup, deploy (`render.yaml` + Cloudflare Pages), and run post-deployment smoke tests.
+7. Schedule breaking upgrade evaluation for `react-router-dom` (`v6` -> `v7`, `npm audit` reported 1 moderate / 1 high advisory; no breaking major upgrade applied in Batch 20).

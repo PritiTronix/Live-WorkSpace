@@ -29,20 +29,21 @@ def upgrade() -> None:
         user_uniques = {uc["name"] for uc in inspector.get_unique_constraints("users")}
 
         # Allow passwordless Google-only accounts without storing unusable dummy password strings
-        if dialect == "postgresql":
-            op.alter_column(
-                "users",
-                "hashed_password",
-                existing_type=sa.String(length=255),
-                nullable=True,
-            )
-        else:
-            with op.batch_alter_table("users") as batch_op:
-                batch_op.alter_column(
+        if "hashed_password" in user_cols:
+            if dialect == "postgresql":
+                op.alter_column(
+                    "users",
                     "hashed_password",
                     existing_type=sa.String(length=255),
                     nullable=True,
                 )
+            else:
+                with op.batch_alter_table("users") as batch_op:
+                    batch_op.alter_column(
+                        "hashed_password",
+                        existing_type=sa.String(length=255),
+                        nullable=True,
+                    )
 
         if "auth_provider" not in user_cols:
             op.add_column(

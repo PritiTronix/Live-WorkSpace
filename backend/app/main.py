@@ -10,9 +10,11 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 from backend.app.core.config import settings
 from backend.app.routes import api_router
-from backend.app.database import engine, Base, AsyncSessionLocal, get_db
+from backend.app.database import engine, get_db
 from backend.app.services.sla_scheduler import sla_scheduler
-from backend.app.services.email_service import email_service
+from backend.app.services.email_service import email_service, validate_brevo_config
+from backend.app.services.google_oauth import validate_google_oauth_config
+from backend.app.services.storage_service import StorageError, storage_service, validate_storage_configuration
 from backend.app.middleware import (
     SecurityHeadersMiddleware,
     RateLimitMiddleware,
@@ -29,23 +31,36 @@ async def lifespan(app: FastAPI):
     sla_scheduler.configure_from_settings()
     if settings.SLA_BACKGROUND_MONITOR_ENABLED and not settings.is_testing:
         sla_scheduler.start()
+    if settings.is_production:
+        if not settings.resolve_frontend_base_url():
+            logger.warning("Production startup notice: FRONTEND_BASE_URL could not be resolved from config.")
+        if not validate_brevo_config().valid:
+            logger.warning("Production startup notice: Brevo transactional email configuration is incomplete.")
+        if not validate_google_oauth_config().enabled:
+            logger.warning("Production startup notice: Google OAuth configuration is incomplete or unconfigured.")
+        try:
+            validate_storage_configuration()
+        except StorageError as exc:
+            logger.warning("Production startup notice: Object storage configuration check returned %s.", exc.code)
     logger.info("Application startup completed.")
     try:
         yield
     finally:
         await sla_scheduler.stop()
         await email_service.close()
+        storage_service.set_s3_client(None)
         # Shutdown tasks: dispose engine pool after background tasks exit cleanly
         await engine.dispose()
 
 
 def create_application() -> FastAPI:
+    show_api_docs = not settings.is_production
     application = FastAPI(
         title=settings.PROJECT_NAME,
         version="1.0.0",
-        openapi_url=f"{settings.API_V1_PREFIX}/openapi.json",
-        docs_url=f"{settings.API_V1_PREFIX}/docs",
-        redoc_url=f"{settings.API_V1_PREFIX}/redoc",
+        openapi_url=f"{settings.API_V1_PREFIX}/openapi.json" if show_api_docs else None,
+        docs_url=f"{settings.API_V1_PREFIX}/docs" if show_api_docs else None,
+        redoc_url=f"{settings.API_V1_PREFIX}/redoc" if show_api_docs else None,
         lifespan=lifespan,
     )
 

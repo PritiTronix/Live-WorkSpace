@@ -4,6 +4,7 @@ import { AlertCircle, ArrowLeft, Eye, EyeOff, Lock, ShieldCheck } from 'lucide-r
 import { useAuth } from '../../../context/AuthContext';
 import { useToast } from '../../../context/ToastContext';
 import { authService, getApiErrorMessage } from '../../../services/api';
+import { sanitizeInternalRedirect } from '../../../utils/authCookieHelpers';
 import { getGoogleOAuthErrorMessage } from '../constants/authConstants';
 
 /**
@@ -21,14 +22,7 @@ export const GoogleCallbackPage = () => {
   const oauthErrorParam = searchParams.get('oauth_error') || '';
   const challenge = searchParams.get('challenge') || '';
   const pendingEmail = searchParams.get('email') || '';
-  const rawRedirect = searchParams.get('redirect') || '';
-  const safeRedirect =
-    rawRedirect.startsWith('/') &&
-    !rawRedirect.startsWith('//') &&
-    !rawRedirect.startsWith('/\\') &&
-    !rawRedirect.toLowerCase().startsWith('/auth/google/callback')
-      ? rawRedirect
-      : null;
+  const safeRedirect = sanitizeInternalRedirect(searchParams.get('redirect') || '');
 
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);

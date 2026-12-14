@@ -12,7 +12,7 @@ import pytest
 from unittest.mock import AsyncMock, MagicMock
 from fastapi import HTTPException, status
 
-from backend.app.models import Project, User, ProjectMember
+from backend.app.models import Membership, Project, User, ProjectMember
 from backend.app.schemas import ProjectUpdate
 from backend.app.routes.projects import update_project
 
@@ -34,7 +34,7 @@ def org_id():
 
 @pytest.fixture
 def project_lead_user(org_id, now_utc):
-    return User(
+    u = User(
         id="user-lead-001",
         email="lead@company.com",
         full_name="Project Lead User",
@@ -45,11 +45,13 @@ def project_lead_user(org_id, now_utc):
         onboarding_completed=True,
         created_at=now_utc,
     )
+    u.memberships = [Membership(id="mem-lead-001", user_id=u.id, organization_id=org_id, role="member", status="active")]
+    return u
 
 
 @pytest.fixture
 def org_admin_user(org_id, now_utc):
-    return User(
+    u = User(
         id="user-admin-002",
         email="admin@company.com",
         full_name="Org Admin User",
@@ -60,11 +62,13 @@ def org_admin_user(org_id, now_utc):
         onboarding_completed=True,
         created_at=now_utc,
     )
+    u.memberships = [Membership(id="mem-admin-002", user_id=u.id, organization_id=org_id, role="admin", status="active")]
+    return u
 
 
 @pytest.fixture
 def org_owner_user(org_id, now_utc):
-    return User(
+    u = User(
         id="user-owner-003",
         email="owner@company.com",
         full_name="Org Owner User",
@@ -75,11 +79,13 @@ def org_owner_user(org_id, now_utc):
         onboarding_completed=True,
         created_at=now_utc,
     )
+    u.memberships = [Membership(id="mem-owner-003", user_id=u.id, organization_id=org_id, role="owner", status="active")]
+    return u
 
 
 @pytest.fixture
 def regular_member_user(org_id, now_utc):
-    return User(
+    u = User(
         id="user-member-004",
         email="member@company.com",
         full_name="Regular Member User",
@@ -90,6 +96,8 @@ def regular_member_user(org_id, now_utc):
         onboarding_completed=True,
         created_at=now_utc,
     )
+    u.memberships = [Membership(id="mem-member-004", user_id=u.id, organization_id=org_id, role="member", status="active")]
+    return u
 
 
 @pytest.fixture

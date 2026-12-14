@@ -319,6 +319,11 @@ class Settings(BaseSettings):
         elif self.BREVO_MAX_RETRIES > 2:
             self.BREVO_MAX_RETRIES = 2
 
+        if self.is_production and self.DEBUG:
+            raise ValueError(
+                "DEBUG cannot be enabled in production."
+            )
+
         if self.is_production and not self.REQUIRE_EMAIL_VERIFICATION:
             raise ValueError(
                 "REQUIRE_EMAIL_VERIFICATION cannot be disabled in production."

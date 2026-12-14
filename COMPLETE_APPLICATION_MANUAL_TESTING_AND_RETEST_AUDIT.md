@@ -101,3 +101,30 @@ All identified functional and runtime bugs were isolated, investigated at the ro
 The complete test case repository is saved in both formats:
 - **Excel-Compatible CSV:** [COMPLETE_APPLICATION_MANUAL_TESTING_REPORT.csv](file:///c:/Users/ADMIN/Desktop/Link-WorkSpace/COMPLETE_APPLICATION_MANUAL_TESTING_REPORT.csv)
 - **Local Git Status:** Clean working tree with only necessary bug-fix edits preserved locally. Zero commits or pushes performed.
+
+---
+
+## 5. Batch 19–20 Pre-Production Verification & Paused Manual QA Status (2026-12-13)
+
+*Note: Sections 1–4 above reflect the earlier 2026-11-16 functional audit baseline prior to Batches 10–18. Below is the authoritative Batch 19–20 testing status.*
+
+### Confirmed Live Manual Verification
+- **Authentication & Session Management (Batch 19):** **10 / 10 PASSED**.
+- **Email Verification & Password Reset via Brevo (Batch 16 / 19):** **12 / 12 PASSED** (live inbox delivery, verification link, organization creation after verification, forgot/reset password).
+- **Organization Onboarding & Invitations:** **Partially Tested** (remaining cross-tenant & invite edge cases pending).
+
+### Pending / Blocked Manual Verification Items
+- **Google OAuth 2.0:** Code implemented (`030_google_oauth_identity` applied); live E2E login and account linking **blocked** pending Google Cloud Console authorized redirect URI setup.
+- **Neon S3 Object Storage:** Read-only `HeadBucket` / `ListObjectsV2` verified (`HTTP 200`); live upload, download, preview, replacement, and deletion testing **pending**.
+- **Remaining Batch 19 Module-Wise Testing:** **Temporarily paused** (Projects, Tasks, Tickets, SLA, RCA, Discussions, Files, Analytics, Audit Logs, Teams, Settings).
+- **Post-Refresh Browser Console Errors:** Observed during Batch 19 testing and **pending inspection**.
+
+### Latest Batch 20 Isolated Automated Results (Observed 2026-12-14)
+- **Backend Group 1 (9 isolated SQLite files):** **46 / 46 PASSED** (`76.12s`).
+- **Backend Group 2 (8 isolated SQLite files):** **35 / 35 PASSED** (`65.70s`).
+- **Backend Group 3 (9 isolated SQLite files):** **50 / 50 PASSED** (`55.90s`).
+- **Backend Batch 14–18 Suites (5 isolated SQLite/mocked files):** **33 / 33 PASSED** (`65.10s`).
+- **Backend Auth/Session/Attachment/Profile/Settings Regression Suites (6 isolated SQLite files):** **32 / 32 PASSED** (`55.02s`).
+- **Skipped (Unsafe Shared DB):** `test_organization_onboarding_phase1.py` (**unexecuted** — connects directly to shared Neon PostgreSQL `DATABASE_URL` + runs Alembic subprocess).
+- **Frontend Unit & Regression Tests (`node --test`):** **71 / 71 PASSED** (`7.02s`).
+- **Frontend Vite Production Build (`npm run build`):** **PASSED** (`1m 5s`).

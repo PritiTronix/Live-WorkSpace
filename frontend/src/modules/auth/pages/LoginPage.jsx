@@ -9,6 +9,7 @@ import SocialAuthButtons from '../components/SocialAuthButtons';
 import AppLogo from '../components/AppLogo';
 import { AUTH_TEXT, AUTH_FEATURES, getGoogleOAuthErrorMessage } from '../constants/authConstants';
 import { normalizeEmail, validateEmail } from '../../../utils/emailValidation';
+import { sanitizeInternalRedirect } from '../../../utils/authCookieHelpers';
 import { useGoogleOAuth } from '../hooks/useGoogleOAuth';
 
 /**
@@ -27,8 +28,7 @@ export const LoginPage = () => {
   const [searchParams] = useSearchParams();
   const { refreshUser } = useAuth();
   const toast = useToast();
-  const rawRedirect = searchParams.get('redirect') || '';
-  const safeRedirect = rawRedirect.startsWith('/') && !rawRedirect.startsWith('//') ? rawRedirect : null;
+  const safeRedirect = sanitizeInternalRedirect(searchParams.get('redirect') || '');
   const oauthErrorParam = searchParams.get('oauth_error') || '';
   const infoMessage = location.state?.message || '';
 

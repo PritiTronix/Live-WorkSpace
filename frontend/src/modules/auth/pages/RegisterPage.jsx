@@ -18,6 +18,7 @@ import {
   calculatePasswordStrength,
 } from '../constants/authConstants';
 import { useGoogleOAuth } from '../hooks/useGoogleOAuth';
+import { sanitizeInternalRedirect } from '../../../utils/authCookieHelpers';
 
 /**
  * Screen: Live Workspace - Sign Up (Redesign)
@@ -36,8 +37,7 @@ export const RegisterPage = () => {
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
   const formId = useId();
-  const rawRedirect = searchParams.get('redirect') || '';
-  const safeRedirect = rawRedirect.startsWith('/') && !rawRedirect.startsWith('//') ? rawRedirect : null;
+  const safeRedirect = sanitizeInternalRedirect(searchParams.get('redirect') || '');
 
   // Form states - starting strictly EMPTY with no demo or prefilled values
   const [fullName, setFullName] = useState('');

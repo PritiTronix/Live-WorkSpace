@@ -1,6 +1,14 @@
 /**
- * Pure Cookie & WebSocket URL Helpers (Vite + Node ESM compatible)
+ * Pure Cookie, Redirect Sanitization & WebSocket URL Helpers (Vite + Node ESM compatible)
  */
+
+export function sanitizeInternalRedirect(rawRedirect) {
+  if (typeof rawRedirect !== 'string' || !rawRedirect) return null;
+  if (!rawRedirect.startsWith('/') || rawRedirect.startsWith('//')) return null;
+  if (rawRedirect.includes('\\') || /[\x00-\x1f\x7f]/.test(rawRedirect)) return null;
+  if (rawRedirect.toLowerCase().startsWith('/auth/google/callback')) return null;
+  return rawRedirect;
+}
 
 export function getCookieValue(name) {
   if (typeof document === 'undefined' || !document.cookie) return null;
