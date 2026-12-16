@@ -451,3 +451,108 @@ test('BUG-001 useClock immediately updates greeting when display_name changes wi
     fakeBody.children.length = 0;
   }
 });
+
+test('PERF TicketDetailsPage skips redundant mount /handoffs and /attachments requests when ticket detail payload already includes them', async () => {
+  const originalAdapter = apiClient.defaults.adapter;
+  const mockUser = { id: 'usr_1', full_name: 'Owner User', display_name: 'Avi', role: 'owner', organization_id: 'org_1' };
+  authService.setCurrentUserCache(mockUser);
+
+  const requestedUrls = [];
+  apiClient.defaults.adapter = async (config) => {
+    const url = config.url || '';
+    requestedUrls.push(url);
+    if (url === '/tickets/tkt_404') {
+      return {
+        status: 200,
+        data: makeTicketFixture({
+          attachments: [
+            {
+              id: 'att_1',
+              original_name: 'parent_trace.log',
+              file_size: 256,
+              content_type: 'text/plain',
+              uploader_id: 'usr_1',
+              created_at: '2026-12-16T10:05:00Z',
+            },
+          ],
+          handoffs: [
+            {
+              id: 'ho_1',
+              ticket_id: 'tkt_404',
+              from_user_id: 'usr_2',
+              to_user_id: 'usr_1',
+              from_user: { id: 'usr_2', full_name: 'Reporter User', role: 'member' },
+              to_user: { id: 'usr_1', full_name: 'Owner User', role: 'owner' },
+              message: 'Escalating trace',
+              kind: 'pass',
+              status_before: 'open',
+              status_after: 'passed',
+              created_at: '2026-12-16T10:02:00Z',
+              attachments: [],
+            },
+          ],
+        }),
+        headers: {},
+        config,
+      };
+    }
+    if (url.includes('/members')) {
+      return { status: 200, data: { items: [] }, headers: {}, config };
+    }
+    return { status: 200, data: [], headers: {}, config };
+  };
+
+  const container = createFakeElement('div');
+  fakeBody.appendChild(container);
+  const root = createRoot(container);
+
+  try {
+    await React.act(async () => {
+      root.render(
+        React.createElement(
+          AuthContext.Provider,
+          { value: { user: mockUser, isAuthenticated: true, isLoading: false } },
+          React.createElement(
+            ToastProvider,
+            null,
+            React.createElement(
+              MemoryRouter,
+              { initialEntries: ['/workspace/tickets/tkt_404'] },
+              React.createElement(
+                Routes,
+                null,
+                React.createElement(Route, {
+                  path: '/workspace/tickets/:id',
+                  element: React.createElement(TicketDetailsPage),
+                })
+              )
+            )
+          )
+        )
+      );
+    });
+    await flushMicrotasks(40);
+
+    const text = collectText(container);
+    assert.ok(text.includes('parent_trace.log'), 'Attachments from parent payload must render without extra /attachments fetch');
+    assert.ok(text.includes('Escalating trace'), 'Handoffs from parent payload must render without extra /handoffs fetch');
+    assert.equal(
+      requestedUrls.filter((u) => u === '/tickets/tkt_404/attachments').length,
+      0,
+      `Did not expect redundant /attachments mount request, saw: ${requestedUrls.join(', ')}`
+    );
+    assert.equal(
+      requestedUrls.filter((u) => u === '/tickets/tkt_404/handoffs').length,
+      0,
+      `Did not expect redundant /handoffs mount request, saw: ${requestedUrls.join(', ')}`
+    );
+  } finally {
+    await React.act(async () => {
+      root.unmount();
+    });
+    disposeAllManagedWebSockets();
+    apiClient.defaults.adapter = originalAdapter;
+    authService.setCurrentUserCache(null);
+    fakeBody.children.length = 0;
+  }
+});

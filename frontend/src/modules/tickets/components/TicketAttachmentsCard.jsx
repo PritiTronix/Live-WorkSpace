@@ -48,10 +48,17 @@ export const TicketAttachmentsCard = ({
   canUpload = true,
   initialAttachments = [],
   onAttachmentChange,
+  skipInitialFetch = false,
 }) => {
-  const [attachments, setAttachments] = useState(initialAttachments);
+  const [attachments, setAttachments] = useState(() =>
+    (Array.isArray(initialAttachments) ? [...initialAttachments] : []).sort(
+      (a, b) => new Date(b.created_at || 0) - new Date(a.created_at || 0)
+    )
+  );
   const [loading, setLoading] = useState(false);
   const [fetchError, setFetchError] = useState(null);
+  const initialAttachmentsRef = useRef(initialAttachments);
+  initialAttachmentsRef.current = initialAttachments;
 
   // Uploading state
   const [uploading, setUploading] = useState(false);
@@ -97,14 +104,28 @@ export const TicketAttachmentsCard = ({
     }
   }, [ticketId]);
 
-  // Initial load if not provided or to ensure complete data
+  // Sync initialAttachments provided by parent ticket detail payload without extra HTTP GET
+  const initialAttachmentsSig = Array.isArray(initialAttachments)
+    ? initialAttachments.map((a) => `${a?.id || ''}:${a?.created_at || ''}`).join('|')
+    : '';
   useEffect(() => {
-    loadAttachments();
-  }, [loadAttachments]);
+    if (Array.isArray(initialAttachmentsRef.current)) {
+      const sorted = [...initialAttachmentsRef.current].sort(
+        (a, b) => new Date(b.created_at || 0) - new Date(a.created_at || 0)
+      );
+      setAttachments(sorted);
+    }
+  }, [ticketId, initialAttachmentsSig]);
 
-  // WebSocket Live Updates
+  // Initial load only for standalone usage when parent did not supply initial attachments
   useEffect(() => {
-    if (!ticketId) return;
+    if (skipInitialFetch) return;
+    loadAttachments();
+  }, [loadAttachments, skipInitialFetch]);
+
+  // WebSocket Live Updates (only when standalone; parent handles TicketDetailsPage sync when skipInitialFetch=true)
+  useEffect(() => {
+    if (!ticketId || skipInitialFetch) return;
     const wsFn = createTicketsWebSocket || ticketsService?.createTicketsWebSocket;
     let cleanup = null;
     if (typeof wsFn === 'function') {
@@ -127,9 +148,10 @@ export const TicketAttachmentsCard = ({
             eventType === 'ticket_comment_added' ||
             eventType === 'ticket_updated')
         ) {
-          loadAttachments();
           if (typeof onAttachmentChange === 'function') {
             onAttachmentChange();
+          } else {
+            loadAttachments();
           }
         }
       });
@@ -139,7 +161,7 @@ export const TicketAttachmentsCard = ({
       if (typeof cleanup === 'function') cleanup();
       else if (cleanup && typeof cleanup.close === 'function') cleanup.close();
     };
-  }, [ticketId, currentUser, loadAttachments, onAttachmentChange]);
+  }, [ticketId, currentUser, loadAttachments, onAttachmentChange, skipInitialFetch]);
 
   // Handle Download
   const handleDownload = async (file) => {

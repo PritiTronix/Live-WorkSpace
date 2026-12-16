@@ -8,19 +8,45 @@ import {
 } from './api';
 import { subscribeToManagedWebSocket } from '../utils/wsConnectionManager';
 
+const inFlightTicketGets = new Map();
+
+function coalesceTicketGet(key, fn) {
+  if (inFlightTicketGets.has(key)) {
+    return inFlightTicketGets.get(key);
+  }
+  const promise = Promise.resolve()
+    .then(fn)
+    .finally(() => {
+      inFlightTicketGets.delete(key);
+    });
+  inFlightTicketGets.set(key, promise);
+  return promise;
+}
+
+function stableTicketParamsKey(params = {}) {
+  const entries = Object.entries(params || {})
+    .filter(([, v]) => v !== undefined && v !== null && v !== '')
+    .sort(([a], [b]) => a.localeCompare(b));
+  return JSON.stringify(entries);
+}
+
 /**
  * Tickets API Service
  * Handles tickets, stats, board, priority views, comments, and attachments
  */
 export const ticketsService = {
   getStats: async (params = {}) => {
-    const res = await apiClient.get('/tickets/stats', { params });
-    return res.data;
+    return coalesceTicketGet(`stats:${stableTicketParamsKey(params)}`, async () => {
+      const res = await apiClient.get('/tickets/stats', { params });
+      return res.data;
+    });
   },
 
   getTickets: async (params = {}) => {
-    const res = await apiClient.get('/tickets', { params });
-    return res.data;
+    return coalesceTicketGet(`list:${stableTicketParamsKey(params)}`, async () => {
+      const res = await apiClient.get('/tickets', { params });
+      return res.data;
+    });
   },
 
   getPendingAcknowledgments: async (config = {}) => {
@@ -29,8 +55,10 @@ export const ticketsService = {
   },
 
   getBoard: async (params = {}) => {
-    const res = await apiClient.get('/tickets/board', { params });
-    return res.data;
+    return coalesceTicketGet(`board:${stableTicketParamsKey(params)}`, async () => {
+      const res = await apiClient.get('/tickets/board', { params });
+      return res.data;
+    });
   },
 
   getPriority: async (params = {}) => {
@@ -44,8 +72,10 @@ export const ticketsService = {
   },
 
   getTicket: async (ticketId) => {
-    const res = await apiClient.get(`/tickets/${ticketId}`);
-    return res.data;
+    return coalesceTicketGet(`detail:${ticketId}`, async () => {
+      const res = await apiClient.get(`/tickets/${ticketId}`);
+      return res.data;
+    });
   },
 
   getSlaConfig: async () => {
@@ -79,13 +109,17 @@ export const ticketsService = {
   },
 
   getAttachments: async (ticketId) => {
-    const res = await apiClient.get(`/tickets/${ticketId}/attachments`);
-    return res.data;
+    return coalesceTicketGet(`attachments:${ticketId}`, async () => {
+      const res = await apiClient.get(`/tickets/${ticketId}/attachments`);
+      return res.data;
+    });
   },
 
   getHandoffs: async (ticketId) => {
-    const res = await apiClient.get(`/tickets/${ticketId}/handoffs`);
-    return res.data;
+    return coalesceTicketGet(`handoffs:${ticketId}`, async () => {
+      const res = await apiClient.get(`/tickets/${ticketId}/handoffs`);
+      return res.data;
+    });
   },
 
   addAttachment: async (ticketId, fileOrFormData, onUploadProgress) => {

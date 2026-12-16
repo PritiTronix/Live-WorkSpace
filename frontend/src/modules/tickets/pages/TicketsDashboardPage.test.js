@@ -459,3 +459,103 @@ test('BUG-008 TicketsDashboardPage renders empty, search-empty, filtered, popula
     authService.setCurrentUserCache(null);
   }
 });
+
+test('PERF TicketsDashboardPage assignee=me and service coalescing do not issue duplicate /tickets or /tasks requests', async () => {
+  const { taskService } = await import('../../tasks/services/taskService.js');
+  const { ticketsService } = await import('../../../services/ticketsService.js');
+  const originalAdapter = apiClient.defaults.adapter;
+  const mockUser = { id: 'u_1', full_name: 'Owner User', role: 'owner', organization_id: 'org_1' };
+  authService.setCurrentUserCache(mockUser);
+
+  const ticketRequests = [];
+  let taskListRequests = 0;
+  let linkedTicketsRequests = 0;
+
+  apiClient.defaults.adapter = async (config) => {
+    const url = config.url || '';
+    if (url === '/tickets/stats') {
+      return { status: 200, data: { total: 1, open: 1, wip: 0, passed: 0, on_hold: 0, resolved: 0, closed: 0, sla_breached: 0 }, headers: {}, config };
+    }
+    if (url === '/tickets') {
+      ticketRequests.push({ ...(config.params || {}) });
+      await new Promise((r) => setTimeout(r, 10));
+      return { status: 200, data: [], headers: {}, config };
+    }
+    if (url === '/tasks') {
+      taskListRequests += 1;
+      await new Promise((r) => setTimeout(r, 15));
+      return { status: 200, data: { items: [], total: 0, page: 1, page_size: 100 }, headers: {}, config };
+    }
+    if (url === '/tasks/task_99/tickets') {
+      linkedTicketsRequests += 1;
+      await new Promise((r) => setTimeout(r, 15));
+      return { status: 200, data: { items: [{ id: 'tkt_1' }], total: 1 }, headers: {}, config };
+    }
+    if (url === '/sla/alerts') {
+      return { status: 200, data: { alerts: [] }, headers: {}, config };
+    }
+    return { status: 200, data: {}, headers: {}, config };
+  };
+
+  const container = createFakeElement('div');
+  fakeBody.appendChild(container);
+  const root = createRoot(container);
+
+  try {
+    // 1. Concurrent taskService.list and listLinkedTickets coalesce cleanly into 1 HTTP call each
+    const [l1, l2, lt1, lt2, gt1, gt2] = await Promise.all([
+      taskService.list({ page_size: 100 }),
+      taskService.list({ page_size: 100 }),
+      taskService.listLinkedTickets('task_99'),
+      taskService.listLinkedTickets('task_99'),
+      ticketsService.getTickets({ status: 'open' }),
+      ticketsService.getTickets({ status: 'open' }),
+    ]);
+    assert.equal(taskListRequests, 1, `Concurrent taskService.list should coalesce to 1 call, got ${taskListRequests}`);
+    assert.equal(linkedTicketsRequests, 1, `Concurrent listLinkedTickets should coalesce to 1 call, got ${linkedTicketsRequests}`);
+    assert.equal(ticketRequests.length, 1, `Concurrent getTickets should coalesce to 1 call, got ${ticketRequests.length}`);
+    assert.ok(l1 && l2 && lt1.length === 1 && lt2.length === 1 && Array.isArray(gt1) && Array.isArray(gt2));
+
+    // Reset before page mount
+    ticketRequests.length = 0;
+
+    // 2. Mounting TicketsDashboardPage with ?assignee=me must issue only ONE /tickets?assignee=me (no unfiltered GET /tickets, no double fetch)
+    await React.act(async () => {
+      root.render(
+        React.createElement(
+          AuthContext.Provider,
+          { value: { user: mockUser, isAuthenticated: true, isLoading: false } },
+          React.createElement(
+            ToastProvider,
+            null,
+            React.createElement(
+              MemoryRouter,
+              { initialEntries: ['/workspace/tickets?assignee=me'] },
+              React.createElement(
+                Routes,
+                null,
+                React.createElement(Route, {
+                  path: '/workspace/tickets',
+                  element: React.createElement(TicketsDashboardPage),
+                })
+              )
+            )
+          )
+        )
+      );
+    });
+    await flushMicrotasks();
+
+    const unfilteredCalls = ticketRequests.filter((p) => p.assignee !== 'me');
+    const myAssignedCalls = ticketRequests.filter((p) => p.assignee === 'me');
+    assert.equal(unfilteredCalls.length, 0, `Did not expect unfiltered GET /tickets on ?assignee=me mount, saw: ${JSON.stringify(ticketRequests)}`);
+    assert.equal(myAssignedCalls.length, 1, `Expected single GET /tickets?assignee=me call on mount, got ${myAssignedCalls.length}`);
+  } finally {
+    await React.act(async () => {
+      root.unmount();
+    });
+    disposeAllManagedWebSockets('test end');
+    apiClient.defaults.adapter = originalAdapter;
+    authService.setCurrentUserCache(null);
+  }
+});

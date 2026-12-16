@@ -18,7 +18,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from fastapi import APIRouter, Depends, Query, WebSocket, WebSocketDisconnect, status, Response, HTTPException
 from pydantic import BaseModel
 from sqlalchemy import select, func, desc, or_, and_, distinct, case, update
-from sqlalchemy.orm import noload, selectinload
+from sqlalchemy.orm import joinedload, noload, selectinload
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from reportlab.lib import colors
@@ -1019,7 +1019,17 @@ async def get_priority_tickets(
 
     query = (
         select(Ticket)
-        .options(selectinload(Ticket.assignee), selectinload(Ticket.project))
+        .options(
+            joinedload(Ticket.assignee),
+            joinedload(Ticket.project),
+            noload(Ticket.reporter),
+            noload(Ticket.assigner),
+            noload(Ticket.task),
+            noload(Ticket.comments),
+            noload(Ticket.attachments),
+            noload(Ticket.activities),
+            noload(Ticket.handoffs),
+        )
         .join(Ticket.project)
         .where(
             Project.organization_id == org_id,
@@ -1039,7 +1049,7 @@ async def get_priority_tickets(
         )
 
     res = await db.execute(query.order_by(desc(Ticket.created_at)).limit(5))
-    tickets = res.scalars().all()
+    tickets = res.unique().scalars().all()
 
     items = []
     for t in tickets:

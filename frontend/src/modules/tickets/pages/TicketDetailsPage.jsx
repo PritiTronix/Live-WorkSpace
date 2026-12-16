@@ -33,6 +33,7 @@ import { canUserEditRca, getRcaStatusMeta } from '../../rca/utils/rcaPermissions
 import { SlaDetailBar, SlaTimerPill, SlaAlertBanner, SlaAlertDetailModal, getEffectiveSlaSnapshot } from '../../sla';
 
 const EMPTY_HANDOFFS = [];
+const EMPTY_ATTACHMENTS = [];
 
 const formatAwaitingDuration = (totalSeconds) => {
   const secs = Math.max(0, Math.floor(Number(totalSeconds) || 0));
@@ -1248,6 +1249,7 @@ export const TicketDetailsPage = () => {
             <TicketHandoffTimeline
               ticketId={id}
               initialHandoffs={ticket.handoffs || EMPTY_HANDOFFS}
+              skipInitialFetch
             />
 
             {/* Discussion & Triage Feed */}
@@ -1395,8 +1397,9 @@ export const TicketDetailsPage = () => {
               ticketId={id}
               project={ticket.project}
               canUpload={!isTicketViewer}
-              initialAttachments={ticket.attachments || []}
+              initialAttachments={ticket.attachments || EMPTY_ATTACHMENTS}
               onAttachmentChange={fetchTicket}
+              skipInitialFetch
             />
 
             {/* Audit Log & Event Trail */}

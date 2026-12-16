@@ -42,7 +42,12 @@ const getFileIcon = (file) => {
  * Shows: who passed it, to whom, when, message with attachments,
  * with distinct labels for 'reassigned by owner' vs 'passed to colleague'.
  */
-export const TicketHandoffTimeline = ({ ticketId, initialHandoffs = EMPTY_HANDOFFS, refreshTrigger = 0 }) => {
+export const TicketHandoffTimeline = ({
+  ticketId,
+  initialHandoffs = EMPTY_HANDOFFS,
+  refreshTrigger = 0,
+  skipInitialFetch = false,
+}) => {
   const [handoffs, setHandoffs] = useState(initialHandoffs);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
@@ -53,10 +58,10 @@ export const TicketHandoffTimeline = ({ ticketId, initialHandoffs = EMPTY_HANDOF
 
   // Sync handoffs passed from parent ticket detail payload without re-fetching HTTP on every re-render
   const initialHandoffsSig = Array.isArray(initialHandoffs)
-    ? initialHandoffs.map((h) => `${h?.id || ''}:${h?.created_at || ''}`).join('|')
+    ? initialHandoffs.map((h) => `${h?.id || ''}:${h?.created_at || ''}:${Array.isArray(h?.attachments) ? h.attachments.length : 0}`).join('|')
     : '';
   useEffect(() => {
-    if (Array.isArray(initialHandoffsRef.current) && initialHandoffsRef.current.length > 0) {
+    if (Array.isArray(initialHandoffsRef.current)) {
       setHandoffs(initialHandoffsRef.current);
     }
   }, [ticketId, initialHandoffsSig]);
@@ -90,8 +95,11 @@ export const TicketHandoffTimeline = ({ ticketId, initialHandoffs = EMPTY_HANDOF
   }, [ticketId]);
 
   useEffect(() => {
+    if (skipInitialFetch && refreshTrigger === 0) {
+      return;
+    }
     fetchHandoffs();
-  }, [fetchHandoffs, refreshTrigger]);
+  }, [fetchHandoffs, refreshTrigger, skipInitialFetch]);
 
   const handleDownloadAttachment = async (att) => {
     try {

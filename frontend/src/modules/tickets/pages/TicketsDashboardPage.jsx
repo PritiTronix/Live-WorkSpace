@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, useContext } from 'react';
+import React, { useState, useEffect, useCallback, useContext, useRef } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { AuthContext } from '../../../context/AuthContext';
 import { useTickets } from '../hooks/useTickets';
@@ -45,6 +45,8 @@ export const TicketsDashboardPage = () => {
   const [myAssignedTickets, setMyAssignedTickets] = useState([]);
   const [myAssignedLoading, setMyAssignedLoading] = useState(urlAssignee === 'me');
   const [myAssignedError, setMyAssignedError] = useState(null);
+  const isMyTicketsFilter = assigneeFilter === 'me';
+  const myTicketEventCallbackRef = useRef(null);
 
   const {
     tickets,
@@ -74,6 +76,12 @@ export const TicketsDashboardPage = () => {
     initialSla: urlSla,
     initialTaskId: urlTaskId,
     initialAck: urlAck,
+    skipListFetch: isMyTicketsFilter,
+    onTicketEvent: () => {
+      if (typeof myTicketEventCallbackRef.current === 'function') {
+        myTicketEventCallbackRef.current();
+      }
+    },
   });
 
   // Modal & Workspace Tasks for filter
@@ -132,8 +140,6 @@ export const TicketsDashboardPage = () => {
     if (q !== search) setSearch(q);
   }, [searchParams]);
 
-  const isMyTicketsFilter = assigneeFilter === 'me';
-
   const fetchMyAssignedTickets = useCallback(async () => {
     if (!isMyTicketsFilter) return;
     setMyAssignedLoading(true);
@@ -161,11 +167,17 @@ export const TicketsDashboardPage = () => {
     }
   }, [isMyTicketsFilter, search, severityFilter, statusFilter, slaFilter, taskFilter, ackFilter]);
 
+  myTicketEventCallbackRef.current = () => {
+    if (isMyTicketsFilter) {
+      fetchMyAssignedTickets();
+    }
+  };
+
   useEffect(() => {
     if (isMyTicketsFilter) {
       fetchMyAssignedTickets();
     }
-  }, [isMyTicketsFilter, fetchMyAssignedTickets, tickets]);
+  }, [isMyTicketsFilter, fetchMyAssignedTickets]);
 
   const displayedTickets = isMyTicketsFilter ? myAssignedTickets : tickets;
   const displayedLoading = isMyTicketsFilter ? myAssignedLoading : loading;

@@ -22,7 +22,7 @@ from fastapi import (
     status,
 )
 from sqlalchemy import select, and_, or_, desc, func, update, delete
-from sqlalchemy.orm import selectinload, noload
+from sqlalchemy.orm import joinedload, selectinload, noload
 from sqlalchemy.orm.attributes import set_committed_value
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.exc import IntegrityError
@@ -484,6 +484,14 @@ def _serialize_ticket_read(
     now: Optional[datetime] = None,
 ) -> TicketRead:
     ticket_read = TicketRead.model_validate(ticket)
+    if ticket_read.handoffs and ticket_read.comments:
+        for h in ticket_read.handoffs:
+            if h.attachments:
+                continue
+            for c in ticket_read.comments:
+                if c.author_id == h.from_user_id and c.content == h.message and c.attachments:
+                    h.attachments = list(c.attachments)
+                    break
     details = compute_ticket_sla_details(
         ticket,
         sla_config=None,
@@ -643,12 +651,12 @@ async def get_filtered_tickets_query(
     query = (
         select(Ticket)
         .options(
-            selectinload(Ticket.assignee),
-            selectinload(Ticket.reporter),
-            selectinload(Ticket.assigner),
-            selectinload(Ticket.project).selectinload(Project.sla_policy),
-            selectinload(Ticket.task).selectinload(Task.assignee),
-            selectinload(Ticket.task).selectinload(Task.project),
+            joinedload(Ticket.assignee),
+            joinedload(Ticket.reporter),
+            joinedload(Ticket.assigner),
+            joinedload(Ticket.project).joinedload(Project.sla_policy),
+            joinedload(Ticket.task).joinedload(Task.assignee),
+            joinedload(Ticket.task).joinedload(Task.project),
             noload(Ticket.comments),
             noload(Ticket.attachments),
             noload(Ticket.activities),
@@ -696,7 +704,7 @@ async def get_filtered_tickets_query(
 
     query = query.order_by(desc(Ticket.created_at))
     res = await db.execute(query)
-    tickets = res.scalars().all()
+    tickets = res.unique().scalars().all()
 
     await _enrich_and_notify_overdue_ack(db, tickets, organization_id)
 
@@ -1629,21 +1637,21 @@ async def get_ticket_details(
     """Screen 65: Get full ticket details with comments, attachments, activity."""
     res = await db.execute(
         select(Ticket).options(
-            selectinload(Ticket.assignee),
-            selectinload(Ticket.reporter),
-            selectinload(Ticket.assigner),
-            selectinload(Ticket.project).selectinload(Project.sla_policy),
-            selectinload(Ticket.task).selectinload(Task.assignee),
-            selectinload(Ticket.task).selectinload(Task.project),
-            selectinload(Ticket.comments).selectinload(TicketComment.author),
-            selectinload(Ticket.comments).selectinload(TicketComment.attachments).selectinload(TicketAttachment.uploader),
-            selectinload(Ticket.attachments).selectinload(TicketAttachment.uploader),
-            selectinload(Ticket.activities).selectinload(TicketActivity.actor),
-            selectinload(Ticket.handoffs).selectinload(TicketHandoff.from_user),
-            selectinload(Ticket.handoffs).selectinload(TicketHandoff.to_user),
+            joinedload(Ticket.assignee),
+            joinedload(Ticket.reporter),
+            joinedload(Ticket.assigner),
+            joinedload(Ticket.project).joinedload(Project.sla_policy),
+            joinedload(Ticket.task).joinedload(Task.assignee),
+            joinedload(Ticket.task).joinedload(Task.project),
+            selectinload(Ticket.comments).joinedload(TicketComment.author),
+            selectinload(Ticket.comments).selectinload(TicketComment.attachments).joinedload(TicketAttachment.uploader),
+            selectinload(Ticket.attachments).joinedload(TicketAttachment.uploader),
+            selectinload(Ticket.activities).joinedload(TicketActivity.actor),
+            selectinload(Ticket.handoffs).joinedload(TicketHandoff.from_user),
+            selectinload(Ticket.handoffs).joinedload(TicketHandoff.to_user),
         ).where(or_(Ticket.id == ticket_id, Ticket.ticket_number == ticket_id))
     )
-    ticket = res.scalars().first()
+    ticket = res.unique().scalars().first()
     if not ticket or not await is_project_accessible(db, ticket.project, current_user, allow_org_admin=False):
         raise HTTPException(status_code=404, detail="Ticket not found")
     await _enrich_and_notify_overdue_ack(db, [ticket], current_user.organization_id)
@@ -1651,16 +1659,16 @@ async def get_ticket_details(
     rca_res = await db.execute(
         select(RCARecord)
         .options(
-            selectinload(RCARecord.author),
-            selectinload(RCARecord.approved_by),
-            selectinload(RCARecord.reviewed_by),
+            joinedload(RCARecord.author),
+            joinedload(RCARecord.approved_by),
+            joinedload(RCARecord.reviewed_by),
         )
         .where(
             RCARecord.ticket_id == ticket.id,
             RCARecord.organization_id == current_user.organization_id,
         )
     )
-    rca_rec = rca_res.scalars().first()
+    rca_rec = rca_res.unique().scalars().first()
     ws_setting_detail = await _load_org_workspace_setting(db, current_user.organization_id)
     ticket_read = _serialize_ticket_read(ticket, ws_setting=ws_setting_detail)
     if rca_rec:
@@ -1717,8 +1725,22 @@ async def get_ticket_details(
             created_at=rca_rec.created_at,
             updated_at=rca_rec.updated_at,
         )
-    ticket_read.can_verify_close = await can_verify_close_ticket(db, current_user, ticket)
-    ticket_read.can_manage_ticket = await can_manage_ticket(db, current_user, ticket)
+    gov_ctx = await _resolve_ticket_governance_context(db, current_user, ticket)
+    ticket_read.can_verify_close = bool(
+        gov_ctx["in_org"]
+        and (gov_ctx["is_owner"] or (not gov_ctx["is_restricted_denied"] and gov_ctx["has_manager_or_lead_role"]))
+    )
+    ticket_read.can_manage_ticket = bool(
+        gov_ctx["in_org"]
+        and (
+            gov_ctx["is_owner"]
+            or (
+                not gov_ctx["is_restricted_denied"]
+                and gov_ctx["has_manager_or_lead_role"]
+                and gov_ctx["is_creator"]
+            )
+        )
+    )
     return ticket_read
 
 
@@ -2402,22 +2424,37 @@ async def _get_authorized_ticket(
     db: AsyncSession,
     *,
     require_write: bool = False,
+    load_relations: bool = True,
 ) -> Ticket:
     """Verifies ticket existence, active org membership, and restricted project access."""
+    options = [
+        joinedload(Ticket.project).joinedload(Project.sla_policy),
+        noload(Ticket.task),
+        noload(Ticket.comments),
+        noload(Ticket.attachments),
+        noload(Ticket.activities),
+        noload(Ticket.handoffs),
+    ]
+    if not load_relations:
+        options.extend([
+            noload(Ticket.assignee),
+            noload(Ticket.reporter),
+            noload(Ticket.assigner),
+        ])
+    else:
+        options.extend([
+            joinedload(Ticket.assignee),
+            joinedload(Ticket.reporter),
+            joinedload(Ticket.assigner),
+        ])
     res = await db.execute(
         select(Ticket)
-        .options(
-            selectinload(Ticket.project).selectinload(Project.sla_policy),
-            noload(Ticket.comments),
-            noload(Ticket.attachments),
-            noload(Ticket.activities),
-            noload(Ticket.handoffs),
-        )
+        .options(*options)
         .where(
             or_(Ticket.id == ticket_id, Ticket.ticket_number == ticket_id)
         )
     )
-    ticket = res.scalars().first()
+    ticket = res.unique().scalars().first()
     if not ticket or not await is_project_accessible(db, ticket.project, current_user):
         raise HTTPException(status_code=404, detail={"code": "not_found", "message": "Ticket not found"})
 
@@ -3023,14 +3060,14 @@ async def list_ticket_attachments(
     db: AsyncSession = Depends(get_db)
 ):
     """List attachments for an authorized ticket."""
-    ticket = await _get_authorized_ticket(ticket_id, current_user, db)
+    ticket = await _get_authorized_ticket(ticket_id, current_user, db, load_relations=False)
     res = await db.execute(
         select(TicketAttachment)
-        .options(selectinload(TicketAttachment.uploader))
+        .options(joinedload(TicketAttachment.uploader))
         .where(TicketAttachment.ticket_id == ticket.id)
         .order_by(TicketAttachment.created_at.desc())
     )
-    return res.scalars().all()
+    return res.unique().scalars().all()
 
 
 @router.get("/{ticket_id}/attachments/{attachment_id}/download")
@@ -3046,7 +3083,7 @@ async def download_ticket_attachment(
     - Enforces Content-Type and X-Content-Type-Options: nosniff
     - Never exposes internal server paths.
     """
-    ticket = await _get_authorized_ticket(ticket_id, current_user, db)
+    ticket = await _get_authorized_ticket(ticket_id, current_user, db, load_relations=False)
     att_res = await db.execute(
         select(TicketAttachment).where(
             TicketAttachment.ticket_id == ticket.id,
@@ -3073,7 +3110,7 @@ async def preview_ticket_attachment(
     - Enforces Content-Type and X-Content-Type-Options: nosniff
     - Rejects non-image types.
     """
-    ticket = await _get_authorized_ticket(ticket_id, current_user, db)
+    ticket = await _get_authorized_ticket(ticket_id, current_user, db, load_relations=False)
     att_res = await db.execute(
         select(TicketAttachment).where(
             TicketAttachment.ticket_id == ticket.id,
@@ -5541,28 +5578,29 @@ async def list_ticket_handoffs(
     db: AsyncSession = Depends(get_db),
 ):
     """List all handoff records for this ticket with attached messages and files."""
-    ticket = await _get_authorized_ticket(ticket_id, current_user, db)
+    ticket = await _get_authorized_ticket(ticket_id, current_user, db, load_relations=False)
 
     res = await db.execute(
         select(TicketHandoff)
         .options(
-            selectinload(TicketHandoff.from_user),
-            selectinload(TicketHandoff.to_user),
+            joinedload(TicketHandoff.from_user),
+            joinedload(TicketHandoff.to_user),
         )
         .where(TicketHandoff.ticket_id == ticket.id)
         .order_by(desc(TicketHandoff.created_at))
     )
-    handoffs = res.scalars().all()
+    handoffs = res.unique().scalars().all()
 
-    # Load comments and attachments for this ticket to correlate attachments
-    comments_res = await db.execute(
-        select(TicketComment)
-        .options(
-            selectinload(TicketComment.attachments).selectinload(TicketAttachment.uploader)
+    comments: List[TicketComment] = []
+    if handoffs:
+        comments_res = await db.execute(
+            select(TicketComment)
+            .options(
+                selectinload(TicketComment.attachments).joinedload(TicketAttachment.uploader)
+            )
+            .where(TicketComment.ticket_id == ticket.id)
         )
-        .where(TicketComment.ticket_id == ticket.id)
-    )
-    comments = comments_res.scalars().all()
+        comments = comments_res.unique().scalars().all()
 
     results = []
     for h in handoffs:

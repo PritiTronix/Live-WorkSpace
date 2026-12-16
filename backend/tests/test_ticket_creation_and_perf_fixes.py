@@ -33,10 +33,20 @@ from backend.app.models import (
     Organization,
     Project,
     ProjectMember,
+    ProjectSLAPolicy,
+    RCARecord,
+    Task,
+    TaskAttachment,
+    TaskComment,
     Ticket,
+    TicketActivity,
+    TicketAttachment,
+    TicketComment,
+    TicketHandoff,
     User,
 )
 from backend.app.services.email_service import email_service
+from backend.app.utils.address_builder import generate_avatar_signed_url, refresh_avatar_url
 
 
 async def _make_isolated_session_factory():
@@ -565,6 +575,346 @@ async def test_db_503_diagnostics_logs_sanitized_chain_and_health_db_includes_la
         assert ok_body["database_status"] == "connected"
         assert ok_body["check"] == 1
         assert isinstance(ok_body["latency_ms"], float)
+    finally:
+        app.dependency_overrides.clear()
+        await iso_engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_high_traffic_endpoints_query_counts_and_noload_serialization():
+    """
+    Verify targeted query-count bounds, empty-list noload serialization, SQL closed-status filtering,
+    and stable signed avatar URLs across all 7 hotspot endpoints + /tasks/{id}/tickets.
+    """
+    iso_engine, session_factory = await _make_isolated_session_factory()
+    org, owner, member, proj, owner_sid, member_sid = await _seed_org_and_users(session_factory)
+    now = datetime.now(timezone.utc)
+
+    # Set stable signed avatar URL on owner/member
+    signed_member_avatar = generate_avatar_signed_url(member.id)
+
+    async with session_factory() as db:
+        owner_row = (await db.execute(select(User).where(User.id == owner.id))).scalar_one()
+        member_row = (await db.execute(select(User).where(User.id == member.id))).scalar_one()
+        owner_row.last_active_at = now
+        member_row.last_active_at = now
+        member_row.avatar_url = signed_member_avatar
+
+        sla_pol = ProjectSLAPolicy(
+            id="psla_perf_1",
+            project_id=proj.id,
+            organization_id=org.id,
+            sla_config=json.dumps({"blocker": {"first_response_minutes": 15, "resolution_minutes": 60}}),
+        )
+        db.add(sla_pol)
+
+        t1 = Task(
+            id="task_perf_1",
+            task_number="TSK-101",
+            title="Primary perf task",
+            status="in_progress",
+            priority="high",
+            project_id=proj.id,
+            organization_id=org.id,
+            assignee_id=member.id,
+            reporter_id=owner.id,
+            created_at=now - timedelta(hours=2),
+            updated_at=now - timedelta(minutes=30),
+        )
+        t2 = Task(
+            id="task_perf_2",
+            task_number="TSK-102",
+            title="Secondary perf task",
+            status="todo",
+            priority="medium",
+            project_id=proj.id,
+            organization_id=org.id,
+            assignee_id=owner.id,
+            reporter_id=owner.id,
+            created_at=now - timedelta(hours=1),
+            updated_at=now - timedelta(minutes=15),
+        )
+        db.add_all([t1, t2])
+        await db.flush()
+
+        db.add_all([
+            TaskComment(id="tc_perf_1", task_id=t1.id, author_id=owner.id, body="First comment"),
+            TaskComment(id="tc_perf_2", task_id=t1.id, author_id=member.id, body="Second comment"),
+            TaskAttachment(
+                id="ta_perf_1",
+                task_id=t1.id,
+                uploader_id=owner.id,
+                filename="spec.pdf",
+                file_size=128,
+                mime_type="application/pdf",
+                storage_key="tasks/task_perf_1/spec.pdf",
+            ),
+        ])
+
+        tkt_open = Ticket(
+            id="tkt_perf_open",
+            ticket_number="TKT-501",
+            title="Open urgent hotspot ticket",
+            description="Investigate latency",
+            severity="blocker",
+            status="open",
+            project_id=proj.id,
+            task_id=t1.id,
+            assignee_id=member.id,
+            reporter_id=owner.id,
+            assigned_by=owner.id,
+            assigned_at=now - timedelta(hours=3),
+            ack_status="accepted",
+            ack_at=now - timedelta(hours=2, minutes=50),
+            deadline=now - timedelta(minutes=10),
+            response_deadline=now - timedelta(hours=2),
+            first_response_at=now - timedelta(hours=2, minutes=45),
+            created_at=now - timedelta(hours=3),
+            updated_at=now - timedelta(minutes=10),
+        )
+        tkt_closed = Ticket(
+            id="tkt_perf_closed",
+            ticket_number="TKT-502",
+            title="Resolved historical ticket",
+            description="Already fixed",
+            severity="major",
+            status="resolved",
+            project_id=proj.id,
+            task_id=t1.id,
+            assignee_id=member.id,
+            reporter_id=owner.id,
+            assigned_by=owner.id,
+            assigned_at=now - timedelta(days=5),
+            ack_status="accepted",
+            ack_at=now - timedelta(days=5),
+            resolved_at=now - timedelta(days=4),
+            deadline=now - timedelta(days=4),
+            created_at=now - timedelta(days=5),
+            updated_at=now - timedelta(days=4),
+        )
+        db.add_all([tkt_open, tkt_closed])
+        await db.flush()
+
+        c_handoff = TicketComment(
+            id="tcm_handoff_1",
+            ticket_id=tkt_open.id,
+            author_id=owner.id,
+            content="Passing with trace attachment",
+        )
+        db.add(c_handoff)
+        await db.flush()
+
+        att_handoff = TicketAttachment(
+            id="tatt_handoff_1",
+            ticket_id=tkt_open.id,
+            comment_id=c_handoff.id,
+            uploader_id=owner.id,
+            filename="trace.log",
+            original_name="trace.log",
+            file_url="/api/v1/tickets/tkt_perf_open/attachments/tatt_handoff_1/download",
+            size_bytes=256,
+            content_type="text/plain",
+        )
+        att_direct = TicketAttachment(
+            id="tatt_direct_1",
+            ticket_id=tkt_open.id,
+            comment_id=None,
+            uploader_id=member.id,
+            filename="screen.png",
+            original_name="screen.png",
+            file_url="/api/v1/tickets/tkt_perf_open/attachments/tatt_direct_1/download",
+            size_bytes=512,
+            content_type="image/png",
+        )
+        handoff_row = TicketHandoff(
+            id="th_perf_1",
+            ticket_id=tkt_open.id,
+            from_user_id=owner.id,
+            to_user_id=member.id,
+            message="Passing with trace attachment",
+            status_before="open",
+            status_after="open",
+            kind="reassign",
+        )
+        act_open = TicketActivity(
+            id="tact_perf_1",
+            ticket_id=tkt_open.id,
+            actor_id=owner.id,
+            action="created",
+            new_value="open",
+        )
+        act_closed = TicketActivity(
+            id="tact_perf_2",
+            ticket_id=tkt_closed.id,
+            actor_id=member.id,
+            action="status_changed",
+            old_value="wip",
+            new_value="resolved",
+        )
+        rca_row = RCARecord(
+            id="rca_perf_1",
+            ticket_id=tkt_open.id,
+            organization_id=org.id,
+            author_id=member.id,
+            title="Gateway timeout RCA",
+            severity="blocker",
+            status="draft",
+            five_whys='["Why 1"]',
+            root_cause="Ingress pool saturation",
+            immediate_mitigation="Restart ingress pod",
+            preventative_actions='["Action 1"]',
+        )
+        db.add_all([att_handoff, att_direct, handoff_row, act_open, act_closed, rca_row])
+        await db.commit()
+
+    query_count = 0
+    statements: list[str] = []
+
+    @event.listens_for(iso_engine.sync_engine, "before_cursor_execute")
+    def _count_sql(conn, cursor, statement, parameters, context, executemany):
+        nonlocal query_count
+        query_count += 1
+        statements.append(statement or "")
+
+    async def _override_get_db():
+        async with session_factory() as session:
+            try:
+                yield session
+                await session.commit()
+            except Exception:
+                await session.rollback()
+                raise
+
+    owner_cookies, _ = _auth_cookies_and_headers(owner, owner_sid, org.id)
+    member_cookies, _ = _auth_cookies_and_headers(member, member_sid, org.id)
+    app.dependency_overrides[get_db] = _override_get_db
+
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://localhost",
+            cookies=owner_cookies,
+        ) as client:
+            # 1. GET /tasks?page_size=100 (baseline 18)
+            query_count = 0
+            statements.clear()
+            tasks_res = await client.get("/api/v1/tasks?page_size=100")
+            assert tasks_res.status_code == 200, tasks_res.text
+            tasks_body = tasks_res.json()
+            assert tasks_body["total"] == 2
+            t1_item = next(it for it in tasks_body["items"] if it["id"] == "task_perf_1")
+            assert t1_item["comment_count"] == 2
+            assert t1_item["attachment_count"] == 1
+            assert t1_item["tickets_count"] == 2
+            assert t1_item["open_tickets_count"] == 1
+            print(f"[ISOLATED-QUERY-COUNT] GET /tasks?page_size=100 (owner) = {query_count}")
+            assert query_count <= 9, f"Expected <=9 queries for GET /tasks (owner), got {query_count}: {statements}"
+
+            # 2. GET /tasks/{task_id}/tickets (linked tickets list)
+            query_count = 0
+            statements.clear()
+            lt_res = await client.get("/api/v1/tasks/task_perf_1/tickets")
+            assert lt_res.status_code == 200, lt_res.text
+            lt_body = lt_res.json()
+            assert lt_body["total"] == 2
+            for tk_item in lt_body["items"]:
+                assert tk_item["comments"] == []
+                assert tk_item["attachments"] == []
+                assert tk_item["activities"] == []
+                assert tk_item["handoffs"] == []
+            print(f"[ISOLATED-QUERY-COUNT] GET /tasks/{{id}}/tickets = {query_count}")
+            assert query_count <= 7, f"Expected <=7 queries for GET /tasks/{{id}}/tickets, got {query_count}: {statements}"
+
+            # 3. GET /tickets/{id} (baseline 17)
+            query_count = 0
+            statements.clear()
+            detail_res = await client.get("/api/v1/tickets/tkt_perf_open")
+            assert detail_res.status_code == 200, detail_res.text
+            detail_body = detail_res.json()
+            assert len(detail_body["comments"]) == 1
+            assert len(detail_body["attachments"]) == 2
+            assert len(detail_body["handoffs"]) == 1
+            assert len(detail_body["handoffs"][0]["attachments"]) == 1, "Handoff attachment must be correlated in GET /tickets/{id}"
+            assert detail_body["rca_record"]["id"] == "rca_perf_1"
+            print(f"[ISOLATED-QUERY-COUNT] GET /tickets/{{id}} (owner, full detail+RCA) = {query_count}")
+            assert query_count <= 13, f"Expected <=13 queries for GET /tickets/{{id}}, got {query_count}: {statements}"
+
+            # 4. GET /sla/alerts (baseline 7; resolved ticket filtered in SQL)
+            query_count = 0
+            statements.clear()
+            alerts_res = await client.get("/api/v1/sla/alerts")
+            assert alerts_res.status_code == 200, alerts_res.text
+            alerts_body = alerts_res.json()
+            assert all(a["ticket_id"] != "tkt_perf_closed" for a in alerts_body["alerts"])
+            assert any("resolved" in s.lower() for s in statements), "Resolved/closed filter must execute in SQL"
+            print(f"[ISOLATED-QUERY-COUNT] GET /sla/alerts (owner) = {query_count}")
+            assert query_count <= 7, f"Expected <=7 queries for GET /sla/alerts, got {query_count}: {statements}"
+
+            # 5. GET /dashboard/priority-tickets (baseline 12)
+            query_count = 0
+            statements.clear()
+            prio_res = await client.get("/api/v1/dashboard/priority-tickets")
+            assert prio_res.status_code == 200, prio_res.text
+            prio_body = prio_res.json()
+            assert len(prio_body) == 1
+            assert prio_body[0]["id"] == "TKT-501"
+            assert prio_body[0]["assignee_name"] == "Member Perf"
+            assert prio_body[0]["assignee_avatar"] == signed_member_avatar
+            print(f"[ISOLATED-QUERY-COUNT] GET /dashboard/priority-tickets (owner) = {query_count}")
+            assert query_count <= 5, f"Expected <=5 queries for GET /dashboard/priority-tickets, got {query_count}: {statements}"
+
+            # 6. GET /tickets (baseline 11; verify noload list fields serialize as [] not None)
+            query_count = 0
+            statements.clear()
+            list_res = await client.get("/api/v1/tickets")
+            assert list_res.status_code == 200, list_res.text
+            list_body = list_res.json()
+            assert len(list_body) == 2
+            for tk_row in list_body:
+                assert tk_row["comments"] == []
+                assert tk_row["attachments"] == []
+                assert tk_row["activities"] == []
+                assert tk_row["handoffs"] == []
+                assert tk_row["project"]["id"] == proj.id
+            print(f"[ISOLATED-QUERY-COUNT] GET /tickets (owner) = {query_count}")
+            assert query_count <= 6, f"Expected <=6 queries for GET /tickets, got {query_count}: {statements}"
+
+            # 7. GET /tickets/{id}/handoffs (baseline 10)
+            query_count = 0
+            statements.clear()
+            ho_res = await client.get("/api/v1/tickets/tkt_perf_open/handoffs")
+            assert ho_res.status_code == 200, ho_res.text
+            ho_body = ho_res.json()
+            assert len(ho_body) == 1
+            assert len(ho_body[0]["attachments"]) == 1
+            print(f"[ISOLATED-QUERY-COUNT] GET /tickets/{{id}}/handoffs = {query_count}")
+            assert query_count <= 7, f"Expected <=7 queries for GET /tickets/{{id}}/handoffs, got {query_count}: {statements}"
+
+            # 8. GET /tickets/{id}/attachments (baseline 9)
+            query_count = 0
+            statements.clear()
+            att_res = await client.get("/api/v1/tickets/tkt_perf_open/attachments")
+            assert att_res.status_code == 200, att_res.text
+            att_body = att_res.json()
+            assert len(att_body) == 2
+            print(f"[ISOLATED-QUERY-COUNT] GET /tickets/{{id}}/attachments = {query_count}")
+            assert query_count <= 6, f"Expected <=6 queries for GET /tickets/{{id}}/attachments, got {query_count}: {statements}"
+
+        # Also test non-owner governance query deduplication on GET /tickets/{id}
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://localhost",
+            cookies=member_cookies,
+        ) as member_client:
+            query_count = 0
+            statements.clear()
+            m_detail = await member_client.get("/api/v1/tickets/tkt_perf_open")
+            assert m_detail.status_code == 200
+            pm_queries = [s for s in statements if "project_members" in s.lower()]
+            assert len(pm_queries) <= 2, f"Expected <=2 project_members queries (accessible_project + 1 gov check), got {len(pm_queries)}"
+
+        # 9. Verify refresh_avatar_url preserves valid URL across calls until near expiry
+        assert refresh_avatar_url(signed_member_avatar) == signed_member_avatar
     finally:
         app.dependency_overrides.clear()
         await iso_engine.dispose()

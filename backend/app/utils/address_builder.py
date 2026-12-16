@@ -3,6 +3,7 @@ import hashlib
 import re
 from datetime import datetime, timezone
 from typing import Optional
+from urllib.parse import parse_qs, urlsplit
 
 from backend.app.core.config import settings
 
@@ -88,8 +89,9 @@ def verify_avatar_signature(user_id: str, sig: str, exp: Optional[int] = None) -
 
 def refresh_avatar_url(avatar_url: Optional[str], base_url: Optional[str] = None) -> Optional[str]:
     """
-    Refresh expiring HMAC signature on stored internal signed avatar URLs on read,
-    while preserving plain internal avatar paths or external URLs unchanged.
+    Refresh expiring HMAC signature on stored internal signed avatar URLs on read
+    only when missing/expired/near-expiry (< 3600s remaining), preserving existing
+    valid URLs (including upload version `v=`) so browser HTTP caches remain effective.
     """
     if not avatar_url or not isinstance(avatar_url, str):
         return avatar_url
@@ -99,7 +101,23 @@ def refresh_avatar_url(avatar_url: Optional[str], base_url: Optional[str] = None
     if "sig=" in trimmed:
         match = _SIGNED_AVATAR_RE.search(trimmed)
         if match:
-            return generate_avatar_signed_url(match.group(1), base_url=base_url)
+            user_id = match.group(1)
+            parsed = urlsplit(trimmed)
+            qs = parse_qs(parsed.query)
+            sig = (qs.get("sig") or [None])[0]
+            exp_raw = (qs.get("exp") or [None])[0]
+            v_param = (qs.get("v") or [None])[0]
+            if sig and exp_raw:
+                try:
+                    exp_int = int(exp_raw)
+                except ValueError:
+                    exp_int = 0
+                now_ts = int(datetime.now(timezone.utc).timestamp())
+                if (exp_int - now_ts) >= 3600 and verify_avatar_signature(user_id, sig, exp=exp_int):
+                    v_suffix = f"&v={v_param}" if v_param else ""
+                    rel_path = f"{settings.API_V1_PREFIX}/users/{user_id}/avatar?sig={sig}&exp={exp_int}{v_suffix}"
+                    return build_public_url(rel_path, base_url=base_url)
+            return generate_avatar_signed_url(user_id, base_url=base_url)
     return build_public_url(trimmed, base_url=base_url)
 
 

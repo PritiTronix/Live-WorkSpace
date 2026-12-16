@@ -13,9 +13,9 @@ from typing import List, Optional
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile, WebSocket, WebSocketDisconnect, status
-from sqlalchemy import select, func, desc, or_, and_
+from sqlalchemy import select, func, desc, or_, and_, case
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import joinedload, noload, selectinload
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.app.core.config import settings
@@ -234,15 +234,25 @@ def _format_task_read(
     current_user: Optional[User] = None,
     *,
     is_read_only_viewer: Optional[bool] = None,
+    comment_count: Optional[int] = None,
+    attachment_count: Optional[int] = None,
+    tickets_count: Optional[int] = None,
+    open_tickets_count: Optional[int] = None,
 ) -> TaskRead:
     assignee_actor = _build_actor_schema(getattr(t, "assignee", None), getattr(t, "assignee_id", None))
     reporter_actor = _build_actor_schema(getattr(t, "reporter", None), getattr(t, "reporter_id", None))
-    tickets_list = getattr(t, "tickets", None) or []
-    t_count = len(tickets_list)
-    open_t_count = sum(
-        1 for tk in tickets_list
-        if (getattr(tk, "status", None) or "").lower() not in ("closed", "resolved")
-    )
+    if tickets_count is not None:
+        t_count = tickets_count
+        open_t_count = open_tickets_count or 0
+    else:
+        tickets_list = getattr(t, "tickets", None) or []
+        t_count = len(tickets_list)
+        open_t_count = sum(
+            1 for tk in tickets_list
+            if (getattr(tk, "status", None) or "").lower() not in ("closed", "resolved")
+        )
+    c_count = comment_count if comment_count is not None else (len(t.comments) if t.comments else 0)
+    a_count = attachment_count if attachment_count is not None else (len(t.attachments) if t.attachments else 0)
     project_obj = getattr(t, "project", None)
     eff_viewer = (
         is_read_only_viewer
@@ -269,8 +279,8 @@ def _format_task_read(
         organization_id=t.organization_id,
         created_at=t.created_at,
         updated_at=t.updated_at,
-        comment_count=len(t.comments) if t.comments else 0,
-        attachment_count=len(t.attachments) if t.attachments else 0,
+        comment_count=c_count,
+        attachment_count=a_count,
         tickets_count=t_count,
         open_tickets_count=open_t_count,
         ticket_count=t_count,
@@ -376,16 +386,17 @@ async def list_tasks(
     count_res = await db.execute(count_query)
     total = count_res.scalar() or 0
 
-    # Paginate query
+    # Paginate query with joinedload on many-to-one FKs and noload on collections
+    # (counts computed via targeted GROUP BY aggregates so Task.tickets doesn't cascade-load Ticket relationships)
     query = (
         select(Task)
         .options(
-            selectinload(Task.project),
-            selectinload(Task.assignee),
-            selectinload(Task.reporter),
-            selectinload(Task.comments),
-            selectinload(Task.attachments),
-            selectinload(Task.tickets),
+            joinedload(Task.project),
+            joinedload(Task.assignee),
+            joinedload(Task.reporter),
+            noload(Task.comments),
+            noload(Task.attachments),
+            noload(Task.tickets),
         )
         .where(*base_filter)
         .order_by(desc(Task.created_at))
@@ -393,23 +404,77 @@ async def list_tasks(
         .limit(page_size)
     )
     res = await db.execute(query)
-    tasks = res.scalars().all()
+    tasks = res.unique().scalars().all()
 
-    task_proj_ids = list({t.project_id for t in tasks if t.project_id})
-    pm_roles_by_proj: dict[str, str] = {}
-    if task_proj_ids:
-        pm_res = await db.execute(
-            select(ProjectMember.project_id, ProjectMember.role).where(
-                ProjectMember.project_id.in_(task_proj_ids),
-                ProjectMember.user_id == current_user.id,
+    task_ids = [t.id for t in tasks]
+    comment_counts: dict[str, int] = {}
+    attachment_counts: dict[str, int] = {}
+    ticket_counts: dict[str, tuple[int, int]] = {}
+    if task_ids:
+        c_rows = (
+            await db.execute(
+                select(TaskComment.task_id, func.count(TaskComment.id))
+                .where(TaskComment.task_id.in_(task_ids))
+                .group_by(TaskComment.task_id)
             )
-        )
-        pm_roles_by_proj = {
-            pid: (prole or "").strip().lower()
-            for pid, prole in pm_res.all()
+        ).all()
+        comment_counts = {tid: int(cnt or 0) for tid, cnt in c_rows}
+
+        a_rows = (
+            await db.execute(
+                select(TaskAttachment.task_id, func.count(TaskAttachment.id))
+                .where(TaskAttachment.task_id.in_(task_ids))
+                .group_by(TaskAttachment.task_id)
+            )
+        ).all()
+        attachment_counts = {tid: int(cnt or 0) for tid, cnt in a_rows}
+
+        tk_rows = (
+            await db.execute(
+                select(
+                    Ticket.task_id,
+                    func.count(Ticket.id),
+                    func.coalesce(
+                        func.sum(
+                            case(
+                                (~func.lower(Ticket.status).in_(["resolved", "closed"]), 1),
+                                else_=0,
+                            )
+                        ),
+                        0,
+                    ),
+                )
+                .where(Ticket.task_id.in_(task_ids))
+                .group_by(Ticket.task_id)
+            )
+        ).all()
+        ticket_counts = {
+            tid: (int(total_cnt or 0), int(open_cnt or 0))
+            for tid, total_cnt, open_cnt in tk_rows
         }
 
     eff_org_role = normalize_org_role(current_user.role)
+    pm_roles_by_proj: dict[str, str] = {}
+    if eff_org_role != "owner":
+        task_proj_ids = list(
+            {
+                t.project_id
+                for t in tasks
+                if t.project_id and (not t.project or t.project.lead_id != current_user.id)
+            }
+        )
+        if task_proj_ids:
+            pm_res = await db.execute(
+                select(ProjectMember.project_id, ProjectMember.role).where(
+                    ProjectMember.project_id.in_(task_proj_ids),
+                    ProjectMember.user_id == current_user.id,
+                )
+            )
+            pm_roles_by_proj = {
+                pid: (prole or "").strip().lower()
+                for pid, prole in pm_res.all()
+            }
+
     items = []
     for t in tasks:
         if eff_org_role == "owner":
@@ -426,7 +491,18 @@ async def list_tasks(
                 is_ro = pm_r not in CONTRIBUTOR_PROJECT_ROLES
             else:
                 is_ro = False
-        items.append(_format_task_read(t, current_user, is_read_only_viewer=is_ro))
+        t_cnt, open_t_cnt = ticket_counts.get(t.id, (0, 0))
+        items.append(
+            _format_task_read(
+                t,
+                current_user,
+                is_read_only_viewer=is_ro,
+                comment_count=comment_counts.get(t.id, 0),
+                attachment_count=attachment_counts.get(t.id, 0),
+                tickets_count=t_cnt,
+                open_tickets_count=open_t_cnt,
+            )
+        )
     return TaskListResponse(items=items, total=total, page=page, page_size=page_size)
 
 
@@ -2011,16 +2087,16 @@ async def get_task_tickets(
     stmt = (
         select(Ticket)
         .options(
-            selectinload(Ticket.assignee),
-            selectinload(Ticket.reporter),
-            selectinload(Ticket.project),
-            selectinload(Ticket.task).selectinload(Task.assignee),
-            selectinload(Ticket.comments).selectinload(TicketComment.author),
-            selectinload(Ticket.comments).selectinload(TicketComment.attachments).selectinload(TicketAttachment.uploader),
-            selectinload(Ticket.attachments).selectinload(TicketAttachment.uploader),
-            selectinload(Ticket.activities).selectinload(TicketActivity.actor),
-            selectinload(Ticket.handoffs).selectinload(TicketHandoff.from_user),
-            selectinload(Ticket.handoffs).selectinload(TicketHandoff.to_user),
+            joinedload(Ticket.assignee),
+            joinedload(Ticket.reporter),
+            joinedload(Ticket.assigner),
+            joinedload(Ticket.project).joinedload(Project.sla_policy),
+            joinedload(Ticket.task).joinedload(Task.assignee),
+            joinedload(Ticket.task).joinedload(Task.project),
+            noload(Ticket.comments),
+            noload(Ticket.attachments),
+            noload(Ticket.activities),
+            noload(Ticket.handoffs),
         )
         .join(Ticket.project)
         .where(
@@ -2033,7 +2109,7 @@ async def get_task_tickets(
         .limit(page_size)
     )
     res = await db.execute(stmt)
-    tickets = res.scalars().all()
+    tickets = res.unique().scalars().all()
 
     items = [TicketRead.model_validate(tk) for tk in tickets]
     return TaskTicketListResponse(items=items, total=total, page=page, page_size=page_size)
