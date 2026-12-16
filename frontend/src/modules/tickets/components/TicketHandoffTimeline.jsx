@@ -1,6 +1,8 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { ticketsService } from '../../../services/ticketsService';
 import Avatar from '../../../components/common/Avatar';
+
+const EMPTY_HANDOFFS = [];
 
 const formatBytes = (bytes, decimals = 1) => {
   if (!bytes || bytes === 0) return '0 B';
@@ -40,31 +42,52 @@ const getFileIcon = (file) => {
  * Shows: who passed it, to whom, when, message with attachments,
  * with distinct labels for 'reassigned by owner' vs 'passed to colleague'.
  */
-export const TicketHandoffTimeline = ({ ticketId, initialHandoffs = [], refreshTrigger = 0 }) => {
+export const TicketHandoffTimeline = ({ ticketId, initialHandoffs = EMPTY_HANDOFFS, refreshTrigger = 0 }) => {
   const [handoffs, setHandoffs] = useState(initialHandoffs);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
   const [downloadingId, setDownloadingId] = useState(null);
+  const initialHandoffsRef = useRef(initialHandoffs);
+  initialHandoffsRef.current = initialHandoffs;
+  const inFlightHandoffsRef = useRef(null);
+
+  // Sync handoffs passed from parent ticket detail payload without re-fetching HTTP on every re-render
+  const initialHandoffsSig = Array.isArray(initialHandoffs)
+    ? initialHandoffs.map((h) => `${h?.id || ''}:${h?.created_at || ''}`).join('|')
+    : '';
+  useEffect(() => {
+    if (Array.isArray(initialHandoffsRef.current) && initialHandoffsRef.current.length > 0) {
+      setHandoffs(initialHandoffsRef.current);
+    }
+  }, [ticketId, initialHandoffsSig]);
 
   const fetchHandoffs = useCallback(async () => {
     if (!ticketId) return;
-    try {
-      setLoading(true);
-      setError(null);
-      const data = await ticketsService.getHandoffs(ticketId);
-      setHandoffs(Array.isArray(data) ? data : []);
-    } catch (err) {
-      console.warn('Failed to load ticket handoffs:', err);
-      // If error, fall back to initialHandoffs if available
-      if (initialHandoffs && initialHandoffs.length > 0) {
-        setHandoffs(initialHandoffs);
-      } else {
-        setError(err.response?.data?.detail || err.message || 'Unable to load handoff history.');
-      }
-    } finally {
-      setLoading(false);
+    if (inFlightHandoffsRef.current) {
+      return inFlightHandoffsRef.current;
     }
-  }, [ticketId, initialHandoffs]);
+    const reqPromise = (async () => {
+      try {
+        setLoading(true);
+        setError(null);
+        const data = await ticketsService.getHandoffs(ticketId);
+        setHandoffs(Array.isArray(data) ? data : []);
+      } catch (err) {
+        console.warn('Failed to load ticket handoffs:', err);
+        const fallback = initialHandoffsRef.current;
+        if (fallback && fallback.length > 0) {
+          setHandoffs(fallback);
+        } else {
+          setError(err.response?.data?.detail || err.message || 'Unable to load handoff history.');
+        }
+      } finally {
+        inFlightHandoffsRef.current = null;
+        setLoading(false);
+      }
+    })();
+    inFlightHandoffsRef.current = reqPromise;
+    return reqPromise;
+  }, [ticketId]);
 
   useEffect(() => {
     fetchHandoffs();

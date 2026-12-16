@@ -172,33 +172,11 @@ async def get_current_active_user(
                 sa_update(User).where(User.id == user.id).values(last_active_at=now)
             )
             await db.commit()
-            # Re-fetch cleanly with relationships so no stale/expired ORM state or transient override persists
-            refetched = await db.execute(
-                select(User)
-                .options(
-                    joinedload(User.organization),
-                    joinedload(User.memberships).joinedload(Membership.organization),
-                )
-                .where(User.id == user_id)
-            )
-            user = refetched.unique().scalars().first()
-            if not user:
-                raise credentials_exception
-        except HTTPException:
-            raise
+            # Keep already-loaded user/organization/memberships intact without redundant refetch query
+            from sqlalchemy.orm.attributes import set_committed_value
+            set_committed_value(user, "last_active_at", now)
         except Exception:
             await db.rollback()
-            refetched = await db.execute(
-                select(User)
-                .options(
-                    joinedload(User.organization),
-                    joinedload(User.memberships).joinedload(Membership.organization),
-                )
-                .where(User.id == user_id)
-            )
-            user = refetched.unique().scalars().first()
-            if not user:
-                raise credentials_exception
         finally:
             _last_active_updating_users.discard(user.id)
 

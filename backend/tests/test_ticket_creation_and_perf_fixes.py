@@ -1,0 +1,427 @@
+"""
+Isolated Backend Tests: BUG-005 (create_ticket reliability/idempotency/latency)
+and ISSUE-003/ISSUE-006 (DEV-PERF query instrumentation, sanitized DB 503 diagnostics,
+last_active_at session efficiency, and batch pending-acknowledgment queries).
+
+Uses isolated in-memory SQLite + mocked Brevo transport only. Never writes to Neon.
+"""
+from __future__ import annotations
+
+import asyncio
+from datetime import datetime, timedelta, timezone
+import json
+import logging
+import socket
+import uuid
+
+import httpx
+import pytest
+from fastapi import FastAPI
+from sqlalchemy import event, select
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.pool import StaticPool
+
+from backend.app.core.config import settings
+from backend.app.core.security import create_access_token, generate_session_csrf_token, get_password_hash
+from backend.app.database import Base, engine as app_engine, get_db
+from backend.app.main import app
+from backend.app.middleware.query_counter import DevQueryLoggingMiddleware
+from backend.app.models import (
+    AuthSession,
+    Membership,
+    Organization,
+    Project,
+    ProjectMember,
+    Ticket,
+    User,
+)
+from backend.app.services.email_service import email_service
+
+
+async def _make_isolated_session_factory():
+    engine = create_async_engine(
+        "sqlite+aiosqlite:///:memory:",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    session_factory = async_sessionmaker(
+        bind=engine,
+        class_=AsyncSession,
+        autocommit=False,
+        autoflush=False,
+        expire_on_commit=False,
+    )
+    return engine, session_factory
+
+
+async def _seed_org_and_users(session_factory):
+    now = datetime.now(timezone.utc)
+    async with session_factory() as db:
+        org = Organization(
+            id="org_perf_1",
+            name="Perf Test Org",
+            slug=f"perf-test-{uuid.uuid4().hex[:6]}",
+            plan="pro",
+        )
+        owner = User(
+            id="u_perf_owner",
+            email="owner@perftest.io",
+            hashed_password=get_password_hash("StrongPassword@123"),
+            full_name="Owner Perf",
+            role="owner",
+            organization_id=org.id,
+            is_active=True,
+            email_verified=True,
+            last_active_at=now - timedelta(minutes=10),
+        )
+        member = User(
+            id="u_perf_member",
+            email="member@perftest.io",
+            hashed_password=get_password_hash("StrongPassword@123"),
+            full_name="Member Perf",
+            role="member",
+            organization_id=org.id,
+            is_active=True,
+            email_verified=True,
+            last_active_at=now - timedelta(minutes=10),
+        )
+        db.add_all([org, owner, member])
+        await db.flush()
+        db.add_all([
+            Membership(organization_id=org.id, user_id=owner.id, role="owner", status="active"),
+            Membership(organization_id=org.id, user_id=member.id, role="member", status="active"),
+        ])
+        proj = Project(
+            id="proj_perf_1",
+            name="Latency Test Project",
+            key="LTP",
+            organization_id=org.id,
+            visibility="organization",
+            lead_id=owner.id,
+        )
+        db.add(proj)
+        await db.flush()
+        db.add_all([
+            ProjectMember(project_id=proj.id, user_id=owner.id, role="lead"),
+            ProjectMember(project_id=proj.id, user_id=member.id, role="developer"),
+        ])
+        owner_sid = f"sid_owner_{uuid.uuid4().hex[:8]}"
+        member_sid = f"sid_member_{uuid.uuid4().hex[:8]}"
+        db.add_all([
+            AuthSession(
+                id=owner_sid,
+                user_id=owner.id,
+                expires_at=now + timedelta(days=7),
+                last_used_at=now,
+            ),
+            AuthSession(
+                id=member_sid,
+                user_id=member.id,
+                expires_at=now + timedelta(days=7),
+                last_used_at=now,
+            ),
+        ])
+        await db.commit()
+    return org, owner, member, proj, owner_sid, member_sid
+
+
+def _auth_cookies_and_headers(user: User, sid: str, org_id: str):
+    jwt_tok = create_access_token(
+        subject=user.id,
+        role=user.role,
+        org_id=org_id,
+        email=user.email,
+        session_id=sid,
+        token_version=0,
+    )
+    csrf_tok = generate_session_csrf_token(sid)
+    cookies = {
+        settings.AUTH_COOKIE_ACCESS_NAME: jwt_tok,
+        settings.AUTH_COOKIE_CSRF_NAME: csrf_tok,
+    }
+    headers = {"X-CSRF-Token": csrf_tok}
+    return cookies, headers
+
+
+@pytest.mark.asyncio
+async def test_dev_perf_middleware_counts_queries_accurately_across_app_stack(caplog):
+    from sqlalchemy import text
+    from starlette.middleware.base import BaseHTTPMiddleware
+    from backend.app.middleware.query_counter import attach_query_counter
+
+    iso_engine, session_factory = await _make_isolated_session_factory()
+    attach_query_counter(iso_engine.sync_engine)
+
+    class _DummyBaseMiddleware(BaseHTTPMiddleware):
+        async def dispatch(self, request, call_next):
+            return await call_next(request)
+
+    mini_app = FastAPI()
+    mini_app.add_middleware(_DummyBaseMiddleware)
+    mini_app.add_middleware(DevQueryLoggingMiddleware)
+
+    @mini_app.get("/probe-sql")
+    async def _probe_sql():
+        async with session_factory() as s:
+            await s.execute(text("SELECT 1"))
+            await s.execute(text("SELECT 2"))
+        return {"ok": True}
+
+    prev_env = settings.ENVIRONMENT
+    settings.ENVIRONMENT = "development"
+    try:
+        with caplog.at_level(logging.INFO, logger="api.performance"):
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=mini_app),
+                base_url="http://localhost",
+            ) as client:
+                res = await client.get("/probe-sql")
+            assert res.status_code == 200
+    finally:
+        settings.ENVIRONMENT = prev_env
+        await iso_engine.dispose()
+
+    perf_msgs = [r.getMessage() for r in caplog.records if "[DEV-PERF]" in r.getMessage()]
+    assert perf_msgs, "Expected [DEV-PERF] log entry"
+    assert "2 DB queries)" in perf_msgs[-1], f"Expected exact 2 DB queries, got: {perf_msgs[-1]}"
+    assert "sql=" in perf_msgs[-1]
+
+
+@pytest.mark.asyncio
+async def test_create_ticket_idempotency_and_post_commit_email_failure_resilience(caplog):
+    iso_engine, session_factory = await _make_isolated_session_factory()
+    org, owner, member, proj, owner_sid, _ = await _seed_org_and_users(session_factory)
+    cookies, headers = _auth_cookies_and_headers(owner, owner_sid, org.id)
+
+    async def _override_get_db():
+        async with session_factory() as session:
+            try:
+                yield session
+                await session.commit()
+            except Exception:
+                await session.rollback()
+                raise
+
+    prev_brevo_key = settings.BREVO_API_KEY
+    prev_brevo_email = settings.BREVO_SENDER_EMAIL
+    settings.BREVO_API_KEY = "xkeysib-test-placeholder-only"
+    settings.BREVO_SENDER_EMAIL = "noreply@perftest.io"
+
+    recorded_emails = []
+
+    def _slow_failing_handler(request: httpx.Request) -> httpx.Response:
+        recorded_emails.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(503, json={"message": "brevo unavailable"})
+
+    email_service.set_transport(httpx.MockTransport(_slow_failing_handler))
+    app.dependency_overrides[get_db] = _override_get_db
+
+    try:
+        idem_key = f"idem-{uuid.uuid4().hex}"
+        payload = {
+            "title": "API gateway intermittent 503",
+            "description": "Production traffic spike handling",
+            "severity": "blocker",
+            "project_id": proj.id,
+            "assignee_id": member.id,
+        }
+
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://localhost",
+            cookies=cookies,
+        ) as client:
+            with caplog.at_level(logging.WARNING, logger="api.notifications.email"):
+                res1 = await client.post(
+                    "/api/v1/tickets",
+                    json=payload,
+                    headers={**headers, "X-Idempotency-Key": idem_key},
+                )
+            assert res1.status_code == 201, res1.text
+            t1 = res1.json()
+            assert t1["ack_status"] == "pending"
+            assert t1["assignee_id"] == member.id
+            assert t1["sla_summary"]["state"] in ("within_sla", "active", "sla_not_configured", "on_track", "approaching", "breached")
+            assert len(recorded_emails) >= 1, "Post-commit email background task should have executed"
+
+            # Retry with the SAME X-Idempotency-Key (simulates retry after ambiguous client timeout)
+            email_count_before = len(recorded_emails)
+            res_retry = await client.post(
+                "/api/v1/tickets",
+                json=payload,
+                headers={**headers, "X-Idempotency-Key": idem_key},
+            )
+            assert res_retry.status_code == 201, res_retry.text
+            assert res_retry.json()["id"] == t1["id"]
+            assert res_retry.json()["ticket_number"] == t1["ticket_number"]
+            assert len(recorded_emails) == email_count_before, "Idempotent replay must not resend notification emails"
+
+            # Different X-Idempotency-Key creates a distinct ticket
+            res2 = await client.post(
+                "/api/v1/tickets",
+                json=payload,
+                headers={**headers, "X-Idempotency-Key": f"{idem_key}-new"},
+            )
+            assert res2.status_code == 201, res2.text
+            assert res2.json()["id"] != t1["id"]
+
+        async with session_factory() as check_db:
+            rows = (await check_db.execute(select(Ticket).where(Ticket.project_id == proj.id))).scalars().all()
+            assert len(rows) == 2
+
+        warn_logs = [r.getMessage() for r in caplog.records if "failed" in r.getMessage().lower()]
+        assert warn_logs, "Post-commit Brevo failure must be logged observably"
+    finally:
+        app.dependency_overrides.clear()
+        email_service.set_transport(None)
+        settings.BREVO_API_KEY = prev_brevo_key
+        settings.BREVO_SENDER_EMAIL = prev_brevo_email
+        await iso_engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_pending_acknowledgments_avoids_n_plus_1_queries_and_preserves_viewer_filtering():
+    iso_engine, session_factory = await _make_isolated_session_factory()
+    org, owner, member, proj1, _, member_sid = await _seed_org_and_users(session_factory)
+    now = datetime.now(timezone.utc)
+
+    async with session_factory() as db:
+        proj_viewer = Project(
+            id="proj_perf_viewer",
+            name="Viewer Restricted Project",
+            key="VRP",
+            organization_id=org.id,
+            visibility="organization",
+            lead_id=owner.id,
+        )
+        db.add(proj_viewer)
+        await db.flush()
+        db.add(ProjectMember(project_id=proj_viewer.id, user_id=member.id, role="viewer"))
+
+        # Create 6 pending tickets in proj1 and 1 in proj_viewer
+        for i in range(6):
+            db.add(
+                Ticket(
+                    id=f"tkt_batch_{i}",
+                    ticket_number=f"TKT-90{i}",
+                    title=f"Pending item {i}",
+                    severity="major",
+                    status="open",
+                    project_id=proj1.id,
+                    assignee_id=member.id,
+                    reporter_id=owner.id,
+                    assigned_by=owner.id,
+                    assigned_at=now,
+                    ack_status="pending",
+                    created_at=now,
+                    updated_at=now,
+                )
+            )
+        db.add(
+            Ticket(
+                id="tkt_batch_viewer",
+                ticket_number="TKT-999",
+                title="Should be filtered for viewer",
+                severity="major",
+                status="open",
+                project_id=proj_viewer.id,
+                assignee_id=member.id,
+                reporter_id=owner.id,
+                assigned_by=owner.id,
+                assigned_at=now,
+                ack_status="pending",
+                created_at=now,
+                updated_at=now,
+            )
+        )
+        await db.commit()
+
+    query_count = 0
+
+    pm_queries = 0
+
+    @event.listens_for(iso_engine.sync_engine, "before_cursor_execute")
+    def _count_queries(conn, cursor, statement, parameters, context, executemany):
+        nonlocal query_count, pm_queries
+        query_count += 1
+        if "project_members" in (statement or "").lower():
+            pm_queries += 1
+
+    async def _override_get_db():
+        async with session_factory() as session:
+            try:
+                yield session
+                await session.commit()
+            except Exception:
+                await session.rollback()
+                raise
+
+    cookies, _ = _auth_cookies_and_headers(member, member_sid, org.id)
+    app.dependency_overrides[get_db] = _override_get_db
+
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://localhost",
+            cookies=cookies,
+        ) as client:
+            # First call also tests last_active_at update without redundant User refetch
+            query_count = 0
+            pm_queries = 0
+            res = await client.get("/api/v1/tickets/pending-acknowledgments")
+            assert res.status_code == 200, res.text
+            body = res.json()
+            assert body["total"] == 6
+            returned_ids = {item["ticket_id"] for item in body["items"]}
+            assert "tkt_batch_viewer" not in returned_ids
+            # Constant project_members queries (1 in accessible_project_filter + 1 batch lookup), not O(N=7)
+            assert pm_queries <= 2, f"Expected constant <= 2 project_members queries for 7 tickets, got {pm_queries}"
+            assert query_count <= 16, f"Expected constant batched query count <= 16, got {query_count}"
+    finally:
+        app.dependency_overrides.clear()
+        await iso_engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_db_503_diagnostics_logs_sanitized_chain_and_health_db_includes_latency(caplog):
+    async def _failing_get_db():
+        raise socket.gaierror(11001, "getaddrinfo failed for secret-user:secret-pass@neon.internal")
+        yield  # pragma: no cover
+
+    app.dependency_overrides[get_db] = _failing_get_db
+    try:
+        with caplog.at_level(logging.ERROR, logger="tronix.error_handler"):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost") as client:
+                res = await client.get("/health/db")
+        assert res.status_code == 503
+        err_logs = [r.getMessage() for r in caplog.records if "Database connectivity error" in r.getMessage()]
+        assert err_logs
+        assert "root=gaierror" in err_logs[-1]
+        assert "errno=11001" in err_logs[-1]
+        assert "pool=" in err_logs[-1]
+        assert "secret-pass" not in err_logs[-1]
+        assert "neon.internal" not in err_logs[-1]
+    finally:
+        app.dependency_overrides.clear()
+
+    # Verify /health/db happy path returns latency_ms
+    iso_engine, session_factory = await _make_isolated_session_factory()
+
+    async def _ok_db():
+        async with session_factory() as s:
+            yield s
+
+    app.dependency_overrides[get_db] = _ok_db
+    try:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost") as client:
+            ok_res = await client.get("/health/db")
+        assert ok_res.status_code == 200
+        ok_body = ok_res.json()
+        assert ok_body["database_status"] == "connected"
+        assert ok_body["check"] == 1
+        assert isinstance(ok_body["latency_ms"], float)
+    finally:
+        app.dependency_overrides.clear()
+        await iso_engine.dispose()

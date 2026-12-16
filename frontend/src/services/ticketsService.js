@@ -58,8 +58,8 @@ export const ticketsService = {
     return res.data;
   },
 
-  createTicket: async (ticketData) => {
-    const res = await apiClient.post('/tickets', ticketData);
+  createTicket: async (ticketData, config = {}) => {
+    const res = await apiClient.post('/tickets', ticketData, config);
     return res.data;
   },
 

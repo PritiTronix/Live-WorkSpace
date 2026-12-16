@@ -12,7 +12,7 @@ Single source of truth for:
 """
 from __future__ import annotations
 
-from typing import List, Optional, Set
+from typing import Dict, Iterable, List, Optional, Set
 
 from fastapi import HTTPException, status
 from sqlalchemy import exists, or_, select
@@ -216,6 +216,55 @@ async def get_project_member_role(
     return raw.strip().lower() or None
 
 
+async def get_user_project_roles_map(
+    db: AsyncSession,
+    project_ids: Iterable[str],
+    user: Optional[User],
+) -> Dict[str, Optional[str]]:
+    """Batch-fetch persisted ProjectMember roles for `user` across `project_ids` in a single query."""
+    clean_ids = list({pid for pid in project_ids if pid})
+    if not clean_ids or not user:
+        return {}
+    res = await db.execute(
+        select(ProjectMember.project_id, ProjectMember.role).where(
+            ProjectMember.project_id.in_(clean_ids),
+            ProjectMember.user_id == user.id,
+        )
+    )
+    roles_map: Dict[str, Optional[str]] = {}
+    for pid, raw in res.all():
+        roles_map[pid] = raw.strip().lower() or None if isinstance(raw, str) else None
+    return roles_map
+
+
+def is_effective_project_viewer_from_role(
+    project: Optional[Project],
+    current_user: User,
+    pm_role: Optional[str],
+) -> bool:
+    """Evaluate read-only Viewer status synchronously using a pre-fetched project role."""
+    org_id = project.organization_id if project else current_user.organization_id
+    org_role = normalize_org_role(
+        get_user_org_role_sync(current_user, org_id) if org_id else current_user.role
+    )
+    if org_role == "owner":
+        return False
+
+    if project is None:
+        return org_role == "viewer"
+
+    if project.lead_id and project.lead_id == current_user.id:
+        return False
+
+    if pm_role == "viewer":
+        return True
+
+    if org_role == "viewer":
+        return pm_role not in CONTRIBUTOR_PROJECT_ROLES
+
+    return False
+
+
 async def is_effective_project_viewer(
     db: AsyncSession,
     project: Optional[Project],
@@ -242,13 +291,7 @@ async def is_effective_project_viewer(
         return False
 
     pm_role = await get_project_member_role(db, project, current_user)
-    if pm_role == "viewer":
-        return True
-
-    if org_role == "viewer":
-        return pm_role not in CONTRIBUTOR_PROJECT_ROLES
-
-    return False
+    return is_effective_project_viewer_from_role(project, current_user, pm_role)
 
 
 async def ensure_project_write_access(
@@ -257,11 +300,12 @@ async def ensure_project_write_access(
     current_user: User,
     *,
     action_label: str = "modify workspace content",
+    verified_accessible: bool = False,
 ) -> None:
     """
     Raise 404 if project is inaccessible and 403 if the user is effectively read-only (org or project Viewer).
     """
-    if project is not None and not await is_project_accessible(db, project, current_user):
+    if not verified_accessible and project is not None and not await is_project_accessible(db, project, current_user):
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Project not found or not accessible in your organization.",

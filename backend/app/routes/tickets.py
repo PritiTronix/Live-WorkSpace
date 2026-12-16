@@ -6,11 +6,13 @@ import time
 import asyncio
 import logging
 from pathlib import Path
-from typing import List, Optional, Dict
+from typing import Any, Dict, List, Optional, Tuple
 from datetime import datetime, timedelta, timezone
 from fastapi import (
     APIRouter,
+    BackgroundTasks,
     Depends,
+    Header,
     HTTPException,
     Query,
     WebSocket,
@@ -21,6 +23,7 @@ from fastapi import (
 )
 from sqlalchemy import select, and_, or_, desc, func, update, delete
 from sqlalchemy.orm import selectinload, noload
+from sqlalchemy.orm.attributes import set_committed_value
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.exc import IntegrityError
 from backend.app.core.config import settings
@@ -137,13 +140,86 @@ from backend.app.services.project_auth import (
     ensure_project_write_access,
     get_accessible_project_or_404,
     get_restricted_project_authorized_user_ids,
+    get_user_project_roles_map,
     is_effective_project_viewer,
+    is_effective_project_viewer_from_role,
     is_project_accessible,
     is_restricted_project,
 )
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
+
+_CREATE_TICKET_IDEMPOTENCY_TTL_SECONDS = 600.0
+_CREATE_TICKET_IDEMPOTENCY_MAX_ENTRIES = 512
+_create_ticket_idempotency_cache: Dict[Tuple[str, str, str], Tuple[float, TicketRead]] = {}
+_create_ticket_idempotency_inflight: Dict[Tuple[str, str, str], asyncio.Future] = {}
+
+
+def _prune_create_ticket_idempotency_cache(now_mono: float) -> None:
+    expired = [
+        k for k, (expires_at, _) in _create_ticket_idempotency_cache.items()
+        if expires_at <= now_mono
+    ]
+    for k in expired:
+        _create_ticket_idempotency_cache.pop(k, None)
+    while len(_create_ticket_idempotency_cache) >= _CREATE_TICKET_IDEMPOTENCY_MAX_ENTRIES:
+        oldest_key = next(iter(_create_ticket_idempotency_cache))
+        _create_ticket_idempotency_cache.pop(oldest_key, None)
+
+
+async def _deliver_ticket_creation_emails(
+    *,
+    ticket_id: str,
+    ticket_number: str,
+    title: str,
+    severity: str,
+    project_name: str,
+    actor_name: str,
+    ack_required: bool,
+    due_label: Optional[str],
+    assign_email_recipients: List[EmailRecipient],
+    p0_email_recipients: List[EmailRecipient],
+) -> None:
+    """Post-commit background notification dispatcher with structured observability."""
+    try:
+        if assign_email_recipients:
+            await dispatch_assignment_emails(
+                assign_email_recipients,
+                entity_type="ticket",
+                item_number=ticket_number,
+                title=title,
+                project_name=project_name,
+                actor_name=actor_name,
+                event_heading="New Ticket Assigned to You",
+                summary_text=f"{actor_name} assigned ticket {ticket_number} ({title}) to you.",
+                target_route=f"/workspace/tickets/{ticket_id}",
+                action_label="Open & Acknowledge Ticket",
+                priority_or_severity=severity,
+                ack_required=ack_required,
+                due_label=due_label,
+                event_tag="ticket_assigned",
+            )
+        if p0_email_recipients:
+            await dispatch_generic_notification_emails(
+                p0_email_recipients,
+                subject=f"[P0 Blocker] {ticket_number}: {title}",
+                heading=f"P0 Blocker Ticket Created: {ticket_number}",
+                summary_text=f"{actor_name} reported a P0 blocker ticket in {project_name}: {title}.",
+                target_route=f"/workspace/tickets/{ticket_id}",
+                action_label="Inspect Blocker Ticket",
+                details=[("Ticket", f"{ticket_number} — {title}"), ("Project", project_name), ("Severity", "BLOCKER")],
+                badge_text="P0 Blocker",
+                badge_tone="danger",
+                event_tag="p0_created",
+            )
+    except Exception as exc:
+        logger.error(
+            "Post-commit ticket notification dispatch failed cleanly for %s (%s): %s",
+            ticket_number,
+            ticket_id,
+            type(exc).__name__,
+        )
 
 ALLOWED_ATTACHMENT_EXTENSIONS = set(getattr(settings, "ATTACHMENT_ALLOWED_EXTENSIONS", [
     ".png", ".jpg", ".jpeg", ".gif", ".webp",
@@ -864,6 +940,8 @@ async def _resolve_sla_resolution_minutes(
 @router.post("/", response_model=TicketRead, status_code=status.HTTP_201_CREATED)
 async def create_ticket(
     ticket_in: TicketCreate,
+    background_tasks: BackgroundTasks,
+    x_idempotency_key: Optional[str] = Header(default=None, alias="X-Idempotency-Key"),
     current_user: User = Depends(get_current_active_user),
     db: AsyncSession = Depends(get_db)
 ):
@@ -871,9 +949,64 @@ async def create_ticket(
     Screen 64: Create a new ticket with concurrency-safe ticket number generation:
     - Verifies project belongs to authenticated user's organization.
     - Protects against simultaneous generation races using database row locking where supported.
-    - Uses controlled retry loop with transaction savepoint on unique constraint conflicts.
-    - Computes next sequence without hardcoded offsets.
+    - Supports X-Idempotency-Key deduplication for concurrent submits and post-timeout retries.
+    - Dispatches transactional emails post-commit without holding DB sessions open or blocking HTTP 201.
     """
+    clean_idem_key = (x_idempotency_key or "").strip()[:128] or None
+    idem_cache_key: Optional[Tuple[str, str, str]] = None
+    owns_idem_future = False
+    idem_future: Optional[asyncio.Future] = None
+    if clean_idem_key:
+        idem_scope_org = current_user.organization_id or "__no_org__"
+        idem_cache_key = (idem_scope_org, current_user.id, clean_idem_key)
+        now_mono = time.monotonic()
+        _prune_create_ticket_idempotency_cache(now_mono)
+        cached_entry = _create_ticket_idempotency_cache.get(idem_cache_key)
+        if cached_entry is not None and cached_entry[0] > now_mono:
+            return cached_entry[1]
+        existing_future = _create_ticket_idempotency_inflight.get(idem_cache_key)
+        if existing_future is not None:
+            return await asyncio.shield(existing_future)
+        idem_future = asyncio.get_running_loop().create_future()
+        _create_ticket_idempotency_inflight[idem_cache_key] = idem_future
+        owns_idem_future = True
+
+    try:
+        out_read = await _create_ticket_impl(
+            ticket_in=ticket_in,
+            background_tasks=background_tasks,
+            current_user=current_user,
+            db=db,
+        )
+        if idem_cache_key is not None:
+            now_mono = time.monotonic()
+            _prune_create_ticket_idempotency_cache(now_mono)
+            _create_ticket_idempotency_cache[idem_cache_key] = (
+                now_mono + _CREATE_TICKET_IDEMPOTENCY_TTL_SECONDS,
+                out_read,
+            )
+        if owns_idem_future and idem_future is not None and not idem_future.done():
+            idem_future.set_result(out_read)
+        return out_read
+    except BaseException as exc:
+        if owns_idem_future and idem_future is not None and not idem_future.done():
+            idem_future.set_exception(exc)
+            # Mark exception retrieved to avoid unhandled Future warnings when no waiter attached
+            idem_future.exception()
+        raise
+    finally:
+        if owns_idem_future and idem_cache_key is not None:
+            if _create_ticket_idempotency_inflight.get(idem_cache_key) is idem_future:
+                _create_ticket_idempotency_inflight.pop(idem_cache_key, None)
+
+
+async def _create_ticket_impl(
+    *,
+    ticket_in: TicketCreate,
+    background_tasks: BackgroundTasks,
+    current_user: User,
+    db: AsyncSession,
+) -> TicketRead:
     target_project_id = ticket_in.project_id
     task = None
 
@@ -907,11 +1040,20 @@ async def create_ticket(
         target_project_id,
         current_user,
     )
-    await ensure_project_write_access(db, project, current_user, action_label="create tickets")
+    await ensure_project_write_access(
+        db,
+        project,
+        current_user,
+        action_label="create tickets",
+        verified_accessible=True,
+    )
 
     # Validate assignee belongs to organization and is a member of the selected project
+    assignee_user: Optional[User] = None
     if ticket_in.assignee_id:
-        if ticket_in.assignee_id != current_user.id:
+        if ticket_in.assignee_id == current_user.id:
+            assignee_user = current_user
+        else:
             u_res = await db.execute(
                 select(User)
                 .outerjoin(Membership, Membership.user_id == User.id)
@@ -926,7 +1068,8 @@ async def create_ticket(
                     ),
                 )
             )
-            if not u_res.scalars().first():
+            assignee_user = u_res.scalars().first()
+            if not assignee_user:
                 raise HTTPException(status_code=400, detail="Assignee does not belong to your organization")
 
         await _verify_project_member(db, project, ticket_in.assignee_id)
@@ -1092,6 +1235,7 @@ async def create_ticket(
             raise
 
     # Optional initial comment
+    comm: Optional[TicketComment] = None
     if ticket_in.initial_comment and ticket_in.initial_comment.strip():
         comm = TicketComment(
             ticket_id=new_ticket.id,
@@ -1113,6 +1257,7 @@ async def create_ticket(
     )
     db.add(activity)
 
+    t_act_ticket: Optional[TicketActivity] = None
     if task:
         t_act_ticket = TicketActivity(
             ticket_id=new_ticket.id,
@@ -1192,37 +1337,47 @@ async def create_ticket(
             )
 
     await db.commit()
+
+    # Construct in-memory response graph cleanly without triggering 12+ post-commit selectinload queries
+    set_committed_value(project, "sla_policy", proj_sla_policy)
+    if task is not None:
+        set_committed_value(task, "project", project)
+    set_committed_value(activity, "actor", current_user)
+    created_activities: List[TicketActivity] = [activity]
+    if t_act_ticket is not None:
+        set_committed_value(t_act_ticket, "actor", current_user)
+        created_activities.append(t_act_ticket)
+    created_comments: List[TicketComment] = []
+    if comm is not None:
+        set_committed_value(comm, "author", current_user)
+        set_committed_value(comm, "attachments", [])
+        created_comments.append(comm)
+
+    set_committed_value(new_ticket, "assignee", assignee_user)
+    set_committed_value(new_ticket, "reporter", current_user)
+    set_committed_value(new_ticket, "assigner", current_user if ticket_in.assignee_id else None)
+    set_committed_value(new_ticket, "project", project)
+    set_committed_value(new_ticket, "task", task)
+    set_committed_value(new_ticket, "comments", created_comments)
+    set_committed_value(new_ticket, "attachments", [])
+    set_committed_value(new_ticket, "activities", created_activities)
+    set_committed_value(new_ticket, "handoffs", [])
+
     if assign_ws_events:
         await broadcast_notification_events(assign_ws_events)
-    if assign_email_recipients:
-        await dispatch_assignment_emails(
-            assign_email_recipients,
-            entity_type="ticket",
-            item_number=new_ticket.ticket_number,
+    if assign_email_recipients or p0_email_recipients:
+        background_tasks.add_task(
+            _deliver_ticket_creation_emails,
+            ticket_id=new_ticket.id,
+            ticket_number=new_ticket.ticket_number,
             title=new_ticket.title,
+            severity=new_ticket.severity,
             project_name=project.name,
             actor_name=actor_name,
-            event_heading="New Ticket Assigned to You",
-            summary_text=f"{actor_name} assigned ticket {new_ticket.ticket_number} ({new_ticket.title}) to you.",
-            target_route=f"/workspace/tickets/{new_ticket.id}",
-            action_label="Open & Acknowledge Ticket",
-            priority_or_severity=new_ticket.severity,
             ack_required=(new_ticket.ack_status or "").lower() == "pending",
             due_label=new_ticket.deadline.isoformat() if new_ticket.deadline else None,
-            event_tag="ticket_assigned",
-        )
-    if p0_email_recipients:
-        await dispatch_generic_notification_emails(
-            p0_email_recipients,
-            subject=f"[P0 Blocker] {new_ticket.ticket_number}: {new_ticket.title}",
-            heading=f"P0 Blocker Ticket Created: {new_ticket.ticket_number}",
-            summary_text=f"{actor_name} reported a P0 blocker ticket in {project.name}: {new_ticket.title}.",
-            target_route=f"/workspace/tickets/{new_ticket.id}",
-            action_label="Inspect Blocker Ticket",
-            details=[("Ticket", f"{new_ticket.ticket_number} — {new_ticket.title}"), ("Project", project.name), ("Severity", "BLOCKER")],
-            badge_text="P0 Blocker",
-            badge_tone="danger",
-            event_tag="p0_created",
+            assign_email_recipients=assign_email_recipients,
+            p0_email_recipients=p0_email_recipients,
         )
     if (
         new_ticket.assignee_id
@@ -1238,25 +1393,8 @@ async def create_ticket(
             project_id=new_ticket.project_id,
         )
 
-    # Re-fetch full details
-    res = await db.execute(
-        select(Ticket).options(
-            selectinload(Ticket.assignee),
-            selectinload(Ticket.reporter),
-            selectinload(Ticket.assigner),
-            selectinload(Ticket.project).selectinload(Project.sla_policy),
-            selectinload(Ticket.task).selectinload(Task.assignee),
-            selectinload(Ticket.task).selectinload(Task.project),
-            selectinload(Ticket.comments).selectinload(TicketComment.author),
-            selectinload(Ticket.comments).selectinload(TicketComment.attachments).selectinload(TicketAttachment.uploader),
-            selectinload(Ticket.attachments).selectinload(TicketAttachment.uploader),
-            selectinload(Ticket.activities).selectinload(TicketActivity.actor),
-            selectinload(Ticket.handoffs).selectinload(TicketHandoff.from_user),
-            selectinload(Ticket.handoffs).selectinload(TicketHandoff.to_user),
-        ).where(Ticket.id == new_ticket.id)
-    )
-    out_obj = res.scalars().first()
-    ws_setting_out = await _load_org_workspace_setting(db, project.organization_id)
+    out_obj = new_ticket
+    ws_setting_out = ws_setting_create
     sla_cfg = ws_setting_out.sla_config if ws_setting_out else None
     out_obj._ack_limit_minutes = get_first_response_target_minutes(
         out_obj.severity,
@@ -1449,11 +1587,20 @@ async def get_pending_ticket_acknowledgments(
         return PendingTicketAckListResponse(items=[], total=0, organization_id=org_id, server_time=now)
 
     ws_setting = await _load_org_workspace_setting(db, org_id)
+    pm_roles_map = await get_user_project_roles_map(
+        db,
+        [t.project.id for t in candidate_tickets if t.project],
+        current_user,
+    )
     items: List[PendingTicketAckItem] = []
     for ticket in candidate_tickets:
         if not ticket.project:
             continue
-        if await is_effective_project_viewer(db, ticket.project, current_user):
+        if is_effective_project_viewer_from_role(
+            ticket.project,
+            current_user,
+            pm_roles_map.get(ticket.project.id),
+        ):
             continue
         items.append(_build_pending_ack_item(ticket, ws_setting=ws_setting, now=now))
 

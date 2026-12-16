@@ -32,6 +32,8 @@ import { RcaFormModal } from '../../rca/components/RcaFormModal';
 import { canUserEditRca, getRcaStatusMeta } from '../../rca/utils/rcaPermissions';
 import { SlaDetailBar, SlaTimerPill, SlaAlertBanner, SlaAlertDetailModal, getEffectiveSlaSnapshot } from '../../sla';
 
+const EMPTY_HANDOFFS = [];
+
 const formatAwaitingDuration = (totalSeconds) => {
   const secs = Math.max(0, Math.floor(Number(totalSeconds) || 0));
   const hrs = Math.floor(secs / 3600);
@@ -1245,7 +1247,7 @@ export const TicketDetailsPage = () => {
             {/* Handoff History Timeline */}
             <TicketHandoffTimeline
               ticketId={id}
-              initialHandoffs={ticket.handoffs || []}
+              initialHandoffs={ticket.handoffs || EMPTY_HANDOFFS}
             />
 
             {/* Discussion & Triage Feed */}

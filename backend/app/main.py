@@ -1,4 +1,5 @@
 import os
+import time
 import logging
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, Depends, HTTPException, Request
@@ -146,11 +147,14 @@ def create_application() -> FastAPI:
 
     @application.get("/health/db", tags=["Health"])
     async def db_health_check(db: AsyncSession = Depends(get_db)):
+        t0 = time.perf_counter()
         result = await db.execute(text("SELECT 1"))
+        latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         return {
             "database_status": "connected",
             "check": result.scalar(),
             "dialect": "postgresql",
+            "latency_ms": latency_ms,
         }
 
     return application

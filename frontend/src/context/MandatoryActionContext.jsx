@@ -75,6 +75,7 @@ export const MandatoryActionProvider = ({ children }) => {
   const debounceTimerRef = useRef(null);
   const lastFocusSyncRef = useRef(0);
   const broadcastChannelRef = useRef(null);
+  const hasWsConnectedOnceRef = useRef(false);
 
   const activeItem = queue.length > 0 ? queue[0] : null;
 
@@ -249,6 +250,7 @@ export const MandatoryActionProvider = ({ children }) => {
     setLoadError(null);
     setSubmitError(null);
     setWsConnected(false);
+    hasWsConnectedOnceRef.current = false;
     pendingFollowUpRef.current = false;
     lastFetchCompletedAtRef.current = 0;
 
@@ -286,10 +288,17 @@ export const MandatoryActionProvider = ({ children }) => {
         }
       },
       (connected) => {
-        setWsConnected(Boolean(connected));
-        if (connected) {
-          // Reconcile after initial connect and every WebSocket reconnect
-          fetchPendingAcknowledgments({ silent: true, force: true });
+        const isConnected = Boolean(connected);
+        setWsConnected(isConnected);
+        if (isConnected) {
+          // Skip redundant force refetch on initial WS connect while mount fetch is already in flight or fresh
+          const isReconnect = hasWsConnectedOnceRef.current;
+          hasWsConnectedOnceRef.current = true;
+          if (isReconnect) {
+            fetchPendingAcknowledgments({ silent: true, force: true });
+          } else if (!inFlightFetchRef.current && Date.now() - lastFetchCompletedAtRef.current > 5000) {
+            fetchPendingAcknowledgments({ silent: true, force: false });
+          }
         }
       }
     );
