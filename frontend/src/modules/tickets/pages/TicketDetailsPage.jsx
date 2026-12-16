@@ -362,6 +362,7 @@ export const TicketDetailsPage = () => {
   const currentUser = authContext?.user || authService.getCurrentUserSync();
   const currentUserId = currentUser?.id;
   const isOwner = isOrganizationOwner(currentUser, ticket);
+  const isTicketViewer = isEffectiveProjectViewer(currentUser, ticket?.project || null);
 
   const currentStatus = (ticket?.status || 'open').toLowerCase();
   const isAssignee = ticket?.assignee_id === currentUserId;
@@ -410,6 +411,8 @@ export const TicketDetailsPage = () => {
     if (!ticket?.handoffs || ticket.handoffs.length === 0) return null;
     return [...ticket.handoffs].sort((a, b) => new Date(b.created_at) - new Date(a.created_at))[0];
   }, [ticket?.handoffs]);
+
+  const slaSnapshot = useMemo(() => getEffectiveSlaSnapshot(ticket), [ticket]);
 
   const intendedRecipientId = latestHandoff ? latestHandoff.to_user_id : ticket?.assignee_id;
   const handoffSenderId = latestHandoff ? latestHandoff.from_user_id : null;
@@ -640,7 +643,6 @@ export const TicketDetailsPage = () => {
     ? 'Recorded'
     : 'Not Recorded';
 
-  const slaSnapshot = useMemo(() => getEffectiveSlaSnapshot(ticket), [ticket]);
   const showSlaAlertBanner = Boolean(
     ticket &&
       !slaBannerDismissed &&

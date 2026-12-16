@@ -84,6 +84,29 @@ test('Greeting user first name resolution', () => {
     'Good morning, Sarah'
   );
 
+  // Explicit display_name takes precedence over first name of full_name
+  assert.equal(
+    getGreeting({ full_name: 'Bhavesh Burad', display_name: 'Avi' }, morningDate, 'UTC'),
+    'Good morning, Avi'
+  );
+  assert.equal(
+    getGreeting({ full_name: 'Bhavesh Burad', display_name: '  Bhavesh B.  ' }, morningDate, 'UTC'),
+    'Good morning, Bhavesh B.'
+  );
+  assert.equal(
+    getGreeting({ display_name: 'Ops Lead' }, morningDate, 'UTC'),
+    'Good morning, Ops Lead'
+  );
+  // Blank / whitespace-only display_name falls back to first name of full_name
+  assert.equal(
+    getGreeting({ full_name: 'Bhavesh Burad', display_name: '   ' }, morningDate, 'UTC'),
+    'Good morning, Bhavesh'
+  );
+  assert.equal(
+    getGreeting({ full_name: 'Bhavesh Burad', display_name: null }, morningDate, 'UTC'),
+    'Good morning, Bhavesh'
+  );
+
   // Missing / empty name -> returns just greeting without name or placeholder
   assert.equal(getGreeting(null, morningDate, 'UTC'), 'Good morning');
   assert.equal(getGreeting({}, morningDate, 'UTC'), 'Good morning');

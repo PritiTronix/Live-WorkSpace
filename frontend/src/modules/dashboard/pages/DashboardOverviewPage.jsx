@@ -373,10 +373,11 @@ export const DashboardOverviewPage = () => {
 
     const handleAuthUserUpdated = (e) => {
       if (e?.detail) {
-        setCurrentUser(e.detail);
+        setCurrentUser((prev) => (prev ? { ...prev, ...e.detail } : e.detail));
       }
     };
     window.addEventListener('auth-user-updated', handleAuthUserUpdated);
+    window.addEventListener('user-profile-updated', handleAuthUserUpdated);
 
     const isEventInActiveOrg = (evt) => {
       const eventOrg = evt?.workspace_id || evt?.organization_id || evt?.data?.organization_id || evt?.task?.organization_id;
@@ -470,6 +471,7 @@ export const DashboardOverviewPage = () => {
     return () => {
       isMounted = false;
       window.removeEventListener('auth-user-updated', handleAuthUserUpdated);
+      window.removeEventListener('user-profile-updated', handleAuthUserUpdated);
       window.removeEventListener('task-created', handleLocalSync);
       window.removeEventListener('task-updated', handleLocalSync);
       window.removeEventListener('task-deleted', handleLocalSync);

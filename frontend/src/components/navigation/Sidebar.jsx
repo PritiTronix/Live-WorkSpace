@@ -419,14 +419,14 @@ export const Sidebar = ({
               <div className="relative flex-shrink-0">
                 <Avatar
                   src={currentUser?.avatar_url}
-                  name={currentUser?.full_name}
+                  name={currentUser?.display_name?.trim() || currentUser?.full_name}
                   size="md"
                 />
                 <span className="absolute bottom-0 right-0 w-2.5 h-2.5 rounded-full bg-status-resolved ring-2 ring-surface-sidebar"></span>
               </div>
               <div className="flex flex-col text-left min-w-0">
                 <span className="font-label-md text-label-md text-text-primary leading-tight truncate">
-                  {currentUser?.full_name || 'Team Member'}
+                  {currentUser?.display_name?.trim() || currentUser?.full_name || 'Team Member'}
                 </span>
                 <span className="font-body-sm text-body-sm text-text-secondary leading-tight capitalize truncate">
                   {currentUser?.title || currentUser?.role || 'member'}
@@ -443,7 +443,7 @@ export const Sidebar = ({
             <NavLink to="/workspace/settings/profile" className="relative">
               <Avatar
                 src={currentUser?.avatar_url}
-                name={currentUser?.full_name}
+                name={currentUser?.display_name?.trim() || currentUser?.full_name}
                 size="md"
                 className="cursor-pointer hover:ring-2 hover:ring-primary transition-all"
               />

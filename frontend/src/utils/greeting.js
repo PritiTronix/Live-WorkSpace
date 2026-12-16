@@ -61,7 +61,13 @@ export function getGreeting(user, date = new Date(), timeZone) {
   const effectiveTz = timeZone || user?.timezone || user?.preferences?.timezone || undefined;
   const timeGreeting = getTimeGreeting(date, effectiveTz);
 
-  const rawName = user?.full_name?.trim();
+  const configuredDisplayName =
+    typeof user?.display_name === 'string' ? user.display_name.trim() : '';
+  if (configuredDisplayName) {
+    return `${timeGreeting}, ${configuredDisplayName}`;
+  }
+
+  const rawName = typeof user?.full_name === 'string' ? user.full_name.trim() : '';
   if (!rawName) {
     return timeGreeting;
   }
@@ -139,7 +145,7 @@ export function useClock(user, locale) {
     }, 60000);
 
     return () => clearInterval(interval);
-  }, [user?.full_name, timeZone, locale]);
+  }, [user?.display_name, user?.full_name, timeZone, locale]);
 
   return { greeting, formattedDate, currentTime };
 }
