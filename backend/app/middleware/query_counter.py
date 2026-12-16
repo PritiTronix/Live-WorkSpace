@@ -20,7 +20,10 @@ _query_stats_var: ContextVar[Optional[Dict[str, Any]]] = ContextVar("query_stats
 def before_cursor_execute(conn, cursor, statement, parameters, context, executemany):
     stats = _query_stats_var.get()
     if stats is not None:
-        stats["queries"] += 1
+        if stats.get("response_done"):
+            stats["bg_queries"] += 1
+        else:
+            stats["queries"] += 1
         if context is not None:
             context._dev_perf_sql_start = time.perf_counter()
 
@@ -30,7 +33,11 @@ def after_cursor_execute(conn, cursor, statement, parameters, context, executema
     if stats is not None and context is not None:
         started = getattr(context, "_dev_perf_sql_start", None)
         if started is not None:
-            stats["sql_ms"] += (time.perf_counter() - started) * 1000.0
+            elapsed = (time.perf_counter() - started) * 1000.0
+            if stats.get("response_done"):
+                stats["bg_sql_ms"] += elapsed
+            else:
+                stats["sql_ms"] += elapsed
 
 
 def handle_cursor_error(exception_context):
@@ -39,7 +46,11 @@ def handle_cursor_error(exception_context):
     if stats is not None and exec_ctx is not None:
         started = getattr(exec_ctx, "_dev_perf_sql_start", None)
         if started is not None:
-            stats["sql_ms"] += (time.perf_counter() - started) * 1000.0
+            elapsed = (time.perf_counter() - started) * 1000.0
+            if stats.get("response_done"):
+                stats["bg_sql_ms"] += elapsed
+            else:
+                stats["sql_ms"] += elapsed
             exec_ctx._dev_perf_sql_start = None
 
 
@@ -57,22 +68,22 @@ attach_query_counter(engine.sync_engine)
 
 
 def get_current_query_count() -> int:
-    """Return the total number of database queries executed in the current request context."""
+    """Return total database queries executed during the active HTTP request phase."""
     stats = _query_stats_var.get()
     return int(stats["queries"]) if stats is not None else 0
 
 
 def get_current_sql_duration_ms() -> float:
-    """Return accumulated SQL execution time (ms) observed for the current request context."""
+    """Return accumulated SQL execution time (ms) observed during the HTTP request phase."""
     stats = _query_stats_var.get()
     return float(stats["sql_ms"]) if stats is not None else 0.0
 
 
 class DevQueryLoggingMiddleware:
     """
-    Pure ASGI development/debug middleware that measures total request duration,
-    SQL execution duration, and SQLAlchemy query count without isolating ContextVars
-    across BaseHTTPMiddleware child tasks or buffering response bodies.
+    Pure ASGI development/debug middleware that separates HTTP response completion time
+    from post-response BackgroundTasks execution time, measuring SQL duration and query
+    counts accurately across middlewares.
     """
 
     def __init__(self, app: ASGIApp) -> None:
@@ -83,7 +94,14 @@ class DevQueryLoggingMiddleware:
             await self.app(scope, receive, send)
             return
 
-        stats: Dict[str, Any] = {"queries": 0, "sql_ms": 0.0}
+        stats: Dict[str, Any] = {
+            "queries": 0,
+            "sql_ms": 0.0,
+            "bg_queries": 0,
+            "bg_sql_ms": 0.0,
+            "response_done": False,
+            "response_sent_at": None,
+        }
         token = _query_stats_var.set(stats)
         start_time = time.perf_counter()
         status_code = 500
@@ -92,25 +110,38 @@ class DevQueryLoggingMiddleware:
 
         async def send_wrapper(message: Message) -> None:
             nonlocal status_code
-            if message["type"] == "http.response.start":
+            msg_type = message["type"]
+            if msg_type == "http.response.start":
                 status_code = int(message.get("status", 200))
             await send(message)
+            if msg_type == "http.response.body" and not message.get("more_body", False):
+                if stats["response_sent_at"] is None:
+                    stats["response_sent_at"] = time.perf_counter()
+                    stats["response_done"] = True
 
         try:
             await self.app(scope, receive, send_wrapper)
         finally:
-            duration_ms = (time.perf_counter() - start_time) * 1000.0
+            finished_at = time.perf_counter()
+            total_ms = (finished_at - start_time) * 1000.0
+            http_end = stats["response_sent_at"] or finished_at
+            http_ms = (http_end - start_time) * 1000.0
+            bg_ms = max(0.0, (finished_at - http_end) * 1000.0)
             sql_ms = float(stats["sql_ms"])
-            non_sql_ms = max(0.0, duration_ms - sql_ms)
+            non_sql_http_ms = max(0.0, http_ms - sql_ms)
             total_queries = int(stats["queries"])
+            bg_queries = int(stats["bg_queries"])
             _query_stats_var.reset(token)
             logger.info(
-                "[DEV-PERF] %s %s status=%d completed in %.2fms (sql=%.2fms, app_or_net=%.2fms, %d DB queries)",
+                "[DEV-PERF] %s %s status=%d completed in %.2fms http=%.2fms (sql=%.2fms, app_or_net=%.2fms, %d DB queries) bg=%.2fms (%d bg queries)",
                 method,
                 path,
                 status_code,
-                duration_ms,
+                total_ms,
+                http_ms,
                 sql_ms,
-                non_sql_ms,
+                non_sql_http_ms,
                 total_queries,
+                bg_ms,
+                bg_queries,
             )

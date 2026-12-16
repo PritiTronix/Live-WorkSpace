@@ -16,6 +16,7 @@ import uuid
 
 import httpx
 import pytest
+import fastapi
 from fastapi import FastAPI
 from sqlalchemy import event, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
@@ -187,6 +188,148 @@ async def test_dev_perf_middleware_counts_queries_accurately_across_app_stack(ca
     assert perf_msgs, "Expected [DEV-PERF] log entry"
     assert "2 DB queries)" in perf_msgs[-1], f"Expected exact 2 DB queries, got: {perf_msgs[-1]}"
     assert "sql=" in perf_msgs[-1]
+    assert "http=" in perf_msgs[-1] and "bg=" in perf_msgs[-1]
+
+
+@pytest.mark.asyncio
+async def test_dev_perf_separates_http_response_time_from_background_tasks(caplog):
+    mini_app = FastAPI()
+    mini_app.add_middleware(DevQueryLoggingMiddleware)
+
+    async def _slow_bg():
+        await asyncio.sleep(0.08)
+
+    @mini_app.post("/probe-bg")
+    async def _probe_bg(bt: fastapi.BackgroundTasks):
+        bt.add_task(_slow_bg)
+        return {"ok": True}
+
+    prev_env = settings.ENVIRONMENT
+    settings.ENVIRONMENT = "development"
+    try:
+        with caplog.at_level(logging.INFO, logger="api.performance"):
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=mini_app),
+                base_url="http://localhost",
+            ) as client:
+                res = await client.post("/probe-bg")
+            assert res.status_code == 200
+    finally:
+        settings.ENVIRONMENT = prev_env
+
+    perf_msgs = [r.getMessage() for r in caplog.records if "[DEV-PERF]" in r.getMessage()]
+    assert perf_msgs
+    msg = perf_msgs[-1]
+    # Extract http= and bg= timings
+    import re
+    m_http = re.search(r"http=([0-9.]+)ms", msg)
+    m_bg = re.search(r"bg=([0-9.]+)ms", msg)
+    assert m_http and m_bg, f"Expected http= and bg= in log: {msg}"
+    assert float(m_http.group(1)) < 50.0, f"HTTP response should finish fast, got {msg}"
+    assert float(m_bg.group(1)) >= 60.0, f"Background task duration should be isolated in bg=, got {msg}"
+
+
+@pytest.mark.asyncio
+async def test_optimized_query_counts_across_notifications_dashboard_and_ticket_priority():
+    from backend.app.models import Notification
+
+    iso_engine, session_factory = await _make_isolated_session_factory()
+    org, owner, member, proj, owner_sid, _ = await _seed_org_and_users(session_factory)
+    now = datetime.now(timezone.utc)
+
+    async with session_factory() as db:
+        db.add_all([
+            Notification(
+                id="notif_opt_1",
+                user_id=owner.id,
+                organization_id=org.id,
+                type="ticket_assigned",
+                title="Assigned",
+                body="You were assigned",
+                target_type="ticket",
+                target_id="tkt_opt_1",
+                is_read=False,
+                created_at=now,
+            ),
+            Notification(
+                id="notif_opt_2",
+                user_id=owner.id,
+                organization_id=org.id,
+                type="sla_breach",
+                title="Breach",
+                body="SLA breached",
+                target_type="ticket",
+                target_id="tkt_opt_1",
+                is_read=False,
+                created_at=now,
+            ),
+            Ticket(
+                id="tkt_opt_1",
+                ticket_number="TKT-801",
+                title="High priority test ticket",
+                severity="blocker",
+                status="open",
+                project_id=proj.id,
+                assignee_id=member.id,
+                reporter_id=owner.id,
+                ack_status="pending",
+                created_at=now,
+                updated_at=now,
+            ),
+        ])
+        await db.commit()
+
+    q_count = 0
+
+    @event.listens_for(iso_engine.sync_engine, "before_cursor_execute")
+    def _track(conn, cursor, statement, parameters, context, executemany):
+        nonlocal q_count
+        q_count += 1
+
+    async def _override_get_db():
+        async with session_factory() as session:
+            try:
+                yield session
+                await session.commit()
+            except Exception:
+                await session.rollback()
+                raise
+
+    cookies, _ = _auth_cookies_and_headers(owner, owner_sid, org.id)
+    app.dependency_overrides[get_db] = _override_get_db
+
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://localhost",
+            cookies=cookies,
+        ) as client:
+            # 1. Notification unread-count includes inbox_count & uses merged auth + fast owner path
+            q_count = 0
+            r_un = await client.get("/api/v1/notifications/unread-count")
+            assert r_un.status_code == 200, r_un.text
+            un_body = r_un.json()
+            assert un_body["unread_count"] == 2
+            assert un_body["sla_breach_count"] == 1
+            assert un_body["inbox_count"] == 1
+            assert q_count <= 5, f"Expected <= 5 queries for /notifications/unread-count, got {q_count}"
+
+            # 2. Dashboard /metrics executes grouped task query + noload ticket query
+            q_count = 0
+            r_met = await client.get("/api/v1/dashboard/metrics")
+            assert r_met.status_code == 200, r_met.text
+            assert r_met.json()["open_tickets"] == 1
+            assert q_count <= 9, f"Expected <= 9 queries for /dashboard/metrics, got {q_count}"
+
+            # 3. Tickets /priority skips heavy comment/attachment/handoff selectinloads
+            q_count = 0
+            r_pri = await client.get("/api/v1/tickets/priority")
+            assert r_pri.status_code == 200, r_pri.text
+            assert len(r_pri.json()["blocker"]) == 1
+            assert q_count <= 10, f"Expected <= 10 queries for /tickets/priority, got {q_count}"
+    finally:
+        app.dependency_overrides.clear()
+        await iso_engine.dispose()
 
 
 @pytest.mark.asyncio

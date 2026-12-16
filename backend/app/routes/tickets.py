@@ -460,10 +460,16 @@ async def _load_org_workspace_setting(
 ) -> Optional[WorkspaceSetting]:
     if not organization_id:
         return None
+    cache = db.info.setdefault("_ws_setting_cache", {}) if hasattr(db, "info") else None
+    if cache is not None and organization_id in cache:
+        return cache[organization_id]
     res = await db.execute(
         select(WorkspaceSetting).where(WorkspaceSetting.organization_id == organization_id)
     )
-    return res.scalars().first()
+    ws_setting = res.scalars().first()
+    if cache is not None:
+        cache[organization_id] = ws_setting
+    return ws_setting
 
 
 async def _load_org_sla_config(db: AsyncSession, organization_id: str) -> Optional[str]:
@@ -643,12 +649,10 @@ async def get_filtered_tickets_query(
             selectinload(Ticket.project).selectinload(Project.sla_policy),
             selectinload(Ticket.task).selectinload(Task.assignee),
             selectinload(Ticket.task).selectinload(Task.project),
-            selectinload(Ticket.comments).selectinload(TicketComment.author),
-            selectinload(Ticket.comments).selectinload(TicketComment.attachments).selectinload(TicketAttachment.uploader),
-            selectinload(Ticket.attachments).selectinload(TicketAttachment.uploader),
-            selectinload(Ticket.activities).selectinload(TicketActivity.actor),
-            selectinload(Ticket.handoffs).selectinload(TicketHandoff.from_user),
-            selectinload(Ticket.handoffs).selectinload(TicketHandoff.to_user),
+            noload(Ticket.comments),
+            noload(Ticket.attachments),
+            noload(Ticket.activities),
+            noload(Ticket.handoffs),
         )
         .join(Ticket.project)
         .where(*org_clauses)
@@ -1286,7 +1290,7 @@ async def _create_ticket_impl(
     assign_email_recipients: List[EmailRecipient] = []
     p0_email_recipients: List[EmailRecipient] = []
     actor_name = current_user.display_name or current_user.full_name or current_user.email
-    org_notif_cfg = await load_org_notification_config(db, project.organization_id)
+    org_notif_cfg = parse_org_notification_config(ws_setting_create.notification_config if ws_setting_create else None)
 
     if ticket_in.assignee_id and ticket_in.assignee_id != current_user.id:
         assign_ws_events = create_in_app_notifications(

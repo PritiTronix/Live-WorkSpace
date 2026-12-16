@@ -201,9 +201,14 @@ async def get_project_member_role(
     project: Optional[Project],
     user: Optional[User],
 ) -> Optional[str]:
-    """Return user's persisted lowercase role within `project`, or None."""
+    """Return user's persisted lowercase role within `project`, cached per-request on `db.info`."""
     if not project or not user:
         return None
+    cache = db.info.setdefault("_project_member_role_cache", {}) if hasattr(db, "info") else None
+    cache_key = (project.id, user.id)
+    if cache is not None and cache_key in cache:
+        return cache[cache_key]
+
     res = await db.execute(
         select(ProjectMember.role).where(
             ProjectMember.project_id == project.id,
@@ -211,9 +216,27 @@ async def get_project_member_role(
         )
     )
     raw = res.scalars().first()
-    if not isinstance(raw, str):
-        return None
-    return raw.strip().lower() or None
+    role_val = raw.strip().lower() or None if isinstance(raw, str) else None
+    if cache is not None:
+        cache[cache_key] = role_val
+    return role_val
+
+
+def invalidate_request_project_role_cache(
+    db: Optional[AsyncSession],
+    project_id: Optional[str] = None,
+    user_id: Optional[str] = None,
+) -> None:
+    """Clear per-session project role memoization after membership mutations."""
+    if db is None or not hasattr(db, "info"):
+        return
+    cache = db.info.get("_project_member_role_cache")
+    if not isinstance(cache, dict):
+        return
+    if project_id and user_id:
+        cache.pop((project_id, user_id), None)
+    else:
+        cache.clear()
 
 
 async def get_user_project_roles_map(

@@ -277,6 +277,23 @@ export const DashboardOverviewPage = () => {
         }
       }
 
+      const isUnfiltered = !params || Object.keys(params).length === 0;
+      if (
+        isUnfiltered &&
+        typeof window !== 'undefined' &&
+        (mRes.status === 'fulfilled' || ptRes.status === 'fulfilled')
+      ) {
+        window.dispatchEvent(
+          new CustomEvent('dashboard-badges-synced', {
+            detail: {
+              open_tickets: mRes.status === 'fulfilled' ? mRes.value?.open_tickets : undefined,
+              sla_breached: mRes.status === 'fulfilled' ? mRes.value?.sla_breached : undefined,
+              priorityCount: ptRes.status === 'fulfilled' && Array.isArray(ptRes.value) ? ptRes.value.length : undefined,
+            },
+          })
+        );
+      }
+
       if (tbRes.status === 'fulfilled' && isValidTasksBreakdown(tbRes.value)) {
         setTasksBreakdown(tbRes.value);
       }
@@ -315,7 +332,7 @@ export const DashboardOverviewPage = () => {
     syncRefreshTimerRef.current = setTimeout(() => {
       syncRefreshTimerRef.current = null;
       fetchDashboardDataRef.current?.({ background: true });
-    }, 150);
+    }, 300);
   }, []);
 
   // Reset cached state if authenticated user or organization changes
