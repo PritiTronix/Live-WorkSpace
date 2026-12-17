@@ -332,7 +332,7 @@ async def test_assignment_reassignment_and_targeted_ws_sync(test_env, monkeypatc
         assert item["assigned_by_name"] == "Test Owner One"
         assert item["assigned_at"] is not None
         assert item["deadline"] is not None
-        assert item["ack_limit_minutes"] == 15
+        assert item["ack_limit_minutes"] is None
         assert item["assignment_kind"] == "assign"
         first_key = item["assignment_key"]
 
@@ -431,7 +431,7 @@ async def test_ack_success_duplicate_concurrency_and_sla_preservation(test_env):
         assert r_ok.status_code == 200
         accepted = r_ok.json()
         assert accepted["ack_status"] == "accepted"
-        assert accepted["status"] == "in_progress"
+        assert accepted["status"] == "open"
         assert accepted["deadline"].rstrip("Z") == orig_deadline.rstrip("Z")
 
         r_after = await client.get(

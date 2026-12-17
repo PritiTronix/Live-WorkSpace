@@ -303,10 +303,16 @@ async def test_prompt43_status_transitions_bypasses_and_rca_closure(modals_env):
         t = r_create.json()
         tid = t["id"]
 
-        # Accept: open -> in_progress
+        # Acknowledge preserves open; explicit Start Work moves open -> in_progress
         r_acc = await client.post(f"/api/v1/tickets/{tid}/accept", headers=_hdr(modals_env, "member"), json={"version": t["version"]})
         assert r_acc.status_code == 200
         t = r_acc.json()
+        assert t["status"] == "open"
+        assert t["ack_status"] == "accepted"
+
+        r_sw = await client.post(f"/api/v1/tickets/{tid}/start-work", headers=_hdr(modals_env, "member"), json={"version": t["version"]})
+        assert r_sw.status_code == 200
+        t = r_sw.json()
         assert t["status"] == "in_progress"
 
         # Invalid backward transition wip -> open via /status rejected (409)
@@ -611,7 +617,7 @@ async def test_prompt45_reassignment_validation_ack_reset_and_sla_preservation(m
         assert r_re.status_code == 200
         reassigned = r_re.json()
         assert reassigned["assignee_id"] == modals_env["ids"]["member2"]
-        assert reassigned["status"] == "passed"
+        assert reassigned["status"] == "open"
         assert reassigned["ack_status"] == "pending"
         assert _parse_dt(reassigned["deadline"]) == _parse_dt(orig_deadline)
         assert reassigned["sla_cycle_version"] == orig_cycle
@@ -624,7 +630,7 @@ async def test_prompt45_reassignment_validation_ack_reset_and_sla_preservation(m
         ).scalars().first()
         assert handoff is not None
         assert handoff.kind == "reassign"
-        assert handoff.status_after == "passed"
+        assert handoff.status_after == "open"
         assert handoff.to_user_id == modals_env["ids"]["member2"]
 
         notifs = (

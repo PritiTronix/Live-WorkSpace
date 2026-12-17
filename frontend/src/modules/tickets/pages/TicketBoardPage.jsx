@@ -251,6 +251,14 @@ export const TicketBoardPage = () => {
                             <SlaTimerCard ticket={t} compact nowMs={slaNowMs} />
                           )}
 
+                          {(t.awaiting_reassignment || ((t.ack_status || '').toLowerCase() === 'declined' && !t.assignee_id)) && (
+                            <div>
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-severity-blocker/15 text-severity-blocker text-[11px] font-semibold border border-severity-blocker/30">
+                                Awaiting Reassignment
+                              </span>
+                            </div>
+                          )}
+
                           <div className="pt-space-xs flex items-center justify-between mt-auto border-t border-border-subtle/40 gap-1">
                             <span className="px-1.5 py-0.5 rounded bg-primary-fixed text-primary font-mono text-xs font-bold shrink-0">
                               {t.project?.key || 'PLTFRM'}

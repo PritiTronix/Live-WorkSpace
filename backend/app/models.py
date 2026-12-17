@@ -223,6 +223,8 @@ class Ticket(Base):
     assigned_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     assigned_by: Mapped[Optional[str]] = mapped_column(String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
     ack_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    work_started_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    declined_by_id: Mapped[Optional[str]] = mapped_column(String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True)
     decline_reason: Mapped[Optional[str]] = mapped_column(String(300), nullable=True)
     ack_overdue_notified_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
@@ -232,11 +234,19 @@ class Ticket(Base):
     assignee: Mapped[Optional["User"]] = relationship("User", foreign_keys=[assignee_id], lazy="selectin")
     reporter: Mapped[Optional["User"]] = relationship("User", foreign_keys=[reporter_id], lazy="selectin")
     assigner: Mapped[Optional["User"]] = relationship("User", foreign_keys=[assigned_by], lazy="selectin")
+    declined_by: Mapped[Optional["User"]] = relationship("User", foreign_keys=[declined_by_id], lazy="noload")
     task: Mapped[Optional["Task"]] = relationship("Task", foreign_keys=[task_id], back_populates="tickets", lazy="selectin")
     comments: Mapped[list["TicketComment"]] = relationship(back_populates="ticket", cascade="all, delete-orphan", lazy="selectin")
     attachments: Mapped[list["TicketAttachment"]] = relationship(back_populates="ticket", cascade="all, delete-orphan", lazy="selectin")
     activities: Mapped[list["TicketActivity"]] = relationship(back_populates="ticket", cascade="all, delete-orphan", lazy="selectin")
     handoffs: Mapped[list["TicketHandoff"]] = relationship(back_populates="ticket", cascade="all, delete-orphan", lazy="selectin")
+    assignment_histories: Mapped[list["TicketAssignmentHistory"]] = relationship(
+        "TicketAssignmentHistory",
+        back_populates="ticket",
+        cascade="all, delete-orphan",
+        lazy="noload",
+        order_by="TicketAssignmentHistory.cycle_number",
+    )
     sla_alert_events: Mapped[list["TicketSLAAlertEvent"]] = relationship(
         "TicketSLAAlertEvent", back_populates="ticket", cascade="all, delete-orphan"
     )
@@ -291,6 +301,7 @@ class TicketComment(Base):
     ticket_id: Mapped[str] = mapped_column(String(36), ForeignKey("tickets.id"), nullable=False)
     author_id: Mapped[str] = mapped_column(String(36), ForeignKey("users.id"), nullable=False)
     content: Mapped[str] = mapped_column(Text, nullable=False)
+    is_internal: Mapped[bool] = mapped_column(Boolean, default=False, server_default=text("false"), nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
 
     ticket: Mapped["Ticket"] = relationship(back_populates="comments")
@@ -379,6 +390,37 @@ class TicketActivity(Base):
 
     __table_args__ = (
         Index("ix_ticket_activities_ticket_created", "ticket_id", "created_at"),
+    )
+
+
+class TicketAssignmentHistory(Base):
+    __tablename__ = "ticket_assignment_histories"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=generate_uuid)
+    ticket_id: Mapped[str] = mapped_column(String(36), ForeignKey("tickets.id", ondelete="CASCADE"), nullable=False)
+    organization_id: Mapped[str] = mapped_column(String(36), ForeignKey("organizations.id", ondelete="CASCADE"), nullable=False)
+    cycle_number: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    assignment_kind: Mapped[str] = mapped_column(String(20), nullable=False, default="assign")
+    assignee_id: Mapped[Optional[str]] = mapped_column(String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    assigned_by_id: Mapped[Optional[str]] = mapped_column(String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    assignment_key: Mapped[str] = mapped_column(String(160), nullable=False)
+    assigned_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now)
+    ack_target_minutes: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    ack_deadline: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    outcome: Mapped[str] = mapped_column(String(20), nullable=False, default="pending")
+    responded_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    response_seconds: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    was_overdue: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=text("false"))
+    decline_reason: Mapped[Optional[str]] = mapped_column(String(300), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now)
+
+    ticket: Mapped["Ticket"] = relationship("Ticket", back_populates="assignment_histories")
+    assignee: Mapped[Optional["User"]] = relationship("User", foreign_keys=[assignee_id], lazy="noload")
+    assigned_by: Mapped[Optional["User"]] = relationship("User", foreign_keys=[assigned_by_id], lazy="noload")
+
+    __table_args__ = (
+        Index("ix_ticket_assignment_histories_ticket_cycle", "ticket_id", "cycle_number"),
+        Index("ix_ticket_assignment_histories_org_outcome", "organization_id", "outcome"),
     )
 
 

@@ -159,6 +159,7 @@ export const TicketViewSwitcher = ({
                 >
                   <option value="all">Ack: All</option>
                   <option value="pending">Awaiting acknowledgment</option>
+                  <option value="awaiting_reassignment">Awaiting Reassignment</option>
                   <option value="accepted">Accepted</option>
                   <option value="declined">Declined</option>
                 </select>

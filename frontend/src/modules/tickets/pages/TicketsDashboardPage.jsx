@@ -515,6 +515,28 @@ export const TicketsDashboardPage = () => {
         </button>
       </div>
 
+      {(stats?.awaiting_reassignment ?? 0) > 0 && ackFilter !== 'awaiting_reassignment' && (
+        <div
+          data-testid="awaiting-reassignment-callout"
+          className="flex items-center justify-between gap-3 px-4 py-2.5 rounded-xl bg-severity-blocker/10 border border-severity-blocker/25"
+        >
+          <div className="flex items-center gap-2 text-xs sm:text-sm text-text-primary">
+            <span className="material-symbols-outlined text-base text-severity-blocker">assignment_return</span>
+            <span>
+              <strong className="font-semibold">{stats.awaiting_reassignment}</strong>{' '}
+              {stats.awaiting_reassignment === 1 ? 'ticket was' : 'tickets were'} declined and {stats.awaiting_reassignment === 1 ? 'is' : 'are'} awaiting reassignment.
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => handleAckChange('awaiting_reassignment')}
+            className="px-3 py-1 rounded-lg bg-surface-card hover:bg-canvas-lavender border border-border-subtle text-xs font-semibold text-primary shrink-0 cursor-pointer"
+          >
+            View Queue
+          </button>
+        </div>
+      )}
+
       {/* Active Filter Chips Bar */}
       {(isMyTicketsFilter || ackFilter !== 'all' || slaFilter === 'breached' || statusFilter !== 'all' || severityFilter !== 'all' || taskFilter !== 'all' || search.trim() !== '') && (
         <div className="flex flex-wrap items-center gap-2 pt-1" role="region" aria-label="Active Filters">
@@ -544,6 +566,8 @@ export const TicketsDashboardPage = () => {
               <span>
                 {ackFilter === 'pending'
                   ? 'Awaiting acknowledgment'
+                  : ackFilter === 'awaiting_reassignment'
+                  ? 'Awaiting Reassignment'
                   : `Acknowledgment: ${ackFilter}`}
               </span>
               <button
@@ -842,6 +866,16 @@ export const TicketsDashboardPage = () => {
                               <span className="material-symbols-outlined text-[13px]">{t.is_overdue ? 'schedule' : 'hourglass_top'}</span>
                               <span>Awaiting acknowledgment</span>
                               {t.is_overdue && <span className="uppercase text-[10px]">· Overdue</span>}
+                            </span>
+                          )}
+                          {(t.awaiting_reassignment || ((t.ack_status || '').toLowerCase() === 'declined' && !t.assignee_id)) && (
+                            <span
+                              data-testid="awaiting-reassignment-badge"
+                              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full font-label-sm text-label-sm font-semibold bg-severity-blocker/15 text-severity-blocker border border-severity-blocker/30"
+                              title={t.decline_reason ? `Declined: ${t.decline_reason}` : 'Assignment declined — awaiting reassignment'}
+                            >
+                              <span className="material-symbols-outlined text-[13px]">assignment_return</span>
+                              <span>Awaiting Reassignment</span>
                             </span>
                           )}
                         </div>

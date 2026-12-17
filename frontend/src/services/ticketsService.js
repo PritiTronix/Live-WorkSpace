@@ -10,16 +10,42 @@ import { subscribeToManagedWebSocket } from '../utils/wsConnectionManager';
 
 const inFlightTicketGets = new Map();
 
+function getTicketRequestScopeKey() {
+  try {
+    const user = authService?.getCurrentUserSync?.();
+    if (!user) return 'anon';
+    const userId = user.id || 'unknown';
+    const orgId = user.organization_id || user.active_organization_id || user.workspace_id || 'no-org';
+    return `${userId}:${orgId}`;
+  } catch {
+    return 'anon';
+  }
+}
+
+export function clearInFlightTicketGets() {
+  inFlightTicketGets.clear();
+}
+
+if (typeof window !== 'undefined') {
+  const handleScopeReset = () => clearInFlightTicketGets();
+  window.addEventListener('auth-session-expired', handleScopeReset);
+  window.addEventListener('workspace-access-revoked', handleScopeReset);
+  window.addEventListener('auth-user-updated', handleScopeReset);
+}
+
 function coalesceTicketGet(key, fn) {
-  if (inFlightTicketGets.has(key)) {
-    return inFlightTicketGets.get(key);
+  const scopedKey = `${getTicketRequestScopeKey()}|${key}`;
+  if (inFlightTicketGets.has(scopedKey)) {
+    return inFlightTicketGets.get(scopedKey);
   }
   const promise = Promise.resolve()
     .then(fn)
     .finally(() => {
-      inFlightTicketGets.delete(key);
+      if (inFlightTicketGets.get(scopedKey) === promise) {
+        inFlightTicketGets.delete(scopedKey);
+      }
     });
-  inFlightTicketGets.set(key, promise);
+  inFlightTicketGets.set(scopedKey, promise);
   return promise;
 }
 
@@ -200,6 +226,7 @@ export const ticketsService = {
   },
 
   acceptTicket: async (ticketId, data = {}) => {
+    clearInFlightTicketGets();
     const res = await apiClient.post(`/tickets/${ticketId}/accept`, data);
     if (typeof window !== 'undefined') {
       window.dispatchEvent(new CustomEvent('mandatory-ack-revalidate', { detail: { ticketId, action: 'accepted' } }));
@@ -207,7 +234,17 @@ export const ticketsService = {
     return res.data;
   },
 
+  startWork: async (ticketId, data = {}) => {
+    clearInFlightTicketGets();
+    const res = await apiClient.post(`/tickets/${ticketId}/start-work`, data);
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('mandatory-ack-revalidate', { detail: { ticketId, action: 'started_work' } }));
+    }
+    return res.data;
+  },
+
   declineTicket: async (ticketId, data) => {
+    clearInFlightTicketGets();
     const res = await apiClient.post(`/tickets/${ticketId}/decline`, data);
     if (typeof window !== 'undefined') {
       window.dispatchEvent(new CustomEvent('mandatory-ack-revalidate', { detail: { ticketId, action: 'declined' } }));
@@ -216,21 +253,25 @@ export const ticketsService = {
   },
 
   passTicket: async (ticketId, data) => {
+    clearInFlightTicketGets();
     const res = await apiClient.post(`/tickets/${ticketId}/pass`, data);
     return res.data;
   },
 
   holdTicket: async (ticketId, data) => {
+    clearInFlightTicketGets();
     const res = await apiClient.post(`/tickets/${ticketId}/hold`, data);
     return res.data;
   },
 
   resumeTicket: async (ticketId, data = {}) => {
+    clearInFlightTicketGets();
     const res = await apiClient.post(`/tickets/${ticketId}/resume`, data);
     return res.data;
   },
 
   reassignTicketByOwner: async (ticketId, data) => {
+    clearInFlightTicketGets();
     const res = await apiClient.post(`/tickets/${ticketId}/reassign`, data);
     if (typeof window !== 'undefined') {
       window.dispatchEvent(new CustomEvent('mandatory-ack-revalidate', { detail: { ticketId, action: 'reassigned' } }));

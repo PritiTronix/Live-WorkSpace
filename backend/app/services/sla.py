@@ -109,6 +109,7 @@ class EffectiveSLAPolicy:
     policy_source: str = "workspace"
     project_sla_tier: Optional[str] = None
     raw_holidays: List[Any] = field(default_factory=list)
+    explicitly_disabled: bool = False
 
 
 def build_sla_policy_snapshot(policy: "EffectiveSLAPolicy") -> str:
@@ -293,6 +294,7 @@ def resolve_effective_sla_policy(
         policy_source=effective_source,
         project_sla_tier=proj_tier,
         raw_holidays=raw_holidays,
+        explicitly_disabled=(cfg.get("configured") is False),
     )
 
 
@@ -361,6 +363,51 @@ def _target_to_minutes(target: Any, value_key: str, unit_key: str, minutes_key: 
     return None
 
 
+def get_acknowledgment_target_minutes(
+    severity: Optional[str],
+    sla_config: Any = None,
+    default_minutes: Optional[int] = None,
+) -> Optional[int]:
+    """
+    Resolve the Assignment Acknowledgment SLA target in minutes independently from First-Response SLA.
+    - Reads explicit `ack_value` / `ack_unit` / `ack_minutes` on the effective SLA policy target.
+    - Falls back ONLY to explicit `default_minutes` (e.g. configured TICKET_ACK_DEFAULT_MINUTES).
+    - Never fabricates defaults or borrows response_value when ack target is unconfigured.
+    """
+    sev = (severity or "").strip().lower()
+    if isinstance(sla_config, EffectiveSLAPolicy):
+        if not sla_config.explicitly_disabled and isinstance(sla_config.targets, dict):
+            mins = _target_to_minutes(
+                sla_config.targets.get(sev),
+                "ack_value",
+                "ack_unit",
+                "ack_minutes",
+            )
+            if mins is not None:
+                return mins
+    else:
+        cfg = _parse_sla_config_dict(sla_config)
+        if cfg.get("configured") is not False and isinstance(cfg.get("targets"), dict):
+            mins = _target_to_minutes(
+                cfg["targets"].get(sev),
+                "ack_value",
+                "ack_unit",
+                "ack_minutes",
+            )
+            if mins is not None:
+                return mins
+
+    if default_minutes is not None:
+        try:
+            dm = int(default_minutes)
+            if dm > 0:
+                return dm
+        except (TypeError, ValueError):
+            pass
+
+    return None
+
+
 def get_first_response_target_minutes(
     severity: Optional[str],
     sla_config: Any = None,
@@ -376,7 +423,7 @@ def get_first_response_target_minutes(
     """
     sev = (severity or "").strip().lower()
     if isinstance(sla_config, EffectiveSLAPolicy):
-        if sla_config.configured and isinstance(sla_config.targets, dict):
+        if not sla_config.explicitly_disabled and isinstance(sla_config.targets, dict):
             mins = _target_to_minutes(
                 sla_config.targets.get(sev),
                 "response_value",
@@ -426,7 +473,7 @@ def get_resolution_target_minutes(
     """Resolve SLA resolution target minutes from org settings or default SLA policies."""
     sev = (severity or "").strip().lower()
     if isinstance(sla_config, EffectiveSLAPolicy):
-        if sla_config.configured and isinstance(sla_config.targets, dict):
+        if not sla_config.explicitly_disabled and isinstance(sla_config.targets, dict):
             mins = _target_to_minutes(
                 sla_config.targets.get(sev),
                 "resolution_value",
@@ -1023,6 +1070,39 @@ def compute_ticket_sla_details(
     if elapsed_pct is None and resolution_target_minutes and resolution_target_minutes > 0 and resolution_elapsed_seconds is not None:
         elapsed_pct = round(min(999.9, (resolution_elapsed_seconds / (resolution_target_minutes * 60)) * 100.0), 1)
 
+    ack_target_minutes = get_acknowledgment_target_minutes(
+        severity,
+        sla_config=policy,
+    )
+    if ack_target_minutes is None:
+        from backend.app.core.config import settings
+        cfg_default = getattr(settings, "TICKET_ACK_DEFAULT_MINUTES", None)
+        if cfg_default is not None:
+            try:
+                if int(cfg_default) > 0:
+                    ack_target_minutes = int(cfg_default)
+            except (TypeError, ValueError):
+                pass
+    ack_info = compute_ticket_ack_info(
+        ticket,
+        limit_minutes=ack_target_minutes,
+        sla_config=policy,
+        now=now_utc,
+    )
+    raw_ack_status = (getattr(ticket, "ack_status", None) or "accepted").strip().lower()
+    if ack_target_minutes is None and raw_ack_status == "pending":
+        ack_sla_state = "unconfigured"
+    elif raw_ack_status == "declined":
+        ack_sla_state = "declined"
+    elif raw_ack_status == "accepted":
+        ack_sla_state = "accepted" if ack_target_minutes is not None else "unconfigured"
+    elif ack_info.is_overdue:
+        ack_sla_state = "overdue"
+    else:
+        ack_sla_state = "pending"
+    ack_at_dt = _as_utc(getattr(ticket, "ack_at", None))
+    work_started_dt = _as_utc(getattr(ticket, "work_started_at", None))
+
     return {
         "policy_configured": policy.configured,
         "state": state,
@@ -1067,6 +1147,12 @@ def compute_ticket_sla_details(
         "timezone": policy.timezone_name,
         "working_schedule": policy.working_schedule,
         "pause_on_hold": policy.pause_on_hold,
+        "ack_target_minutes": ack_info.limit_minutes,
+        "ack_sla_configured": ack_info.limit_minutes is not None,
+        "ack_sla_state": ack_sla_state,
+        "ack_status": raw_ack_status,
+        "ack_at": ack_at_dt,
+        "work_started_at": work_started_dt,
     }
 
 
@@ -1104,7 +1190,7 @@ def compute_ticket_ack_info(
         if default_minutes is None:
             from backend.app.core.config import settings
             default_minutes = getattr(settings, "TICKET_ACK_DEFAULT_MINUTES", None)
-        eff_limit = get_first_response_target_minutes(
+        eff_limit = get_acknowledgment_target_minutes(
             getattr(ticket, "severity", None),
             sla_config=sla_config,
             default_minutes=default_minutes,

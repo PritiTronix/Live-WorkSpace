@@ -151,6 +151,7 @@ export function resolveAckSubmissionFailure({
   error,
   serverItems,
   submittedTicketId,
+  submittedAssignmentKey = null,
   currentOrgId = null,
 }) {
   const nextQueue = reconcilePendingAcksFromServer({
@@ -158,9 +159,12 @@ export function resolveAckSubmissionFailure({
     currentOrgId,
   });
 
-  const stillPending = nextQueue.some(
-    (item) => (item.ticket_id || item.id) === submittedTicketId
-  );
+  const stillPending = nextQueue.some((item) => {
+    if (submittedAssignmentKey && item.assignment_key) {
+      return item.assignment_key === submittedAssignmentKey;
+    }
+    return (item.ticket_id || item.id) === submittedTicketId;
+  });
 
   if (!stillPending && Array.isArray(serverItems)) {
     return {
@@ -235,6 +239,43 @@ export function isMandatoryAckEventRelevant({
   }
 
   return false;
+}
+
+export const DECLINE_REASON_MIN_LENGTH = 3;
+export const DECLINE_REASON_MAX_LENGTH = 300;
+
+/**
+ * Validate trimmed decline reason length (3..300 characters) shared across
+ * MandatoryTicketAckModal and TicketDetailsPage inline decline forms.
+ */
+export function validateDeclineReason(reason) {
+  const trimmed = String(reason ?? '').trim();
+  const length = trimmed.length;
+  if (length === 0) {
+    return {
+      valid: false,
+      trimmed,
+      length,
+      error: 'Please provide a reason for declining this assignment.',
+    };
+  }
+  if (length < DECLINE_REASON_MIN_LENGTH) {
+    return {
+      valid: false,
+      trimmed,
+      length,
+      error: `Decline reason must be at least ${DECLINE_REASON_MIN_LENGTH} characters.`,
+    };
+  }
+  if (length > DECLINE_REASON_MAX_LENGTH) {
+    return {
+      valid: false,
+      trimmed,
+      length,
+      error: `Decline reason cannot exceed ${DECLINE_REASON_MAX_LENGTH} characters.`,
+    };
+  }
+  return { valid: true, trimmed, length, error: null };
 }
 
 /**

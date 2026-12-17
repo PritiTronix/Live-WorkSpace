@@ -463,10 +463,24 @@ async def test_pause_resume_extends_deadline_and_mutations_never_reset_sla(sla_e
     assert r_assign.status_code == 200
     assert _parse_dt(r_assign.json()["deadline"]) == orig_deadline
 
-    # Acknowledge ticket so lifecycle transitions work
+    # Acknowledge ticket (does NOT satisfy first response or start work), start work, then respond publicly
     r_ack = await client.post(f"/api/v1/tickets/{tid}/accept", headers=hdr_member)
     assert r_ack.status_code == 200
-    assert r_ack.json()["sla_summary"]["first_response_at"] is not None
+    assert r_ack.json()["status"] == "open"
+    assert r_ack.json()["first_response_at"] is None
+    r_start = await client.post(f"/api/v1/tickets/{tid}/start-work", headers=hdr_member)
+    assert r_start.status_code == 200
+    assert r_start.json()["status"] == "in_progress"
+    assert r_start.json()["work_started_at"] is not None
+    assert r_start.json()["first_response_at"] is None
+    r_resp = await client.post(
+        f"/api/v1/tickets/{tid}/comments",
+        headers=hdr_member,
+        json={"content": "Investigating incident now; sharing initial triage findings."},
+    )
+    assert r_resp.status_code == 201
+    r_chk = await client.get(f"/api/v1/tickets/{tid}", headers=hdr_member)
+    assert r_chk.json()["sla_summary"]["first_response_at"] is not None
 
     # Place on hold and simulate 20 minutes of hold time in TicketActivity
     r_hold = await client.post(
@@ -1158,10 +1172,25 @@ async def test_project_sla_policies_persistent_lifecycle_and_snapshot_preservati
     assert t2["sla_summary"]["warning_consumed_pct"] == 80
     assert t2["sla_summary"]["urgent_consumed_pct"] == 95
 
-    # 6. Persistent accept -> hold -> resume -> close -> reopen -> deadline change lifecycle on t2
+    # 6. Persistent accept -> start-work -> first response -> hold -> resume -> close -> reopen lifecycle on t2
     r_acc = await client.post(f"/api/v1/tickets/{t2['id']}/accept", headers=sla_env["hdr_member"])
     assert r_acc.status_code == 200
-    assert r_acc.json()["first_response_at"] is not None
+    assert r_acc.json()["status"] == "open"
+    assert r_acc.json()["first_response_at"] is None
+
+    r_sw = await client.post(f"/api/v1/tickets/{t2['id']}/start-work", headers=sla_env["hdr_member"])
+    assert r_sw.status_code == 200
+    assert r_sw.json()["status"] == "in_progress"
+    assert r_sw.json()["work_started_at"] is not None
+
+    r_fr = await client.post(
+        f"/api/v1/tickets/{t2['id']}/comments",
+        headers=sla_env["hdr_member"],
+        json={"content": "Public responder triage message."},
+    )
+    assert r_fr.status_code == 201
+    r_t2_after_fr = await client.get(f"/api/v1/tickets/{t2['id']}", headers=sla_env["hdr_member"])
+    assert r_t2_after_fr.json()["first_response_at"] is not None
 
     r_hold = await client.post(f"/api/v1/tickets/{t2['id']}/hold", headers=sla_env["hdr_member"], json={"reason": "Pause"})
     assert r_hold.status_code == 200

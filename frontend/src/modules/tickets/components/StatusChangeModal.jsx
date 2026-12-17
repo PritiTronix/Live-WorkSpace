@@ -158,7 +158,12 @@ export const StatusChangeModal = ({
       const version = ticket.version;
 
       if (selectedTransition.action === 'accept') {
-        updated = await ticketsService.acceptTicket(ticket.id, { version });
+        updated = await ticketsService.acceptTicket(ticket.id, {
+          version,
+          assignment_key: ticket.assignment_key,
+        });
+      } else if (selectedTransition.action === 'start_work') {
+        updated = await ticketsService.startWork(ticket.id, { version });
       } else if (selectedTransition.action === 'resume') {
         updated = await ticketsService.resumeTicket(ticket.id, { version });
       } else if (selectedTransition.action === 'hold') {
@@ -173,6 +178,7 @@ export const StatusChangeModal = ({
         updated = await ticketsService.declineTicket(ticket.id, {
           reason: trimmedReason,
           version,
+          assignment_key: ticket.assignment_key,
         });
       } else if (selectedTransition.action === 'pass') {
         updated = await ticketsService.passTicket(ticket.id, {
@@ -503,6 +509,26 @@ export const StatusChangeModal = ({
             )}
 
             {/* Governance / SLA Impact Notice */}
+            {selectedTransition?.action === 'accept' && (
+              <div className="p-space-sm rounded-lg bg-status-resolved/10 flex items-start gap-2">
+                <span className="material-symbols-outlined text-base text-status-resolved mt-0.5 shrink-0">
+                  verified_user
+                </span>
+                <p className="font-body-sm text-body-sm text-text-secondary leading-snug">
+                  Acknowledging records receipt and stops the assignment acknowledgment clock without changing ticket status or satisfying First-Response SLA.
+                </p>
+              </div>
+            )}
+            {selectedTransition?.action === 'start_work' && (
+              <div className="p-space-sm rounded-lg bg-status-wip/10 flex items-start gap-2">
+                <span className="material-symbols-outlined text-base text-status-wip mt-0.5 shrink-0">
+                  play_circle
+                </span>
+                <p className="font-body-sm text-body-sm text-text-secondary leading-snug">
+                  Starting work moves this ticket to In Progress and records your work-start timestamp independently of First-Response SLA.
+                </p>
+              </div>
+            )}
             {selectedTransition?.action === 'hold' && (
               <div className="p-space-sm rounded-lg bg-status-on-hold/10 flex items-start gap-2">
                 <span className="material-symbols-outlined text-base text-status-on-hold mt-0.5 shrink-0">

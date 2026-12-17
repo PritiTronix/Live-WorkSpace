@@ -180,7 +180,7 @@ async def test_env():
     await engine.dispose()
 
 
-async def _create_test_ticket(session_factory, project_id, reporter_id, assignee_id=None, status="open", title="Test Ticket", version=0):
+async def _create_test_ticket(session_factory, project_id, reporter_id, assignee_id=None, status="open", title="Test Ticket", version=0, ack_status="accepted"):
     ticket_id = f"tkt_{uuid.uuid4().hex[:8]}"
     now = _utc_now()
     async with session_factory() as session:
@@ -191,6 +191,7 @@ async def _create_test_ticket(session_factory, project_id, reporter_id, assignee
             description="Test ticket description",
             severity="major",
             status=status,
+            ack_status=ack_status,
             project_id=project_id,
             reporter_id=reporter_id,
             assignee_id=assignee_id,
@@ -215,8 +216,8 @@ async def test_accept_ticket_flow(test_env):
     tokens = test_env["tokens"]
     sf = test_env["session_factory"]
 
-    # Ticket 1: assigned to member1, in open status
-    tkt1 = await _create_test_ticket(sf, test_env["proj1_id"], test_env["u_owner_id"], assignee_id=test_env["u_member1_id"], status="open")
+    # Ticket 1: pending assignment to member1 in open status
+    tkt1 = await _create_test_ticket(sf, test_env["proj1_id"], test_env["u_owner_id"], assignee_id=test_env["u_member1_id"], status="open", ack_status="pending")
 
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
@@ -228,23 +229,40 @@ async def test_accept_ticket_flow(test_env):
         assert r_forbidden.status_code == 403
         assert r_forbidden.json()["error"]["code"] == "not_assignee"
 
-        # Assignee (member1) accepts -> 200, status becomes in_progress
+        # Start Work blocked before acknowledgment -> 409
+        r_sw_blocked = await client.post(
+            f"/api/v1/tickets/{tkt1}/start-work",
+            headers={"Authorization": f"Bearer {tokens['member1']}"}
+        )
+        assert r_sw_blocked.status_code == 409
+
+        # Assignee (member1) acknowledges -> 200, ack_status becomes accepted, status remains open
         r_accept = await client.post(
             f"/api/v1/tickets/{tkt1}/accept",
             headers={"Authorization": f"Bearer {tokens['member1']}"}
         )
         assert r_accept.status_code == 200
-        assert r_accept.json()["status"] == "in_progress"
+        assert r_accept.json()["status"] == "open"
+        assert r_accept.json()["ack_status"] == "accepted"
 
-        # Accepting again (now in_progress) -> 409
+        # Accepting again -> 409
         r_again = await client.post(
             f"/api/v1/tickets/{tkt1}/accept",
             headers={"Authorization": f"Bearer {tokens['member1']}"}
         )
         assert r_again.status_code == 409
-        assert r_again.json()["error"]["code"] == "invalid_transition"
+        assert r_again.json()["error"]["code"] == "already_accepted"
 
-    # Ticket 2: unassigned open ticket -> member2 claims it
+        # Assignee explicitly starts work -> 200, status becomes in_progress
+        r_start = await client.post(
+            f"/api/v1/tickets/{tkt1}/start-work",
+            headers={"Authorization": f"Bearer {tokens['member1']}"}
+        )
+        assert r_start.status_code == 200
+        assert r_start.json()["status"] == "in_progress"
+        assert r_start.json()["work_started_at"] is not None
+
+    # Ticket 2: unassigned open ticket -> member2 claims it via /accept (preserves open), then starts work
     tkt2 = await _create_test_ticket(sf, test_env["proj1_id"], test_env["u_owner_id"], assignee_id=None, status="open")
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
         r_claim = await client.post(
@@ -252,8 +270,16 @@ async def test_accept_ticket_flow(test_env):
             headers={"Authorization": f"Bearer {tokens['member2']}"}
         )
         assert r_claim.status_code == 200
-        assert r_claim.json()["status"] == "in_progress"
+        assert r_claim.json()["status"] == "open"
+        assert r_claim.json()["ack_status"] == "accepted"
         assert r_claim.json()["assignee_id"] == test_env["u_member2_id"]
+
+        r_claim_start = await client.post(
+            f"/api/v1/tickets/{tkt2}/start-work",
+            headers={"Authorization": f"Bearer {tokens['member2']}"}
+        )
+        assert r_claim_start.status_code == 200
+        assert r_claim_start.json()["status"] == "in_progress"
 
 
 @pytest.mark.anyio
@@ -353,22 +379,37 @@ async def test_resume_and_hold_flow(test_env):
     tokens = test_env["tokens"]
     sf = test_env["session_factory"]
 
-    # Ticket passed to member2
-    tkt = await _create_test_ticket(sf, test_env["proj1_id"], test_env["u_owner_id"], assignee_id=test_env["u_member2_id"], status="passed")
+    # Ticket passed to member2 with pending ack
+    tkt = await _create_test_ticket(sf, test_env["proj1_id"], test_env["u_owner_id"], assignee_id=test_env["u_member2_id"], status="passed", ack_status="pending")
 
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-        # Non-recipient (member1 or owner) tries to resume -> 403
-        r_non_recip = await client.post(
+        # /resume on passed is blocked -> 409 (passed must use /accept + /start-work)
+        r_resume_passed = await client.post(
             f"/api/v1/tickets/{tkt}/resume",
+            headers={"Authorization": f"Bearer {tokens['member2']}"}
+        )
+        assert r_resume_passed.status_code == 409
+
+        # Non-recipient (member1) tries to acknowledge or start work -> 403
+        r_non_recip = await client.post(
+            f"/api/v1/tickets/{tkt}/accept",
             headers={"Authorization": f"Bearer {tokens['member1']}"}
         )
         assert r_non_recip.status_code == 403
-        assert r_non_recip.json()["error"]["code"] == "not_assignee"
 
-        # Recipient (member2) resumes -> 200, status becomes in_progress
+        # Recipient (member2) acknowledges -> status stays passed
+        r_ack_pass = await client.post(
+            f"/api/v1/tickets/{tkt}/accept",
+            headers={"Authorization": f"Bearer {tokens['member2']}"}
+        )
+        assert r_ack_pass.status_code == 200
+        assert r_ack_pass.json()["status"] == "passed"
+        assert r_ack_pass.json()["ack_status"] == "accepted"
+
+        # Recipient (member2) explicitly starts work -> 200, status becomes in_progress
         r_res = await client.post(
-            f"/api/v1/tickets/{tkt}/resume",
+            f"/api/v1/tickets/{tkt}/start-work",
             headers={"Authorization": f"Bearer {tokens['member2']}"}
         )
         assert r_res.status_code == 200

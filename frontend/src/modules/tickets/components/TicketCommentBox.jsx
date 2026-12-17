@@ -12,6 +12,7 @@ const formatBytes = (bytes, decimals = 1) => {
 
 export const TicketCommentBox = ({ ticketId, onCommentAdded }) => {
   const [content, setContent] = useState('');
+  const [isInternal, setIsInternal] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [isDragging, setIsDragging] = useState(false);
   const [pendingFiles, setPendingFiles] = useState([]);
@@ -196,11 +197,13 @@ export const TicketCommentBox = ({ ticketId, onCommentAdded }) => {
       setSubmitting(true);
       const payload = {
         content: trimmedContent || undefined,
+        is_internal: isInternal,
         attachment_ids: successfulAttachmentIds.length > 0 ? successfulAttachmentIds : undefined,
       };
 
       await ticketsService.addComment(ticketId, payload);
       setContent('');
+      setIsInternal(false);
       setPendingFiles([]);
       if (typeof onCommentAdded === 'function') {
         onCommentAdded();
@@ -401,6 +404,19 @@ export const TicketCommentBox = ({ ticketId, onCommentAdded }) => {
             <span className="hidden sm:inline-block text-xs text-text-muted">
               (Drag &amp; drop or paste images supported)
             </span>
+            <label
+              className="ml-1 inline-flex items-center gap-1.5 text-xs text-text-secondary hover:text-text-primary cursor-pointer select-none"
+              title="Internal notes do not satisfy the First-Response SLA target."
+            >
+              <input
+                type="checkbox"
+                data-testid="ticket-comment-internal-checkbox"
+                checked={isInternal}
+                onChange={(e) => setIsInternal(e.target.checked)}
+                className="rounded border-border-subtle text-primary focus:ring-primary/40"
+              />
+              <span>Internal note</span>
+            </label>
           </div>
 
           <button

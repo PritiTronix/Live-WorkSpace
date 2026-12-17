@@ -22,6 +22,7 @@ import {
   isMandatoryAckEventRelevant,
   reconcilePendingAcksFromServer,
   resolveAckSubmissionFailure,
+  validateDeclineReason,
 } from '../utils/mandatoryAckQueue';
 
 const MandatoryActionContext = createContext(null);
@@ -51,6 +52,7 @@ export const MandatoryActionProvider = ({ children }) => {
   const [serverClockOffsetMs, setServerClockOffsetMs] = useState(0);
   const [isRevalidating, setIsRevalidating] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [submittingAction, setSubmittingAction] = useState(null); // 'accept' | 'decline' | null
   const [submitError, setSubmitError] = useState(null);
   const [wsConnected, setWsConnected] = useState(false);
   const [isLogoutModalOpen, setIsLogoutModalOpen] = useState(false);
@@ -430,12 +432,14 @@ export const MandatoryActionProvider = ({ children }) => {
 
     submittingRef.current = true;
     setIsSubmitting(true);
+    setSubmittingAction('accept');
     setSubmitError(null);
 
     const requestSessionKey = sessionKey;
     const requestOrgId = orgId;
     const targetTicketId = activeItem.ticket_id || activeItem.id;
     const targetTicketNumber = activeItem.ticket_number;
+    const targetAssignmentKey = activeItem.assignment_key || null;
 
     try {
       const updatedTicket = await ticketsService.acceptTicket(targetTicketId, {
@@ -486,6 +490,7 @@ export const MandatoryActionProvider = ({ children }) => {
         error: err,
         serverItems: freshItems,
         submittedTicketId: targetTicketId,
+        submittedAssignmentKey: targetAssignmentKey,
         currentOrgId: requestOrgId,
       });
 
@@ -510,6 +515,7 @@ export const MandatoryActionProvider = ({ children }) => {
     } finally {
       submittingRef.current = false;
       setIsSubmitting(false);
+      setSubmittingAction(null);
     }
   }, [
     activeItem,
@@ -521,6 +527,115 @@ export const MandatoryActionProvider = ({ children }) => {
     postCrossTabRevalidate,
     toast,
   ]);
+
+  const declineActiveItem = useCallback(
+    async (rawReason) => {
+      if (!activeItem || submittingRef.current || isSubmitting) return;
+
+      const check = validateDeclineReason(rawReason);
+      if (!check.valid) {
+        setSubmitError(check.error);
+        return;
+      }
+
+      submittingRef.current = true;
+      setIsSubmitting(true);
+      setSubmittingAction('decline');
+      setSubmitError(null);
+
+      const requestSessionKey = sessionKey;
+      const requestOrgId = orgId;
+      const targetTicketId = activeItem.ticket_id || activeItem.id;
+      const targetTicketNumber = activeItem.ticket_number;
+      const targetAssignmentKey = activeItem.assignment_key || null;
+
+      try {
+        const updatedTicket = await ticketsService.declineTicket(targetTicketId, {
+          reason: check.trimmed,
+          version: activeItem.version,
+          assignment_key: activeItem.assignment_key,
+        });
+
+        if (activeSessionKeyRef.current !== requestSessionKey) {
+          return;
+        }
+
+        const fresh = await fetchPendingAcknowledgments({ silent: true, force: true });
+        if (activeSessionKeyRef.current !== requestSessionKey) {
+          return;
+        }
+        if (fresh === null) {
+          const filtered = queueRef.current.filter(
+            (item) => (item.ticket_id || item.id) !== targetTicketId
+          );
+          applyQueueIfChanged(filtered);
+        }
+
+        postCrossTabRevalidate(targetTicketId);
+        if (typeof window !== 'undefined') {
+          window.dispatchEvent(new CustomEvent('ticket-updated', { detail: updatedTicket }));
+          window.dispatchEvent(new CustomEvent('notifications-updated'));
+        }
+        toast.info(`Declined ticket ${targetTicketNumber || ''} — flagged for reassignment`.trim());
+      } catch (err) {
+        if (activeSessionKeyRef.current !== requestSessionKey) {
+          return;
+        }
+
+        let freshItems = null;
+        try {
+          const res = await ticketsService.getPendingAcknowledgments();
+          if (activeSessionKeyRef.current !== requestSessionKey) {
+            return;
+          }
+          freshItems = Array.isArray(res?.items) ? res.items : [];
+        } catch {
+          freshItems = null;
+        }
+
+        const resolution = resolveAckSubmissionFailure({
+          error: err,
+          serverItems: freshItems,
+          submittedTicketId: targetTicketId,
+          submittedAssignmentKey: targetAssignmentKey,
+          currentOrgId: requestOrgId,
+        });
+
+        if (freshItems !== null) {
+          applyQueueIfChanged(resolution.queue);
+          setLoadStatus('ready');
+          setLoadError(null);
+        }
+
+        if (resolution.resolvedAsInvalidated) {
+          setSubmitError(null);
+          postCrossTabRevalidate(targetTicketId);
+          if (typeof window !== 'undefined') {
+            window.dispatchEvent(new CustomEvent('notifications-updated'));
+          }
+          toast.info(
+            `Ticket ${targetTicketNumber || ''} assignment was updated elsewhere.`.trim()
+          );
+        } else {
+          setSubmitError(resolution.errorMessage);
+        }
+      } finally {
+        submittingRef.current = false;
+        setIsSubmitting(false);
+        setSubmittingAction(null);
+      }
+    },
+    [
+      activeItem,
+      isSubmitting,
+      sessionKey,
+      orgId,
+      fetchPendingAcknowledgments,
+      applyQueueIfChanged,
+      postCrossTabRevalidate,
+      toast,
+    ]
+  );
 
   const handleRequestLogout = useCallback((triggerRef) => {
     setLogoutTriggerRef(triggerRef || null);
@@ -539,10 +654,12 @@ export const MandatoryActionProvider = ({ children }) => {
       isLoading: isLoadingInitial,
       isRevalidating,
       isSubmitting,
+      submittingAction,
       submitError,
       wsConnected,
       refreshPendingActions: () => fetchPendingAcknowledgments({ silent: false, force: true }),
       acknowledgeActiveItem,
+      declineActiveItem,
     }),
     [
       queue,
@@ -552,10 +669,12 @@ export const MandatoryActionProvider = ({ children }) => {
       isLoadingInitial,
       isRevalidating,
       isSubmitting,
+      submittingAction,
       submitError,
       wsConnected,
       fetchPendingAcknowledgments,
       acknowledgeActiveItem,
+      declineActiveItem,
     ]
   );
 
@@ -570,10 +689,12 @@ export const MandatoryActionProvider = ({ children }) => {
         loadError={loadError}
         serverClockOffsetMs={serverClockOffsetMs}
         isSubmitting={isSubmitting}
+        submittingAction={submittingAction}
         isRevalidating={isRevalidating}
         submitError={submitError}
         isLogoutModalOpen={isLogoutModalOpen}
         onAcknowledge={acknowledgeActiveItem}
+        onDecline={declineActiveItem}
         onRevalidate={() => fetchPendingAcknowledgments({ silent: false, force: true })}
         onRequestLogout={handleRequestLogout}
       />

@@ -137,6 +137,12 @@ export function canUserGovernTicket(currentUser, ticket) {
     return true;
   }
 
+  const ackStatus = String(ticket.ack_status || '').toLowerCase();
+  const isDeclined = Boolean(ticket.awaiting_reassignment || ackStatus === 'declined');
+  if (isDeclined && hasManagerOrLeadScope(currentUser, ticket)) {
+    return true;
+  }
+
   const currentUserId = currentUser.id || currentUser.sub;
   if (!currentUserId || ticket.reporter_id !== currentUserId) {
     return false;
@@ -342,14 +348,45 @@ export function getValidStatusTransitions(
   const transitions = [];
 
   if (currentStatus === 'open') {
-    if (ackStatus !== 'declined' && (isUnassigned || isAssignee)) {
+    if (ackStatus === 'pending' && isAssignee) {
+      transitions.push({
+        key: 'acknowledge',
+        action: 'accept',
+        targetStatus: 'open',
+        label: 'Acknowledge Assignment',
+        actionLabel: 'Acknowledge Assignment',
+        subtitle: 'Confirm receipt while preserving Open status',
+        dotClass: 'bg-status-resolved',
+        badgeTextClass: 'text-status-resolved',
+        selectedBgClass: 'bg-status-resolved/10',
+        buttonClass: 'bg-status-resolved hover:opacity-95 text-on-primary',
+        icon: 'check_circle',
+        requiresReason: false,
+      });
+      transitions.push({
+        key: 'decline',
+        action: 'decline',
+        targetStatus: 'open',
+        label: 'Decline Assignment',
+        actionLabel: 'Decline Assignment',
+        subtitle: 'Return ticket for reassignment',
+        dotClass: 'bg-severity-blocker',
+        badgeTextClass: 'text-severity-blocker',
+        selectedBgClass: 'bg-severity-blocker/10',
+        buttonClass: 'bg-severity-blocker hover:opacity-95 text-on-error',
+        icon: 'cancel',
+        requiresReason: true,
+        minReasonLen: 3,
+        maxReasonLen: 300,
+      });
+    } else if (ackStatus !== 'declined' && (isUnassigned || (isAssignee && ackStatus === 'accepted'))) {
       transitions.push({
         key: 'wip',
-        action: 'accept',
+        action: 'start_work',
         targetStatus: 'wip',
         label: 'Work in Progress',
-        actionLabel: 'Accept & Start Work',
-        subtitle: isUnassigned ? 'Claim & start active work' : 'Accept & begin resolution',
+        actionLabel: 'Start Work',
+        subtitle: isUnassigned ? 'Claim & start active work' : 'Start active work on acknowledged ticket',
         dotClass: 'bg-status-wip',
         badgeTextClass: 'text-status-wip',
         selectedBgClass: 'bg-status-wip/10',
@@ -365,8 +402,8 @@ export function getValidStatusTransitions(
         action: 'accept',
         targetStatus: 'wip',
         label: 'Acknowledge Assignment',
-        actionLabel: 'Acknowledge Ticket',
-        subtitle: 'Confirm receipt & first response',
+        actionLabel: 'Acknowledge Assignment',
+        subtitle: 'Confirm receipt without altering status',
         dotClass: 'bg-status-resolved',
         badgeTextClass: 'text-status-resolved',
         selectedBgClass: 'bg-status-resolved/10',
@@ -374,7 +411,23 @@ export function getValidStatusTransitions(
         icon: 'check_circle',
         requiresReason: false,
       });
-    } else {
+      transitions.push({
+        key: 'decline',
+        action: 'decline',
+        targetStatus: 'open',
+        label: 'Decline Assignment',
+        actionLabel: 'Decline Assignment',
+        subtitle: 'Return ticket for reassignment',
+        dotClass: 'bg-severity-blocker',
+        badgeTextClass: 'text-severity-blocker',
+        selectedBgClass: 'bg-severity-blocker/10',
+        buttonClass: 'bg-severity-blocker hover:opacity-95 text-on-error',
+        icon: 'cancel',
+        requiresReason: true,
+        minReasonLen: 3,
+        maxReasonLen: 300,
+      });
+    } else if (ackStatus !== 'declined') {
       if (isAssignee) {
         transitions.push({
           key: 'on_hold',
@@ -429,30 +482,28 @@ export function getValidStatusTransitions(
       }
     }
   } else if (currentStatus === 'passed') {
-    if (recipientFlag && ackStatus !== 'declined') {
+    if (ackStatus === 'pending' && isAssignee) {
       transitions.push({
-        key: 'wip',
+        key: 'acknowledge',
         action: 'accept',
-        targetStatus: 'wip',
-        label: 'Work in Progress',
-        actionLabel: 'Accept Handover',
-        subtitle: 'Accept handover & start work',
-        dotClass: 'bg-status-wip',
-        badgeTextClass: 'text-status-wip',
-        selectedBgClass: 'bg-status-wip/10',
-        buttonClass: 'bg-btn-primary hover:bg-primary-hover text-on-primary',
+        targetStatus: 'passed',
+        label: 'Acknowledge Handover',
+        actionLabel: 'Acknowledge Assignment',
+        subtitle: 'Confirm receipt while preserving Passed status',
+        dotClass: 'bg-status-resolved',
+        badgeTextClass: 'text-status-resolved',
+        selectedBgClass: 'bg-status-resolved/10',
+        buttonClass: 'bg-status-resolved hover:opacity-95 text-on-primary',
         icon: 'check_circle',
         requiresReason: false,
       });
-    }
-    if (ackStatus === 'pending' && isAssignee && ackStatus !== 'declined') {
       transitions.push({
         key: 'decline',
         action: 'decline',
-        targetStatus: 'open',
+        targetStatus: 'passed',
         label: 'Decline Handover',
-        actionLabel: 'Decline Handover',
-        subtitle: 'Return ticket to assigner',
+        actionLabel: 'Decline Assignment',
+        subtitle: 'Unassign & flag for reassignment',
         dotClass: 'bg-severity-blocker',
         badgeTextClass: 'text-severity-blocker',
         selectedBgClass: 'bg-severity-blocker/10',
@@ -461,6 +512,21 @@ export function getValidStatusTransitions(
         requiresReason: true,
         minReasonLen: 3,
         maxReasonLen: 300,
+      });
+    } else if (recipientFlag && ackStatus === 'accepted') {
+      transitions.push({
+        key: 'wip',
+        action: 'start_work',
+        targetStatus: 'wip',
+        label: 'Work in Progress',
+        actionLabel: 'Start Work',
+        subtitle: 'Begin active work on acknowledged handover',
+        dotClass: 'bg-status-wip',
+        badgeTextClass: 'text-status-wip',
+        selectedBgClass: 'bg-status-wip/10',
+        buttonClass: 'bg-btn-primary hover:bg-primary-hover text-on-primary',
+        icon: 'play_circle',
+        requiresReason: false,
       });
     }
     if (canVerifyOrClose && isVerifyCloseEligible && closeEnabled && !(ackStatus === 'pending' && isAssignee)) {
@@ -487,7 +553,7 @@ export function getValidStatusTransitions(
         action: 'accept',
         targetStatus: 'on_hold',
         label: 'Acknowledge Assignment',
-        actionLabel: 'Acknowledge Ticket',
+        actionLabel: 'Acknowledge Assignment',
         subtitle: 'Confirm receipt before resuming',
         dotClass: 'bg-status-resolved',
         badgeTextClass: 'text-status-resolved',
@@ -496,7 +562,23 @@ export function getValidStatusTransitions(
         icon: 'check_circle',
         requiresReason: false,
       });
-    } else if (isAssignee) {
+      transitions.push({
+        key: 'decline',
+        action: 'decline',
+        targetStatus: 'on_hold',
+        label: 'Decline Assignment',
+        actionLabel: 'Decline Assignment',
+        subtitle: 'Return ticket for reassignment',
+        dotClass: 'bg-severity-blocker',
+        badgeTextClass: 'text-severity-blocker',
+        selectedBgClass: 'bg-severity-blocker/10',
+        buttonClass: 'bg-severity-blocker hover:opacity-95 text-on-error',
+        icon: 'cancel',
+        requiresReason: true,
+        minReasonLen: 3,
+        maxReasonLen: 300,
+      });
+    } else if (isAssignee && ackStatus !== 'declined') {
       transitions.push({
         key: 'wip',
         action: 'resume',

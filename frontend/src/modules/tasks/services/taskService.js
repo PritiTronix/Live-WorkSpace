@@ -14,16 +14,42 @@ import { subscribeToManagedWebSocket } from '../../../utils/wsConnectionManager'
 const BASE = '/tasks';
 const inFlightTaskGets = new Map();
 
+function getTaskRequestScopeKey() {
+  try {
+    const user = authService?.getCurrentUserSync?.();
+    if (!user) return 'anon';
+    const userId = user.id || 'unknown';
+    const orgId = user.organization_id || user.active_organization_id || user.workspace_id || 'no-org';
+    return `${userId}:${orgId}`;
+  } catch {
+    return 'anon';
+  }
+}
+
+export function clearInFlightTaskGets() {
+  inFlightTaskGets.clear();
+}
+
+if (typeof window !== 'undefined') {
+  const handleTaskScopeReset = () => clearInFlightTaskGets();
+  window.addEventListener('auth-session-expired', handleTaskScopeReset);
+  window.addEventListener('workspace-access-revoked', handleTaskScopeReset);
+  window.addEventListener('auth-user-updated', handleTaskScopeReset);
+}
+
 function coalesceTaskGet(key, fn) {
-  if (inFlightTaskGets.has(key)) {
-    return inFlightTaskGets.get(key);
+  const scopedKey = `${getTaskRequestScopeKey()}|${key}`;
+  if (inFlightTaskGets.has(scopedKey)) {
+    return inFlightTaskGets.get(scopedKey);
   }
   const promise = Promise.resolve()
     .then(fn)
     .finally(() => {
-      inFlightTaskGets.delete(key);
+      if (inFlightTaskGets.get(scopedKey) === promise) {
+        inFlightTaskGets.delete(scopedKey);
+      }
     });
-  inFlightTaskGets.set(key, promise);
+  inFlightTaskGets.set(scopedKey, promise);
   return promise;
 }
 
