@@ -204,7 +204,8 @@ async def get_project_member_role(
     """Return user's persisted lowercase role within `project`, cached per-request on `db.info`."""
     if not project or not user:
         return None
-    cache = db.info.setdefault("_project_member_role_cache", {}) if hasattr(db, "info") else None
+    raw_info = getattr(db, "info", None)
+    cache = raw_info.setdefault("_project_member_role_cache", {}) if isinstance(raw_info, dict) else None
     cache_key = (project.id, user.id)
     if cache is not None and cache_key in cache:
         return cache[cache_key]

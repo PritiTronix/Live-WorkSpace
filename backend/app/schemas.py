@@ -188,7 +188,12 @@ class UserRead(UserBase):
                     if hasattr(m, "__table__") and getattr(m, "__tablename__", None) == "memberships":
                         if (getattr(m, "status", "") or "").strip().lower() != "active":
                             continue
-                        org = getattr(m, "__dict__", {}).get("organization") or getattr(m, "organization", None)
+                        org = getattr(m, "__dict__", {}).get("organization")
+                        if org is None:
+                            try:
+                                org = getattr(m, "organization", None)
+                            except Exception:
+                                org = None
                         converted.append(
                             UserMembershipRead(
                                 id=getattr(m, "organization_id", getattr(m, "id", "")),
