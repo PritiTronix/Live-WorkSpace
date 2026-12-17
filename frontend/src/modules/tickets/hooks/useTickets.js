@@ -18,6 +18,8 @@ export const useTickets = ({
   initialTaskId = 'all',
   initialAck = 'all',
   autoConnectWs = true,
+  skipListFetch = false,
+  onTicketEvent = null,
 } = {}) => {
   const [search, setSearch] = useState(initialSearch);
   const [severityFilter, setSeverityFilter] = useState(initialSeverity);
@@ -28,21 +30,25 @@ export const useTickets = ({
 
   const [tickets, setTickets] = useState([]);
   const [stats, setStats] = useState(null);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(!skipListFetch);
   const [error, setError] = useState(null);
   const [isRetrying, setIsRetrying] = useState(false);
   const [isWsConnected, setIsWsConnected] = useState(false);
   const [actionError, setActionError] = useState(null);
 
   const wsCleanupRef = useRef(null);
+  const onTicketEventRef = useRef(onTicketEvent);
+  onTicketEventRef.current = onTicketEvent;
 
   // Unified fetch function
   const fetchTicketsData = useCallback(async (isRetry = false) => {
     try {
-      if (isRetry) {
-        setIsRetrying(true);
-      } else {
-        setLoading(true);
+      if (!skipListFetch) {
+        if (isRetry) {
+          setIsRetrying(true);
+        } else {
+          setLoading(true);
+        }
       }
       setError(null);
 
@@ -59,15 +65,21 @@ export const useTickets = ({
           console.warn('Failed to load ticket stats:', err);
           return null;
         }),
-        ticketsService.getTickets(params),
+        skipListFetch ? Promise.resolve(null) : ticketsService.getTickets(params),
       ]);
 
-      const items = Array.isArray(ticketsData) ? ticketsData : (ticketsData?.items || []);
-      setTickets(items);
+      const items = skipListFetch
+        ? null
+        : Array.isArray(ticketsData)
+        ? ticketsData
+        : (ticketsData?.items || []);
+      if (items !== null) {
+        setTickets(items);
+      }
 
       if (statsData) {
         setStats(statsData);
-      } else {
+      } else if (items !== null) {
         // Fallback computation from tickets if stats endpoint fails
         const total = items.length;
         const open = items.filter((t) => (t.status || '').toLowerCase() === 'open').length;
@@ -88,13 +100,16 @@ export const useTickets = ({
       setLoading(false);
       setIsRetrying(false);
     }
-  }, [search, severityFilter, statusFilter, slaFilter, taskFilter, ackFilter]);
+  }, [search, severityFilter, statusFilter, slaFilter, taskFilter, ackFilter, skipListFetch]);
+
+  const fetchTicketsDataRef = useRef(fetchTicketsData);
+  fetchTicketsDataRef.current = fetchTicketsData;
 
   useEffect(() => {
     fetchTicketsData();
   }, [fetchTicketsData]);
 
-  // Real-time WebSocket connection
+  // Real-time WebSocket connection (kept stable across filter edits via refs)
   useEffect(() => {
     if (!autoConnectWs) return;
 
@@ -130,7 +145,10 @@ export const useTickets = ({
                 'ticket_handoff',
               ].includes(eventType)
             ) {
-              fetchTicketsData();
+              fetchTicketsDataRef.current();
+              if (typeof onTicketEventRef.current === 'function') {
+                onTicketEventRef.current(payload);
+              }
             }
           },
           (connected) => {
@@ -157,7 +175,7 @@ export const useTickets = ({
         wsCleanupRef.current = null;
       }
     };
-  }, [autoConnectWs, fetchTicketsData]);
+  }, [autoConnectWs]);
 
   const hasResolvedTickets = useMemo(() => {
     return (stats?.resolved ?? 0) > 0 || tickets.some((t) => (t.status || '').toLowerCase() === 'resolved');

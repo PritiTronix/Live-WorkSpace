@@ -840,9 +840,14 @@ class TicketAcceptRequest(BaseSchema):
     assignment_key: Optional[str] = None
 
 
+class TicketStartWorkRequest(BaseSchema):
+    version: Optional[int] = None
+
+
 class TicketDeclineRequest(BaseSchema):
     reason: str = Field(..., min_length=3, max_length=300)
     version: Optional[int] = None
+    assignment_key: Optional[str] = None
 
     @field_validator("reason")
     @classmethod
@@ -969,6 +974,27 @@ class TicketActivityRead(BaseSchema):
     actor: Optional[UserRead] = None
 
 
+class TicketAssignmentHistoryRead(BaseSchema):
+    id: str
+    ticket_id: str
+    cycle_number: int
+    assignment_kind: str = "assign"
+    assignee_id: Optional[str] = None
+    assignee_name: Optional[str] = None
+    assigned_by_id: Optional[str] = None
+    assigned_by_name: Optional[str] = None
+    assignment_key: str
+    assigned_at: datetime
+    ack_target_minutes: Optional[int] = None
+    ack_deadline: Optional[datetime] = None
+    outcome: str = "pending"
+    responded_at: Optional[datetime] = None
+    response_seconds: Optional[int] = None
+    was_overdue: bool = False
+    decline_reason: Optional[str] = None
+    created_at: datetime
+
+
 class TicketHandoffRead(BaseSchema):
     id: str
     ticket_id: str
@@ -1028,6 +1054,12 @@ class SLATicketSummary(BaseSchema):
     timezone: str = "UTC"
     working_schedule: str = "24x7 Continuous Tier-1 Operations"
     pause_on_hold: bool = True
+    ack_target_minutes: Optional[int] = None
+    ack_sla_configured: bool = False
+    ack_sla_state: str = "unconfigured"
+    ack_status: str = "accepted"
+    ack_at: Optional[datetime] = None
+    work_started_at: Optional[datetime] = None
 
 
 class TicketRead(TicketBase):
@@ -1057,9 +1089,15 @@ class TicketRead(TicketBase):
     assigned_at: Optional[datetime] = None
     assigned_by: Optional[str] = None
     ack_at: Optional[datetime] = None
+    work_started_at: Optional[datetime] = None
+    declined_by_id: Optional[str] = None
+    declined_by: Optional[UserRead] = None
+    awaiting_reassignment: bool = False
+    assignment_key: Optional[str] = None
     decline_reason: Optional[str] = None
     ack_overdue_notified_at: Optional[datetime] = None
     assigner: Optional[UserRead] = None
+    assignment_histories: List[TicketAssignmentHistoryRead] = Field(default_factory=list)
     is_overdue: bool = False
     awaiting_seconds: int = 0
     ack_limit_minutes: Optional[int] = None
@@ -1082,6 +1120,7 @@ class TicketStats(BaseSchema):
     resolved: int = 0
     closed: int = 0
     sla_breached: int = 0
+    awaiting_reassignment: int = 0
 
 
 class CriticalIssuesKPI(BaseSchema):

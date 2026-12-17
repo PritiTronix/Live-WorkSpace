@@ -25,7 +25,7 @@ from backend.app.dependencies import get_current_active_user
 from backend.app.models import Notification, User, Membership, Ticket, Project, Task, Discussion, RCARecord
 from backend.app.core.websockets import ws_manager, authenticate_ws, revalidate_ws_membership, open_ws_db_session, ws_no_db
 from backend.app.services.membership_auth import get_loaded_memberships_sync
-from backend.app.services.project_auth import get_accessible_project_ids
+from backend.app.services.project_auth import get_accessible_project_ids, has_org_wide_project_access
 
 router = APIRouter()
 
@@ -219,11 +219,6 @@ async def _filter_accessible_notifications(
     if not notifications or not user_org_id:
         return [], accessible_project_ids if accessible_project_ids is not None else set()
 
-    if accessible_project_ids is None:
-        accessible_project_ids = set(
-            await get_accessible_project_ids(db, current_user, organization_id=user_org_id)
-        )
-
     all_ticket_refs: Set[str] = set()
     all_task_refs: Set[str] = set()
     all_disc_refs: Set[str] = set()
@@ -239,6 +234,20 @@ async def _filter_accessible_notifications(
         all_disc_refs.update(refs[2])
         all_project_refs.update(refs[3])
         all_rca_refs.update(refs[4])
+
+    has_any_refs = bool(
+        all_ticket_refs or all_task_refs or all_disc_refs or all_project_refs or all_rca_refs
+    )
+    if not has_any_refs:
+        return list(notifications), (accessible_project_ids if accessible_project_ids is not None else set())
+
+    owner_wide = has_org_wide_project_access(current_user, user_org_id)
+    if accessible_project_ids is None and not owner_wide:
+        accessible_project_ids = set(
+            await get_accessible_project_ids(db, current_user, organization_id=user_org_id)
+        )
+    elif accessible_project_ids is None:
+        accessible_project_ids = set()
 
     ticket_project_map: Dict[str, Tuple[str, str]] = {}
     if all_ticket_refs:
@@ -307,7 +316,7 @@ async def _filter_accessible_notifications(
             info = ticket_project_map.get(ref)
             if info:
                 pid, porg = info
-                if porg != user_org_id or pid not in accessible_project_ids:
+                if porg != user_org_id or (not owner_wide and pid not in accessible_project_ids):
                     blocked = True
                     break
         if blocked:
@@ -317,7 +326,7 @@ async def _filter_accessible_notifications(
             info = task_project_map.get(ref)
             if info:
                 pid, torg = info
-                if torg != user_org_id or (pid is not None and pid not in accessible_project_ids):
+                if torg != user_org_id or (not owner_wide and pid is not None and pid not in accessible_project_ids):
                     blocked = True
                     break
         if blocked:
@@ -327,7 +336,7 @@ async def _filter_accessible_notifications(
             info = disc_project_map.get(ref)
             if info:
                 pid, porg = info
-                if porg != user_org_id or pid not in accessible_project_ids:
+                if porg != user_org_id or (not owner_wide and pid not in accessible_project_ids):
                     blocked = True
                     break
         if blocked:
@@ -336,7 +345,7 @@ async def _filter_accessible_notifications(
         for ref in p_refs:
             porg = project_org_map.get(ref)
             if porg is not None:
-                if porg != user_org_id or ref not in accessible_project_ids:
+                if porg != user_org_id or (not owner_wide and ref not in accessible_project_ids):
                     blocked = True
                     break
         if blocked:
@@ -346,7 +355,7 @@ async def _filter_accessible_notifications(
             info = rca_project_map.get(ref)
             if info:
                 pid, porg = info
-                if porg != user_org_id or pid not in accessible_project_ids:
+                if porg != user_org_id or (not owner_wide and pid not in accessible_project_ids):
                     blocked = True
                     break
         if blocked:
@@ -392,6 +401,7 @@ class NotificationListResponse(BaseModel):
 class UnreadCountResponse(BaseModel):
     unread_count: int
     sla_breach_count: int = 0
+    inbox_count: int = 0
 
 
 class InboxCountResponse(BaseModel):
@@ -648,22 +658,39 @@ async def get_unread_count(
     current_user: User = Depends(get_current_active_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """Returns the total number of unread notifications for badge display."""
+    """Returns unread notification counts (total, SLA breach, and inbox) for badge display."""
     user_org_id = _get_user_org_id(current_user)
-    unread_res = await db.execute(
-        select(Notification).where(
-            Notification.user_id == current_user.id,
-            Notification.organization_id == user_org_id,
-            Notification.is_read.is_(False),
+    if not user_org_id:
+        return UnreadCountResponse(unread_count=0, sla_breach_count=0, inbox_count=0)
+
+    unread_rows = (
+        await db.execute(
+            select(
+                Notification.id,
+                Notification.type,
+                Notification.target_type,
+                Notification.target_id,
+                Notification.target_route,
+                Notification.title,
+                Notification.body,
+            ).where(
+                Notification.user_id == current_user.id,
+                Notification.organization_id == user_org_id,
+                Notification.is_read.is_(False),
+            )
         )
-    )
+    ).all()
+    if not unread_rows:
+        return UnreadCountResponse(unread_count=0, sla_breach_count=0, inbox_count=0)
+
     visible_unread, _ = await _filter_accessible_notifications(
-        db, current_user, unread_res.scalars().all(), user_org_id
+        db, current_user, unread_rows, user_org_id
     )
     count = len(visible_unread)
     breach_count = sum(1 for n in visible_unread if (n.type or "").lower() == "sla_breach")
+    inbox_count = sum(1 for n in visible_unread if n.type in INBOX_NOTIFICATION_TYPES)
 
-    return UnreadCountResponse(unread_count=count, sla_breach_count=breach_count)
+    return UnreadCountResponse(unread_count=count, sla_breach_count=breach_count, inbox_count=inbox_count)
 
 
 @router.get("/inbox-count", response_model=InboxCountResponse, summary="Inbox badge count")
@@ -673,16 +700,32 @@ async def get_inbox_count(
 ):
     """Returns unread actionable notification count (assigned tickets, mentions, comments) for the user."""
     user_org_id = _get_user_org_id(current_user)
-    inbox_res = await db.execute(
-        select(Notification).where(
-            Notification.user_id == current_user.id,
-            Notification.organization_id == user_org_id,
-            Notification.is_read.is_(False),
-            Notification.type.in_(INBOX_NOTIFICATION_TYPES),
+    if not user_org_id:
+        return InboxCountResponse(inbox_count=0)
+
+    inbox_rows = (
+        await db.execute(
+            select(
+                Notification.id,
+                Notification.type,
+                Notification.target_type,
+                Notification.target_id,
+                Notification.target_route,
+                Notification.title,
+                Notification.body,
+            ).where(
+                Notification.user_id == current_user.id,
+                Notification.organization_id == user_org_id,
+                Notification.is_read.is_(False),
+                Notification.type.in_(INBOX_NOTIFICATION_TYPES),
+            )
         )
-    )
+    ).all()
+    if not inbox_rows:
+        return InboxCountResponse(inbox_count=0)
+
     visible_inbox, _ = await _filter_accessible_notifications(
-        db, current_user, inbox_res.scalars().all(), user_org_id
+        db, current_user, inbox_rows, user_org_id
     )
     return InboxCountResponse(inbox_count=len(visible_inbox))
 

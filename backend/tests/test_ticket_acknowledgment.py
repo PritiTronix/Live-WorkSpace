@@ -352,7 +352,7 @@ async def test_assignment_states_self_assign_and_only_assignee_can_accept_or_dec
         )
         assert r_bad_member.status_code == 422
 
-        # 5. Assignee accepts -> transitions to accepted and cannot accept twice or decline afterward
+        # 5. Assignee acknowledges -> ack_status becomes accepted while status remains open until start-work
         r_acc = await client.post(
             f"/api/v1/tickets/{t_id}/accept",
             headers={"Authorization": f"Bearer {test_env['tokens']['u2']}"},
@@ -361,7 +361,7 @@ async def test_assignment_states_self_assign_and_only_assignee_can_accept_or_dec
         assert r_acc.status_code == 200
         accepted = r_acc.json()
         assert accepted["ack_status"] == "accepted"
-        assert accepted["status"] == "in_progress"
+        assert accepted["status"] == "open"
         assert accepted["ack_at"] is not None
 
         async with test_env["session_factory"]() as session:
@@ -445,7 +445,9 @@ async def test_decline_requires_reason_escapes_html_returns_to_assigner_and_logs
         assert r_dec.status_code == 200
         dec_body = r_dec.json()
         assert dec_body["ack_status"] == "declined"
-        assert dec_body["assignee_id"] == test_env["owner1_id"]
+        assert dec_body["assignee_id"] is None
+        assert dec_body["declined_by_id"] == test_env["u2_id"]
+        assert dec_body["awaiting_reassignment"] is True
         assert "<script>" not in (dec_body["decline_reason"] or "")
         assert "&lt;script&gt;" in (dec_body["decline_reason"] or "")
 
@@ -483,8 +485,9 @@ async def test_decline_requires_reason_escapes_html_returns_to_assigner_and_logs
                     )
                 )
             ).scalars().all()
-            assert len(dec_notifs) == 1
-            assert dec_notifs[0].user_id == test_env["owner1_id"]
+            dec_user_ids = {n.user_id for n in dec_notifs}
+            assert test_env["owner1_id"] in dec_user_ids
+            assert test_env["u2_id"] not in dec_user_ids
 
         # Seed a pending ticket with no previous assigner (assigned_by=None) -> returns unassigned
         t_no_assigner = f"test_tkt_{uuid.uuid4().hex[:8]}"
@@ -544,7 +547,7 @@ async def test_pending_assignee_actions_blocked_until_explicit_accept(test_env):
         r_owner_comment = await client.post(
             f"/api/v1/tickets/{t1_id}/comments",
             headers={"Authorization": f"Bearer {test_env['tokens']['owner1']}"},
-            json={"content": "Owner following up before assignee replies"},
+            json={"content": "Owner internal triage note before assignee replies", "is_internal": True},
         )
         assert r_owner_comment.status_code == 201
         t1_check = (
@@ -644,12 +647,14 @@ async def test_pending_assignee_actions_blocked_until_explicit_accept(test_env):
 
 @pytest.mark.anyio
 async def test_overdue_computation_sla_policy_and_env_default_fallback(test_env, monkeypatch):
-    # 1. SLA policy response target takes precedence when present in org WorkspaceSetting
+    # 1. SLA policy acknowledgment target takes precedence when present in org WorkspaceSetting
     now = _utc_now()
     sla_cfg = {
         "targets": {
             "critical": {
-                "response_value": 10,
+                "ack_value": 10,
+                "ack_unit": "minutes",
+                "response_value": 25,
                 "response_unit": "minutes",
                 "resolution_value": 4,
                 "resolution_unit": "hours",
@@ -753,7 +758,7 @@ async def test_overdue_notification_sent_once_dashboard_filters_and_tenant_scopi
     t_over_id = f"test_tkt_{uuid.uuid4().hex[:8]}"
     t_org2_over_id = f"test_tkt_{uuid.uuid4().hex[:8]}"
 
-    # Configure strict 5m critical response target in org1 and seed pending overdue tickets
+    # Configure strict 5m critical acknowledgment target in org1 and seed pending overdue tickets
     async with sf() as session:
         session.add(
             WorkspaceSetting(
@@ -761,7 +766,12 @@ async def test_overdue_notification_sent_once_dashboard_filters_and_tenant_scopi
                 organization_id=test_env["org1_id"],
                 sla_config=json.dumps({
                     "targets": {
-                        "critical": {"response_value": 5, "response_unit": "minutes"}
+                        "critical": {
+                            "ack_value": 5,
+                            "ack_unit": "minutes",
+                            "response_value": 15,
+                            "response_unit": "minutes",
+                        }
                     }
                 }),
             )

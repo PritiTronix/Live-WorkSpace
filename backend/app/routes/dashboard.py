@@ -18,7 +18,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from fastapi import APIRouter, Depends, Query, WebSocket, WebSocketDisconnect, status, Response, HTTPException
 from pydantic import BaseModel
 from sqlalchemy import select, func, desc, or_, and_, distinct, case, update
-from sqlalchemy.orm import noload, selectinload
+from sqlalchemy.orm import joinedload, noload, selectinload
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from reportlab.lib import colors
@@ -389,15 +389,13 @@ async def get_dashboard_metrics(
         task_filters.append(Task.created_at >= period_start)
 
     tasks_agg_q = select(
-        func.count(Task.id).label("total_tasks"),
-        func.coalesce(
-            func.sum(case((func.lower(Task.status) == "done", 1), else_=0)),
-            0,
-        ).label("done_tasks"),
+        Task.project_id.label("project_id"),
+        func.lower(Task.status).label("status_lower"),
+        func.count(Task.id).label("cnt"),
         func.coalesce(
             func.sum(case((Task.assignee_id == current_user.id, 1), else_=0)),
             0,
-        ).label("my_tasks"),
+        ).label("my_cnt"),
         func.coalesce(
             func.sum(
                 case(
@@ -414,34 +412,32 @@ async def get_dashboard_metrics(
                 )
             ),
             0,
-        ).label("my_tasks_due_today"),
-    ).where(*task_filters)
+        ).label("my_due_cnt"),
+    ).where(*task_filters).group_by(Task.project_id, func.lower(Task.status))
     if eff_department:
         tasks_agg_q = tasks_agg_q.join(User, Task.assignee_id == User.id).where(
             User.organization_id == org_id,
             User.department.ilike(eff_department),
         )
-    task_agg = (await db.execute(tasks_agg_q)).one()
+    task_rows = (await db.execute(tasks_agg_q)).all()
 
-    total_tasks = int(task_agg.total_tasks or 0)
-    done_tasks_count = int(task_agg.done_tasks or 0)
+    total_tasks = 0
+    done_tasks_count = 0
+    my_tasks = 0
+    my_tasks_due_today = 0
+    in_prog_task_project_ids = set()
+    for proj_id_val, status_l, cnt_val, my_val, my_due_val in task_rows:
+        c = int(cnt_val or 0)
+        total_tasks += c
+        if status_l == "done":
+            done_tasks_count += c
+        elif status_l == "in_progress" and proj_id_val is not None:
+            in_prog_task_project_ids.add(proj_id_val)
+        my_tasks += int(my_val or 0)
+        my_tasks_due_today += int(my_due_val or 0)
     tasks_completion_rate = round((done_tasks_count / total_tasks) * 100.0, 1) if total_tasks > 0 else None
-    my_tasks = int(task_agg.my_tasks or 0)
-    my_tasks_due_today = int(task_agg.my_tasks_due_today or 0)
 
-    in_prog_task_proj_q = select(Task.project_id).distinct().where(
-        *task_filters,
-        Task.project_id.isnot(None),
-        func.lower(Task.status) == "in_progress",
-    )
-    if eff_department:
-        in_prog_task_proj_q = in_prog_task_proj_q.join(User, Task.assignee_id == User.id).where(
-            User.organization_id == org_id,
-            User.department.ilike(eff_department),
-        )
-    in_prog_task_project_ids = set((await db.execute(in_prog_task_proj_q)).scalars().all())
-
-    # 3. Load filtered tickets scoped to accessible projects in organization (noload unused lazy='selectin' relations)
+    # 3. Load filtered tickets scoped to accessible projects in organization (noload unused relations)
     tickets_q = (
         select(Ticket)
         .options(
@@ -452,8 +448,8 @@ async def get_dashboard_metrics(
             noload(Ticket.comments),
             noload(Ticket.attachments),
             noload(Ticket.handoffs),
-            selectinload(Ticket.activities),
-            selectinload(Ticket.project).selectinload(Project.sla_policy),
+            noload(Ticket.activities),
+            noload(Ticket.project),
         )
         .join(Ticket.project)
         .where(
@@ -859,7 +855,6 @@ async def get_project_progress(
 
     query = (
         select(Project)
-        .options(selectinload(Project.tasks), selectinload(Project.members))
         .where(
             Project.organization_id == org_id,
             Project.id.in_(accessible_project_ids),
@@ -882,13 +877,33 @@ async def get_project_progress(
 
     p_res = await db.execute(query)
     projects = p_res.scalars().all()
+    if not projects:
+        return []
+
+    project_ids = [p.id for p in projects]
+    task_counts_res = await db.execute(
+        select(
+            Task.project_id,
+            func.count(Task.id).label("total"),
+            func.coalesce(func.sum(case((func.lower(Task.status) == "done", 1), else_=0)), 0).label("done"),
+        )
+        .where(Task.organization_id == org_id, Task.project_id.in_(project_ids))
+        .group_by(Task.project_id)
+    )
+    task_counts_by_proj = {
+        pid: (int(tot or 0), int(done or 0))
+        for pid, tot, done in task_counts_res.all()
+    }
+    member_counts_res = await db.execute(
+        select(ProjectMember.project_id, func.count(ProjectMember.id))
+        .where(ProjectMember.project_id.in_(project_ids))
+        .group_by(ProjectMember.project_id)
+    )
+    member_counts_by_proj = {pid: int(cnt or 0) for pid, cnt in member_counts_res.all()}
 
     items = []
     for p in projects:
-        # Load tasks strictly for this project and tenant
-        p_tasks = [t for t in p.tasks if getattr(t, "organization_id", org_id) == org_id]
-        total_tasks = len(p_tasks)
-        done_tasks = sum(1 for t in p_tasks if (t.status or "").lower() == "done")
+        total_tasks, done_tasks = task_counts_by_proj.get(p.id, (0, 0))
         prog = int(round(done_tasks / total_tasks * 100)) if total_tasks > 0 else 0
 
         # Target date with year, marked overdue when past today
@@ -901,7 +916,7 @@ async def get_project_progress(
             is_overdue = False
             target = "Flexible"
 
-        member_count = len(p.members) if p.members else 0
+        member_count = member_counts_by_proj.get(p.id, 0)
         teams_str = f"{pluralize(member_count, 'member')} assigned" if member_count > 0 else "Team assigned"
 
         items.append(
@@ -1004,7 +1019,17 @@ async def get_priority_tickets(
 
     query = (
         select(Ticket)
-        .options(selectinload(Ticket.assignee), selectinload(Ticket.project))
+        .options(
+            joinedload(Ticket.assignee),
+            joinedload(Ticket.project),
+            noload(Ticket.reporter),
+            noload(Ticket.assigner),
+            noload(Ticket.task),
+            noload(Ticket.comments),
+            noload(Ticket.attachments),
+            noload(Ticket.activities),
+            noload(Ticket.handoffs),
+        )
         .join(Ticket.project)
         .where(
             Project.organization_id == org_id,
@@ -1024,7 +1049,7 @@ async def get_priority_tickets(
         )
 
     res = await db.execute(query.order_by(desc(Ticket.created_at)).limit(5))
-    tickets = res.scalars().all()
+    tickets = res.unique().scalars().all()
 
     items = []
     for t in tickets:

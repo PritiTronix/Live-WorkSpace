@@ -6,8 +6,46 @@ from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoin
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from backend.app.core.config import settings
+from backend.app.database import engine
 
 logger = logging.getLogger("tronix.error_handler")
+
+
+def _summarize_db_error(exc: BaseException) -> str:
+    """Return a sanitized DB failure summary (exception chain, errno, pool counts) without secrets or DSNs."""
+    # Walk causal DB/network chain (orig -> __cause__), skipping anyio task-group wrappers in __context__
+    causal_chain = []
+    seen = set()
+    cur: Optional[BaseException] = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        causal_chain.append(cur)
+        nxt = getattr(cur, "orig", None) or getattr(cur, "__cause__", None)
+        if nxt is None or type(nxt).__name__ == "ExceptionGroup":
+            break
+        cur = nxt
+    leaf = causal_chain[-1] if causal_chain else exc
+
+    errno_val = None
+    for item in _iter_exception_chain(exc):
+        candidate = getattr(item, "errno", None) or getattr(item, "winerror", None)
+        if candidate is not None:
+            errno_val = candidate
+            break
+
+    pool_info = "pool=unknown"
+    try:
+        pool = engine.sync_engine.pool
+        if hasattr(pool, "size") and hasattr(pool, "checkedout"):
+            overflow = pool.overflow() if hasattr(pool, "overflow") else 0
+            pool_info = f"pool={pool.checkedout()}/{pool.size()}(overflow={overflow})"
+    except Exception:
+        pass
+
+    return (
+        f"top={type(exc).__name__} root={type(leaf).__name__} "
+        f"errno={errno_val if errno_val is not None else 'none'} {pool_info}"
+    )
 
 
 def _iter_exception_chain(exc: BaseException):
@@ -86,7 +124,7 @@ class CatchAllErrorMiddleware(BaseHTTPMiddleware):
                     "Database connectivity error during request %s %s (%s)",
                     request.method,
                     request.url.path,
-                    type(exc).__name__,
+                    _summarize_db_error(exc),
                 )
                 return JSONResponse(
                     status_code=503,

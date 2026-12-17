@@ -332,8 +332,23 @@ export function getEffectiveSlaSnapshot(ticket, nowMs = Date.now(), fetchedAtMs 
       timezone: s.timezone || 'UTC',
       workingSchedule: s.working_schedule || '24x7 Continuous Tier-1 Operations',
       pauseOnHold: s.pause_on_hold ?? true,
+      ackTargetMinutes: s.ack_target_minutes ?? ticket.ack_limit_minutes ?? null,
+      ackSlaConfigured: Boolean(s.ack_sla_configured ?? (s.ack_target_minutes != null || ticket.ack_limit_minutes != null)),
+      ackSlaState: s.ack_sla_state || (ticket.ack_status ? String(ticket.ack_status).toLowerCase() : 'unconfigured'),
+      ackStatus: s.ack_status || ticket.ack_status || null,
+      ackAt: s.ack_at || ticket.ack_at || null,
+      workStartedAt: s.work_started_at || ticket.work_started_at || null,
     };
   }
+
+  const fallbackAckFields = {
+    ackTargetMinutes: ticket.ack_limit_minutes ?? null,
+    ackSlaConfigured: ticket.ack_limit_minutes != null,
+    ackSlaState: ticket.ack_status ? String(ticket.ack_status).toLowerCase() : 'unconfigured',
+    ackStatus: ticket.ack_status || null,
+    ackAt: ticket.ack_at || null,
+    workStartedAt: ticket.work_started_at || null,
+  };
 
   // Fallback using persisted Ticket fields when sla_summary isn't attached
   const isTerminal = ['resolved', 'closed'].includes(ticketStatus);
@@ -366,6 +381,7 @@ export function getEffectiveSlaSnapshot(ticket, nowMs = Date.now(), fetchedAtMs 
       timezone: 'UTC',
       workingSchedule: '24x7 Continuous Tier-1 Operations',
       pauseOnHold: true,
+      ...fallbackAckFields,
     };
   }
 
@@ -398,6 +414,7 @@ export function getEffectiveSlaSnapshot(ticket, nowMs = Date.now(), fetchedAtMs 
       timezone: 'UTC',
       workingSchedule: '24x7 Continuous Tier-1 Operations',
       pauseOnHold: true,
+      ...fallbackAckFields,
     };
   }
 
@@ -433,6 +450,7 @@ export function getEffectiveSlaSnapshot(ticket, nowMs = Date.now(), fetchedAtMs 
       timezone: 'UTC',
       workingSchedule: '24x7 Continuous Tier-1 Operations',
       pauseOnHold: true,
+      ...fallbackAckFields,
     };
   }
 
@@ -468,5 +486,6 @@ export function getEffectiveSlaSnapshot(ticket, nowMs = Date.now(), fetchedAtMs 
     timezone: 'UTC',
     workingSchedule: '24x7 Continuous Tier-1 Operations',
     pauseOnHold: true,
+    ...fallbackAckFields,
   };
 }

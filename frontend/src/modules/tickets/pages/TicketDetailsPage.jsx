@@ -11,6 +11,7 @@ import {
   getTicketGovernanceActionState,
   canUserEditTicket,
   canUserChangeTicketSeverity,
+  canUserPostInternalComment,
   getValidStatusTransitions,
 } from '../utils/ticketPermissions';
 import { isEffectiveProjectViewer } from '../../roles-permissions/constants/roleDefinitions';
@@ -31,6 +32,9 @@ import { Modal } from '../../../components/common/Modal';
 import { RcaFormModal } from '../../rca/components/RcaFormModal';
 import { canUserEditRca, getRcaStatusMeta } from '../../rca/utils/rcaPermissions';
 import { SlaDetailBar, SlaTimerPill, SlaAlertBanner, SlaAlertDetailModal, getEffectiveSlaSnapshot } from '../../sla';
+
+const EMPTY_HANDOFFS = [];
+const EMPTY_ATTACHMENTS = [];
 
 const formatAwaitingDuration = (totalSeconds) => {
   const secs = Math.max(0, Math.floor(Number(totalSeconds) || 0));
@@ -76,9 +80,11 @@ export const TicketDetailsPage = () => {
   const [nowTick, setNowTick] = useState(() => Date.now());
   const [actionError, setActionError] = useState(null);
   const [isAccepting, setIsAccepting] = useState(false);
+  const [isStartingWork, setIsStartingWork] = useState(false);
 
   const actionMenuRef = useRef(null);
   const isAcceptingRef = useRef(false);
+  const isStartingWorkRef = useRef(false);
   const ticketRef = useRef(null);
   ticketRef.current = ticket;
 
@@ -231,7 +237,7 @@ export const TicketDetailsPage = () => {
     return () => clearInterval(timer);
   }, [ticket?.ack_status, ticket?.assigned_at]);
 
-  // Action: Accept Ticket
+  // Action: Acknowledge Ticket (preserves status without auto-starting work)
   const handleAcceptTicket = async () => {
     if (isAcceptingRef.current) return;
     isAcceptingRef.current = true;
@@ -249,7 +255,10 @@ export const TicketDetailsPage = () => {
           currentVersion = 0;
         }
       }
-      const updated = await ticketsService.acceptTicket(id, { version: currentVersion });
+      const updated = await ticketsService.acceptTicket(id, {
+        version: currentVersion,
+        assignment_key: ticket?.assignment_key,
+      });
       setTicket(updated);
       await fetchTicket();
     } catch (err) {
@@ -259,12 +268,49 @@ export const TicketDetailsPage = () => {
         err.response?.data?.detail?.message ||
         err.response?.data?.detail ||
         err.message ||
-        'Failed to accept ticket.';
+        'Failed to acknowledge ticket assignment.';
       setActionError(errMsg);
       await fetchTicket();
     } finally {
       isAcceptingRef.current = false;
       setIsAccepting(false);
+    }
+  };
+
+  // Action: Start Work (Open / Passed -> In Progress after acknowledgment)
+  const handleStartWork = async () => {
+    if (isStartingWorkRef.current) return;
+    isStartingWorkRef.current = true;
+    setIsStartingWork(true);
+    setIsActionMenuOpen(false);
+    setActionError(null);
+    try {
+      let currentVersion = ticket?.version;
+      if (currentVersion === undefined || currentVersion === null) {
+        const fresh = await ticketsService.getTicket(id);
+        if (fresh) {
+          setTicket(fresh);
+          currentVersion = fresh.version ?? 0;
+        } else {
+          currentVersion = 0;
+        }
+      }
+      const updated = await ticketsService.startWork(id, { version: currentVersion });
+      setTicket(updated);
+      await fetchTicket();
+    } catch (err) {
+      console.error('Start work error:', err);
+      const errMsg =
+        err.response?.data?.error?.message ||
+        err.response?.data?.detail?.message ||
+        err.response?.data?.detail ||
+        err.message ||
+        'Failed to start work on ticket.';
+      setActionError(errMsg);
+      await fetchTicket();
+    } finally {
+      isStartingWorkRef.current = false;
+      setIsStartingWork(false);
     }
   };
 
@@ -289,6 +335,7 @@ export const TicketDetailsPage = () => {
       const updated = await ticketsService.declineTicket(id, {
         reason: trimmed,
         version: ticket?.version ?? 0,
+        assignment_key: ticket?.assignment_key,
       });
       setTicket(updated);
       setIsDeclineModalOpen(false);
@@ -362,6 +409,7 @@ export const TicketDetailsPage = () => {
   const currentUser = authContext?.user || authService.getCurrentUserSync();
   const currentUserId = currentUser?.id;
   const isOwner = isOrganizationOwner(currentUser, ticket);
+  const isTicketViewer = isEffectiveProjectViewer(currentUser, ticket?.project || null);
 
   const currentStatus = (ticket?.status || 'open').toLowerCase();
   const isAssignee = ticket?.assignee_id === currentUserId;
@@ -371,6 +419,9 @@ export const TicketDetailsPage = () => {
     ackStatus === 'pending' &&
     Boolean(ticket?.assignee_id) &&
     !['resolved', 'closed'].includes(currentStatus);
+  const awaitingReassignment = Boolean(
+    ticket?.awaiting_reassignment || (ackStatus === 'declined' && isUnassigned)
+  );
 
   const awaitingSecondsLive = useMemo(() => {
     if (!ackIsPending) return 0;
@@ -411,6 +462,8 @@ export const TicketDetailsPage = () => {
     return [...ticket.handoffs].sort((a, b) => new Date(b.created_at) - new Date(a.created_at))[0];
   }, [ticket?.handoffs]);
 
+  const slaSnapshot = useMemo(() => getEffectiveSlaSnapshot(ticket), [ticket]);
+
   const intendedRecipientId = latestHandoff ? latestHandoff.to_user_id : ticket?.assignee_id;
   const handoffSenderId = latestHandoff ? latestHandoff.from_user_id : null;
   const isHandoffRecipient = Boolean(currentUserId && intendedRecipientId && currentUserId === intendedRecipientId);
@@ -420,39 +473,56 @@ export const TicketDetailsPage = () => {
   // Lifecycle Rules & Tooltip Computations (Backend Alignment)
   // -------------------------------------------------------------------------
 
-  // 1. Accept ticket (open -> in_progress OR passed -> in_progress)
+  // 1. Acknowledge ticket assignment (preserves current non-terminal status)
   let acceptEnabled = false;
   let acceptDisabledReason = '';
-  if (currentStatus === 'open') {
-    if (isUnassigned || isAssignee) {
-      acceptEnabled = true;
-    } else {
-      acceptDisabledReason = `Assigned to ${ticket?.assignee?.full_name || 'another member'}. Only the assigned user or unassigned tickets can be accepted.`;
-    }
+  if (currentStatus === 'closed') {
+    acceptDisabledReason = 'Closed tickets cannot be acknowledged.';
+  } else if (currentStatus === 'resolved') {
+    acceptDisabledReason = 'Resolved tickets cannot be acknowledged.';
+  } else if (ackStatus === 'declined' || (!ticket?.assignee_id && ticket?.declined_by_id)) {
+    acceptDisabledReason = 'Declined tickets must be reassigned before acknowledgment.';
+  } else if (ackStatus === 'pending' && isAssignee) {
+    acceptEnabled = true;
+  } else if (currentStatus === 'open' && isUnassigned && ackStatus !== 'declined' && !ticket?.declined_by_id) {
+    acceptEnabled = true;
+  } else if (ackStatus === 'accepted') {
+    acceptDisabledReason = 'Current assignment has already been acknowledged.';
   } else if (currentStatus === 'passed') {
-    if (isHandoffRecipient) {
-      acceptEnabled = true;
-    } else if (isHandoffSender) {
-      acceptDisabledReason = 'You passed this ticket. Only the recipient can accept it.';
+    acceptDisabledReason = isHandoffSender
+      ? 'You passed this ticket. Only the recipient can acknowledge it.'
+      : `Passed to ${ticket?.assignee?.full_name || 'another colleague'}. Only the recipient can acknowledge it.`;
+  } else {
+    acceptDisabledReason = `Assigned to ${ticket?.assignee?.full_name || 'another member'}. Only the assigned user can acknowledge receipt.`;
+  }
+
+  // 1b. Start Work (open / passed -> in_progress, requires prior acknowledgment)
+  let startWorkEnabled = false;
+  let startWorkDisabledReason = '';
+  if (currentStatus === 'open' || currentStatus === 'passed') {
+    if (ackStatus === 'declined' || (!ticket?.assignee_id && ticket?.declined_by_id)) {
+      startWorkDisabledReason = 'Declined ticket must be reassigned and acknowledged before starting work.';
+    } else if (ackStatus === 'pending') {
+      startWorkDisabledReason = isAssignee
+        ? 'Acknowledge this assignment before starting work.'
+        : 'Waiting for assignee acknowledgment before work can begin.';
+    } else if (currentStatus === 'open' && isUnassigned) {
+      startWorkDisabledReason = 'Claim and acknowledge this ticket before starting work.';
+    } else if (currentStatus === 'open' && isAssignee && ackStatus === 'accepted') {
+      startWorkEnabled = true;
+    } else if (currentStatus === 'passed' && isHandoffRecipient && isAssignee && ackStatus === 'accepted') {
+      startWorkEnabled = true;
     } else {
-      acceptDisabledReason = `Passed to ${ticket?.assignee?.full_name || 'another colleague'}. Only the recipient can accept this ticket.`;
+      startWorkDisabledReason = 'Only the acknowledged assignee can start work on this ticket.';
     }
   } else if (currentStatus === 'in_progress' || currentStatus === 'wip') {
-    if (ackIsPending && isAssignee) {
-      acceptEnabled = true;
-    } else {
-      acceptDisabledReason = 'Ticket is already in progress.';
-    }
+    startWorkDisabledReason = 'Ticket is already in progress.';
   } else if (currentStatus === 'on_hold') {
-    if (ackIsPending && isAssignee) {
-      acceptEnabled = true;
-    } else {
-      acceptDisabledReason = 'Ticket is currently on hold. Resume work to proceed.';
-    }
+    startWorkDisabledReason = 'Ticket is on hold. Use Resume work to continue.';
   } else if (currentStatus === 'closed') {
-    acceptDisabledReason = 'Closed tickets cannot be accepted.';
+    startWorkDisabledReason = 'Closed tickets cannot be started.';
   } else if (currentStatus === 'resolved') {
-    acceptDisabledReason = 'Resolved tickets cannot be accepted.';
+    startWorkDisabledReason = 'Resolved tickets cannot be started.';
   }
 
   // 2. Pass to colleague (in_progress -> passed, only assignee)
@@ -465,9 +535,9 @@ export const TicketDetailsPage = () => {
       passDisabledReason = 'Only the current assignee can pass this ticket to a colleague.';
     }
   } else if (currentStatus === 'open') {
-    passDisabledReason = "You can't pass an open ticket. Accept it into in-progress first.";
+    passDisabledReason = "You can't pass an open ticket. Start work into In Progress first.";
   } else if (currentStatus === 'passed') {
-    passDisabledReason = 'Ticket is already passed to a colleague. The recipient must accept it first.';
+    passDisabledReason = 'Ticket is already passed to a colleague. The recipient must acknowledge and start work first.';
   } else if (currentStatus === 'on_hold') {
     passDisabledReason = 'Resume this ticket from hold before passing it to a colleague.';
   } else if (currentStatus === 'closed') {
@@ -490,7 +560,7 @@ export const TicketDetailsPage = () => {
   } else if (currentStatus === 'open') {
     holdDisabledReason = 'Only in-progress tickets can be placed on hold.';
   } else if (currentStatus === 'passed') {
-    holdDisabledReason = 'Passed tickets must be accepted before placing on hold.';
+    holdDisabledReason = 'Passed tickets must enter In Progress via Start Work before placing on hold.';
   } else if (currentStatus === 'closed') {
     holdDisabledReason = 'Cannot place a closed ticket on hold.';
   } else if (currentStatus === 'resolved') {
@@ -507,11 +577,11 @@ export const TicketDetailsPage = () => {
       resumeDisabledReason = 'Only the assigned user can resume work from on hold.';
     }
   } else if (currentStatus === 'passed') {
-    resumeDisabledReason = 'Passed tickets must be accepted by the recipient, not resumed.';
+    resumeDisabledReason = 'Passed tickets use Acknowledge Assignment and Start Work, not Resume.';
   } else if (currentStatus === 'in_progress' || currentStatus === 'wip') {
     resumeDisabledReason = 'Ticket is already in progress.';
   } else if (currentStatus === 'open') {
-    resumeDisabledReason = 'Open tickets must be accepted, not resumed.';
+    resumeDisabledReason = 'Open tickets use Start Work, not Resume.';
   } else if (currentStatus === 'closed') {
     resumeDisabledReason = 'Closed tickets cannot be resumed.';
   } else if (currentStatus === 'resolved') {
@@ -640,7 +710,6 @@ export const TicketDetailsPage = () => {
     ? 'Recorded'
     : 'Not Recorded';
 
-  const slaSnapshot = useMemo(() => getEffectiveSlaSnapshot(ticket), [ticket]);
   const showSlaAlertBanner = Boolean(
     ticket &&
       !slaBannerDismissed &&
@@ -767,7 +836,7 @@ export const TicketDetailsPage = () => {
                   disabled={isAccepting}
                   className="h-9 px-3.5 rounded-lg border border-severity-blocker/40 bg-surface-card hover:bg-severity-blocker/10 text-severity-blocker font-label-md text-label-md font-semibold transition-colors disabled:opacity-50"
                 >
-                  Decline
+                  Decline Assignment
                 </button>
                 <button
                   type="button"
@@ -776,9 +845,55 @@ export const TicketDetailsPage = () => {
                   className="h-9 px-4 rounded-lg bg-btn-primary hover:bg-btn-primary-hover text-on-primary font-label-md text-label-md font-semibold shadow-sm transition-colors flex items-center gap-1.5 disabled:opacity-60"
                 >
                   <span className="material-symbols-outlined text-base">check_circle</span>
-                  <span>{isAccepting ? 'Accepting...' : 'Accept'}</span>
+                  <span>{isAccepting ? 'Acknowledging...' : 'Acknowledge Assignment'}</span>
                 </button>
               </div>
+            )}
+          </div>
+        )}
+
+        {/* Declined / Awaiting Reassignment Banner */}
+        {awaitingReassignment && (
+          <div
+            data-testid="ticket-awaiting-reassignment-banner"
+            className="p-4 rounded-xl border bg-amber-500/10 border-severity-blocker/35 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+          >
+            <div className="flex items-start gap-3 min-w-0">
+              <div className="w-9 h-9 rounded-lg bg-severity-blocker/15 text-severity-blocker flex items-center justify-center shrink-0">
+                <span className="material-symbols-outlined text-lg">assignment_return</span>
+              </div>
+              <div className="min-w-0 space-y-0.5">
+                <div className="flex flex-wrap items-center gap-2">
+                  <p className="font-label-lg text-label-lg font-bold text-text-primary">
+                    Awaiting Reassignment
+                  </p>
+                  <span className="px-2 py-0.5 rounded-full bg-severity-blocker/15 text-severity-blocker font-label-sm text-[11px] font-bold uppercase">
+                    Declined
+                  </span>
+                </div>
+                <p className="font-body-sm text-body-sm text-text-secondary">
+                  Declined by{' '}
+                  <span className="font-semibold text-text-primary">
+                    {ticket.declined_by?.full_name || ticket.declined_by?.email || 'previous assignee'}
+                  </span>
+                  {ticket.ack_at
+                    ? ` on ${new Date(ticket.ack_at).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })}`
+                    : ''}
+                  {ticket.decline_reason ? ` — "${ticket.decline_reason}"` : ''}
+                </p>
+              </div>
+            </div>
+
+            {reassignEnabled && (
+              <button
+                type="button"
+                data-testid="ticket-reassign-banner-btn"
+                onClick={() => setIsReassignModalOpen(true)}
+                className="h-9 px-4 rounded-lg bg-btn-primary hover:bg-primary-hover text-on-primary font-label-md text-label-md font-semibold shadow-sm transition-colors flex items-center gap-1.5 shrink-0 cursor-pointer"
+              >
+                <span className="material-symbols-outlined text-base">assignment_ind</span>
+                <span>Reassign Ticket</span>
+              </button>
             )}
           </div>
         )}
@@ -865,6 +980,19 @@ export const TicketDetailsPage = () => {
                 </button>
               )}
 
+              {startWorkEnabled && (
+                <button
+                  type="button"
+                  data-testid="ticket-start-work-btn"
+                  onClick={handleStartWork}
+                  disabled={isStartingWork}
+                  className="h-9 px-3.5 rounded-lg bg-status-wip hover:opacity-95 text-on-primary font-label-md text-label-md flex items-center gap-1.5 transition-colors shadow-sm font-semibold disabled:opacity-60 cursor-pointer"
+                >
+                  <span className="material-symbols-outlined text-base">play_circle</span>
+                  <span>{isStartingWork ? 'Starting...' : 'Start Work'}</span>
+                </button>
+              )}
+
               {validStatusTransitions.length > 0 && (
                 <button
                   type="button"
@@ -903,13 +1031,34 @@ export const TicketDetailsPage = () => {
                       Available Actions
                     </div>
 
-                    {/* Accept ticket */}
+                    {/* Acknowledge assignment */}
                     {renderActionItem({
-                      label: isAccepting ? 'Accepting ticket...' : 'Accept ticket',
+                      label: isAccepting ? 'Acknowledging...' : 'Acknowledge Assignment',
                       icon: 'check_circle',
                       enabled: acceptEnabled && !isAccepting,
-                      disabledReason: isAccepting ? 'Accepting ticket in progress...' : acceptDisabledReason,
+                      disabledReason: isAccepting ? 'Acknowledgment in progress...' : acceptDisabledReason,
                       onClick: handleAcceptTicket,
+                    })}
+
+                    {/* Decline assignment (pending only) */}
+                    {ackIsPending && isAssignee && renderActionItem({
+                      label: 'Decline Assignment',
+                      icon: 'cancel',
+                      enabled: !isAccepting && !declineSubmitting,
+                      disabledReason: '',
+                      onClick: () => {
+                        setIsActionMenuOpen(false);
+                        handleOpenDeclineModal();
+                      },
+                    })}
+
+                    {/* Start Work (open / passed after acknowledgment) */}
+                    {renderActionItem({
+                      label: isStartingWork ? 'Starting work...' : 'Start Work',
+                      icon: 'play_circle',
+                      enabled: startWorkEnabled && !isStartingWork,
+                      disabledReason: isStartingWork ? 'Starting work...' : startWorkDisabledReason,
+                      onClick: handleStartWork,
                     })}
 
                     {/* Pass to colleague */}
@@ -1243,8 +1392,78 @@ export const TicketDetailsPage = () => {
             {/* Handoff History Timeline */}
             <TicketHandoffTimeline
               ticketId={id}
-              initialHandoffs={ticket.handoffs || []}
+              initialHandoffs={ticket.handoffs || EMPTY_HANDOFFS}
+              skipInitialFetch
             />
+
+            {/* Assignment & Acknowledgment Cycles History */}
+            {Array.isArray(ticket.assignment_histories) && ticket.assignment_histories.length > 0 && (
+              <div
+                data-testid="ticket-assignment-cycles"
+                className="bg-surface-card rounded-xl p-space-lg shadow-sm space-y-space-sm"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <span className="material-symbols-outlined text-primary text-xl">assignment_turned_in</span>
+                    <h3 className="font-headline-sm text-headline-sm text-text-primary">
+                      Assignment &amp; Acknowledgment History
+                    </h3>
+                  </div>
+                  <span className="px-2 py-0.5 rounded-full bg-canvas-lavender text-text-secondary font-label-sm text-label-sm font-semibold">
+                    {ticket.assignment_histories.length} cycle{ticket.assignment_histories.length === 1 ? '' : 's'}
+                  </span>
+                </div>
+
+                <div className="divide-y divide-border-subtle/60">
+                  {ticket.assignment_histories.map((cyc) => {
+                    const outcomeLower = String(cyc.outcome || 'pending').toLowerCase();
+                    const outcomeBadge =
+                      outcomeLower === 'accepted'
+                        ? 'bg-status-resolved/15 text-status-resolved'
+                        : outcomeLower === 'declined'
+                        ? 'bg-severity-blocker/15 text-severity-blocker'
+                        : outcomeLower === 'pending'
+                        ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                        : 'bg-surface-container text-text-muted';
+                    return (
+                      <div key={cyc.id} className="py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
+                        <div className="space-y-0.5 min-w-0">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="font-mono font-semibold text-text-muted">
+                              Cycle #{cyc.cycle_number}
+                            </span>
+                            <span className="font-semibold text-text-primary">
+                              {cyc.assignee?.full_name || cyc.assignee?.email || 'Member'}
+                            </span>
+                            <span className={`px-2 py-0.5 rounded-full font-semibold capitalize ${outcomeBadge}`}>
+                              {outcomeLower}
+                            </span>
+                            {cyc.was_overdue && (
+                              <span className="px-2 py-0.5 rounded-full bg-severity-blocker/15 text-severity-blocker font-semibold">
+                                Overdue
+                              </span>
+                            )}
+                          </div>
+                          {cyc.decline_reason && (
+                            <p className="text-text-secondary">
+                              Decline reason: <span className="text-text-primary">{cyc.decline_reason}</span>
+                            </p>
+                          )}
+                        </div>
+                        <div className="text-text-muted font-mono shrink-0 text-[11px]">
+                          {cyc.assigned_at
+                            ? `Assigned ${new Date(cyc.assigned_at).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })}`
+                            : ''}
+                          {cyc.responded_at
+                            ? ` • ${outcomeLower === 'declined' ? 'Declined' : 'Responded'} ${new Date(cyc.responded_at).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })}`
+                            : ''}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
 
             {/* Discussion & Triage Feed */}
             <div className="bg-surface-card rounded-xl p-space-lg shadow-sm space-y-space-lg">
@@ -1270,6 +1489,7 @@ export const TicketDetailsPage = () => {
                 <TicketCommentBox
                   ticketId={id}
                   onCommentAdded={fetchTicket}
+                  canPostInternal={canUserPostInternalComment(currentUser, ticket)}
                 />
               )}
             </div>
@@ -1326,9 +1546,43 @@ export const TicketDetailsPage = () => {
                       {ticket.assignee?.full_name ? ticket.assignee.full_name.slice(0, 2).toUpperCase() : 'UN'}
                     </div>
                     <span className="font-label-md text-label-md text-text-primary font-medium">
-                      {ticket.assignee?.full_name || 'Unassigned'}
+                      {awaitingReassignment
+                        ? 'Unassigned (Awaiting Reassignment)'
+                        : ticket.assignee?.full_name || 'Unassigned'}
                     </span>
                   </div>
+                </div>
+
+                {/* Acknowledgment Status */}
+                <div className="flex items-center justify-between">
+                  <span className="text-text-secondary">Acknowledgment</span>
+                  <span
+                    className={`font-label-sm text-label-sm font-semibold ${
+                      ackStatus === 'declined'
+                        ? 'text-severity-blocker'
+                        : ackStatus === 'pending'
+                        ? 'text-amber-700 dark:text-amber-300'
+                        : 'text-status-resolved'
+                    }`}
+                  >
+                    {ackStatus === 'declined'
+                      ? 'Declined'
+                      : ackStatus === 'pending'
+                      ? 'Pending'
+                      : ticket.ack_at
+                      ? `Accepted (${new Date(ticket.ack_at).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })})`
+                      : 'Accepted'}
+                  </span>
+                </div>
+
+                {/* Work Started */}
+                <div className="flex items-center justify-between">
+                  <span className="text-text-secondary">Work Started</span>
+                  <span className="font-mono text-text-primary">
+                    {ticket.work_started_at
+                      ? new Date(ticket.work_started_at).toLocaleString([], { dateStyle: 'short', timeStyle: 'short' })
+                      : 'Not started'}
+                  </span>
                 </div>
 
                 {/* Project */}
@@ -1391,8 +1645,9 @@ export const TicketDetailsPage = () => {
               ticketId={id}
               project={ticket.project}
               canUpload={!isTicketViewer}
-              initialAttachments={ticket.attachments || []}
+              initialAttachments={ticket.attachments || EMPTY_ATTACHMENTS}
               onAttachmentChange={fetchTicket}
+              skipInitialFetch
             />
 
             {/* Audit Log & Event Trail */}
@@ -1611,16 +1866,16 @@ export const TicketDetailsPage = () => {
             setDeclineError(null);
           }
         }}
-        title="Decline Ticket Handover"
+        title="Decline Ticket Assignment"
         size="md"
       >
         <form onSubmit={handleDeclineSubmit} className="space-y-4">
           <p className="font-body-sm text-body-sm text-text-secondary">
-            Declining returns this ticket to{' '}
+            Declining unassigns this ticket and notifies{' '}
             <span className="font-semibold text-text-primary">
-              {ticket.assigner?.full_name || ticket.assigner?.email || 'unassigned'}
+              {ticket.assigner?.full_name || ticket.assigner?.email || 'your assigner and project lead'}
             </span>{' '}
-            and logs your reason in the ticket history.
+            for reassignment while keeping the ticket status unchanged.
           </p>
 
           {declineError && (

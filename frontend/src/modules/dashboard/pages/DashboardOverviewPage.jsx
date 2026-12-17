@@ -277,6 +277,23 @@ export const DashboardOverviewPage = () => {
         }
       }
 
+      const isUnfiltered = !params || Object.keys(params).length === 0;
+      if (
+        isUnfiltered &&
+        typeof window !== 'undefined' &&
+        (mRes.status === 'fulfilled' || ptRes.status === 'fulfilled')
+      ) {
+        window.dispatchEvent(
+          new CustomEvent('dashboard-badges-synced', {
+            detail: {
+              open_tickets: mRes.status === 'fulfilled' ? mRes.value?.open_tickets : undefined,
+              sla_breached: mRes.status === 'fulfilled' ? mRes.value?.sla_breached : undefined,
+              priorityCount: ptRes.status === 'fulfilled' && Array.isArray(ptRes.value) ? ptRes.value.length : undefined,
+            },
+          })
+        );
+      }
+
       if (tbRes.status === 'fulfilled' && isValidTasksBreakdown(tbRes.value)) {
         setTasksBreakdown(tbRes.value);
       }
@@ -315,7 +332,7 @@ export const DashboardOverviewPage = () => {
     syncRefreshTimerRef.current = setTimeout(() => {
       syncRefreshTimerRef.current = null;
       fetchDashboardDataRef.current?.({ background: true });
-    }, 150);
+    }, 300);
   }, []);
 
   // Reset cached state if authenticated user or organization changes
@@ -373,10 +390,11 @@ export const DashboardOverviewPage = () => {
 
     const handleAuthUserUpdated = (e) => {
       if (e?.detail) {
-        setCurrentUser(e.detail);
+        setCurrentUser((prev) => (prev ? { ...prev, ...e.detail } : e.detail));
       }
     };
     window.addEventListener('auth-user-updated', handleAuthUserUpdated);
+    window.addEventListener('user-profile-updated', handleAuthUserUpdated);
 
     const isEventInActiveOrg = (evt) => {
       const eventOrg = evt?.workspace_id || evt?.organization_id || evt?.data?.organization_id || evt?.task?.organization_id;
@@ -470,6 +488,7 @@ export const DashboardOverviewPage = () => {
     return () => {
       isMounted = false;
       window.removeEventListener('auth-user-updated', handleAuthUserUpdated);
+      window.removeEventListener('user-profile-updated', handleAuthUserUpdated);
       window.removeEventListener('task-created', handleLocalSync);
       window.removeEventListener('task-updated', handleLocalSync);
       window.removeEventListener('task-deleted', handleLocalSync);

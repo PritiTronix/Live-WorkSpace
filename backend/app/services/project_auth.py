@@ -12,7 +12,7 @@ Single source of truth for:
 """
 from __future__ import annotations
 
-from typing import List, Optional, Set
+from typing import Dict, Iterable, List, Optional, Set
 
 from fastapi import HTTPException, status
 from sqlalchemy import exists, or_, select
@@ -201,9 +201,14 @@ async def get_project_member_role(
     project: Optional[Project],
     user: Optional[User],
 ) -> Optional[str]:
-    """Return user's persisted lowercase role within `project`, or None."""
+    """Return user's persisted lowercase role within `project`, cached per-request on `db.info`."""
     if not project or not user:
         return None
+    cache = db.info.setdefault("_project_member_role_cache", {}) if hasattr(db, "info") else None
+    cache_key = (project.id, user.id)
+    if cache is not None and cache_key in cache:
+        return cache[cache_key]
+
     res = await db.execute(
         select(ProjectMember.role).where(
             ProjectMember.project_id == project.id,
@@ -211,9 +216,76 @@ async def get_project_member_role(
         )
     )
     raw = res.scalars().first()
-    if not isinstance(raw, str):
-        return None
-    return raw.strip().lower() or None
+    role_val = raw.strip().lower() or None if isinstance(raw, str) else None
+    if cache is not None:
+        cache[cache_key] = role_val
+    return role_val
+
+
+def invalidate_request_project_role_cache(
+    db: Optional[AsyncSession],
+    project_id: Optional[str] = None,
+    user_id: Optional[str] = None,
+) -> None:
+    """Clear per-session project role memoization after membership mutations."""
+    if db is None or not hasattr(db, "info"):
+        return
+    cache = db.info.get("_project_member_role_cache")
+    if not isinstance(cache, dict):
+        return
+    if project_id and user_id:
+        cache.pop((project_id, user_id), None)
+    else:
+        cache.clear()
+
+
+async def get_user_project_roles_map(
+    db: AsyncSession,
+    project_ids: Iterable[str],
+    user: Optional[User],
+) -> Dict[str, Optional[str]]:
+    """Batch-fetch persisted ProjectMember roles for `user` across `project_ids` in a single query."""
+    clean_ids = list({pid for pid in project_ids if pid})
+    if not clean_ids or not user:
+        return {}
+    res = await db.execute(
+        select(ProjectMember.project_id, ProjectMember.role).where(
+            ProjectMember.project_id.in_(clean_ids),
+            ProjectMember.user_id == user.id,
+        )
+    )
+    roles_map: Dict[str, Optional[str]] = {}
+    for pid, raw in res.all():
+        roles_map[pid] = raw.strip().lower() or None if isinstance(raw, str) else None
+    return roles_map
+
+
+def is_effective_project_viewer_from_role(
+    project: Optional[Project],
+    current_user: User,
+    pm_role: Optional[str],
+) -> bool:
+    """Evaluate read-only Viewer status synchronously using a pre-fetched project role."""
+    org_id = project.organization_id if project else current_user.organization_id
+    org_role = normalize_org_role(
+        get_user_org_role_sync(current_user, org_id) if org_id else current_user.role
+    )
+    if org_role == "owner":
+        return False
+
+    if project is None:
+        return org_role == "viewer"
+
+    if project.lead_id and project.lead_id == current_user.id:
+        return False
+
+    if pm_role == "viewer":
+        return True
+
+    if org_role == "viewer":
+        return pm_role not in CONTRIBUTOR_PROJECT_ROLES
+
+    return False
 
 
 async def is_effective_project_viewer(
@@ -242,13 +314,7 @@ async def is_effective_project_viewer(
         return False
 
     pm_role = await get_project_member_role(db, project, current_user)
-    if pm_role == "viewer":
-        return True
-
-    if org_role == "viewer":
-        return pm_role not in CONTRIBUTOR_PROJECT_ROLES
-
-    return False
+    return is_effective_project_viewer_from_role(project, current_user, pm_role)
 
 
 async def ensure_project_write_access(
@@ -257,11 +323,12 @@ async def ensure_project_write_access(
     current_user: User,
     *,
     action_label: str = "modify workspace content",
+    verified_accessible: bool = False,
 ) -> None:
     """
     Raise 404 if project is inaccessible and 403 if the user is effectively read-only (org or project Viewer).
     """
-    if project is not None and not await is_project_accessible(db, project, current_user):
+    if not verified_accessible and project is not None and not await is_project_accessible(db, project, current_user):
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Project not found or not accessible in your organization.",

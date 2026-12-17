@@ -239,18 +239,28 @@ async def test_creator_manager_and_team_lead_full_ticket_lifecycle_without_owner
         )
         assert r_reassign.status_code == 200
         reassigned = r_reassign.json()
-        assert reassigned["status"] == "passed"
+        assert reassigned["status"] == "open"
+        assert reassigned["ack_status"] == "pending"
         assert reassigned["assignee_id"] == other_member_id
         assert reassigned["can_manage_ticket"] is True
 
-        # 4. Assignee accepts, then passes back to creator Manager/Lead for verification
+        # 4. Assignee acknowledges (status remains open), starts work (status -> in_progress), then passes back
         r_accept = await client.post(
             f"/api/v1/tickets/{t_id}/accept",
             headers=_headers(governance_env, "employee"),
             json={"version": reassigned["version"]},
         )
         assert r_accept.status_code == 200
-        v_accepted = r_accept.json()["version"]
+        assert r_accept.json()["status"] == "open"
+
+        r_start = await client.post(
+            f"/api/v1/tickets/{t_id}/start-work",
+            headers=_headers(governance_env, "employee"),
+            json={"version": r_accept.json()["version"]},
+        )
+        assert r_start.status_code == 200
+        assert r_start.json()["status"] == "in_progress"
+        v_accepted = r_start.json()["version"]
 
         r_pass_back = await client.post(
             f"/api/v1/tickets/{t_id}/pass",
@@ -409,12 +419,13 @@ async def test_non_creator_manager_and_lead_keep_verify_close_but_cannot_reopen_
             )
             assert r_patch_assign.status_code == 403
 
-        # Member passes ticket to non-creator Manager -> Manager CAN still Verify & Close
-        await client.post(
-            f"/api/v1/tickets/{t_id}/accept",
+        # Member starts work on self-assigned ticket, then passes ticket to non-creator Manager -> Manager CAN still Verify & Close
+        r_mem_sw = await client.post(
+            f"/api/v1/tickets/{t_id}/start-work",
             headers=_headers(governance_env, "member"),
             json={},
         )
+        assert r_mem_sw.status_code == 200
         r_pass = await client.post(
             f"/api/v1/tickets/{t_id}/pass",
             headers=_headers(governance_env, "member"),
@@ -521,6 +532,11 @@ async def test_ordinary_roles_and_admin_receive_no_creator_governance_permission
                 "assignee_id": governance_env["ids"]["owner"],
                 "message": "Owner taking ticket to close it.",
             },
+        )
+        await client.post(
+            f"/api/v1/tickets/{t_id}/start-work",
+            headers=_headers(governance_env, "owner"),
+            json={},
         )
         r_close = await client.post(
             f"/api/v1/tickets/{t_id}/close",
@@ -693,6 +709,11 @@ async def test_creator_role_revocation_enforced_by_backend(governance_env):
                 "message": "Owner fallback takes verification when creator lost eligibility.",
             },
         )
+        await client.post(
+            f"/api/v1/tickets/{t_mgr_id}/start-work",
+            headers=_headers(governance_env, "owner"),
+            json={},
+        )
         r_owner_close = await client.post(
             f"/api/v1/tickets/{t_mgr_id}/close",
             headers=_headers(governance_env, "owner"),
@@ -809,6 +830,12 @@ async def test_handover_owner_workflow_and_fallback_when_creator_ineligible(gove
             json={},
         )
         assert r_acc.status_code == 200
+        r_own_start = await client.post(
+            f"/api/v1/tickets/{own_tkt_id}/start-work",
+            headers=_headers(governance_env, "member"),
+            json={},
+        )
+        assert r_own_start.status_code == 200
 
         r_pass_owner = await client.post(
             f"/api/v1/tickets/{own_tkt_id}/pass",
@@ -854,6 +881,11 @@ async def test_handover_owner_workflow_and_fallback_when_creator_ineligible(gove
 
         await client.post(
             f"/api/v1/tickets/{mgr_tkt_id}/accept",
+            headers=_headers(governance_env, "member"),
+            json={},
+        )
+        await client.post(
+            f"/api/v1/tickets/{mgr_tkt_id}/start-work",
             headers=_headers(governance_env, "member"),
             json={},
         )

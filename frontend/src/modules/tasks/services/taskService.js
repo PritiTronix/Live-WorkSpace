@@ -12,24 +12,75 @@ import {
 import { subscribeToManagedWebSocket } from '../../../utils/wsConnectionManager';
 
 const BASE = '/tasks';
+const inFlightTaskGets = new Map();
+
+function getTaskRequestScopeKey() {
+  try {
+    const user = authService?.getCurrentUserSync?.();
+    if (!user) return 'anon';
+    const userId = user.id || 'unknown';
+    const orgId = user.organization_id || user.active_organization_id || user.workspace_id || 'no-org';
+    return `${userId}:${orgId}`;
+  } catch {
+    return 'anon';
+  }
+}
+
+export function clearInFlightTaskGets() {
+  inFlightTaskGets.clear();
+}
+
+if (typeof window !== 'undefined') {
+  const handleTaskScopeReset = () => clearInFlightTaskGets();
+  window.addEventListener('auth-session-expired', handleTaskScopeReset);
+  window.addEventListener('workspace-access-revoked', handleTaskScopeReset);
+  window.addEventListener('auth-user-updated', handleTaskScopeReset);
+}
+
+function coalesceTaskGet(key, fn) {
+  const scopedKey = `${getTaskRequestScopeKey()}|${key}`;
+  if (inFlightTaskGets.has(scopedKey)) {
+    return inFlightTaskGets.get(scopedKey);
+  }
+  const promise = Promise.resolve()
+    .then(fn)
+    .finally(() => {
+      if (inFlightTaskGets.get(scopedKey) === promise) {
+        inFlightTaskGets.delete(scopedKey);
+      }
+    });
+  inFlightTaskGets.set(scopedKey, promise);
+  return promise;
+}
+
+function stableParamsKey(params = {}) {
+  const entries = Object.entries(params || {})
+    .filter(([, v]) => v !== undefined && v !== null && v !== '')
+    .sort(([a], [b]) => a.localeCompare(b));
+  return JSON.stringify(entries);
+}
 
 export const taskService = {
   list: async (params = {}) => {
-    try {
-      const res = await apiClient.get(BASE, { params });
-      return res.data;
-    } catch {
-      return { items: [], total: 0, page: 1, page_size: 25 };
-    }
+    return coalesceTaskGet(`list:${stableParamsKey(params)}`, async () => {
+      try {
+        const res = await apiClient.get(BASE, { params });
+        return res.data;
+      } catch {
+        return { items: [], total: 0, page: 1, page_size: 25 };
+      }
+    });
   },
 
   listMy: async (params = {}) => {
-    try {
-      const res = await apiClient.get(`${BASE}/my`, { params });
-      return res.data;
-    } catch {
-      return { items: [], total: 0, page: 1, page_size: 25 };
-    }
+    return coalesceTaskGet(`listMy:${stableParamsKey(params)}`, async () => {
+      try {
+        const res = await apiClient.get(`${BASE}/my`, { params });
+        return res.data;
+      } catch {
+        return { items: [], total: 0, page: 1, page_size: 25 };
+      }
+    });
   },
 
   get: async (taskId) => {
@@ -115,15 +166,17 @@ export const taskService = {
   },
 
   listLinkedTickets: async (taskId) => {
-    try {
-      const res = await apiClient.get(`${BASE}/${taskId}/tickets`);
-      if (res.data?.items) return res.data.items;
-      if (Array.isArray(res.data)) return res.data;
-      const fallback = await apiClient.get('/tickets', { params: { task_id: taskId } });
-      return Array.isArray(fallback.data) ? fallback.data : fallback.data?.items || [];
-    } catch {
-      return [];
-    }
+    return coalesceTaskGet(`linked:${taskId}`, async () => {
+      try {
+        const res = await apiClient.get(`${BASE}/${taskId}/tickets`);
+        if (res.data?.items) return res.data.items;
+        if (Array.isArray(res.data)) return res.data;
+        const fallback = await apiClient.get('/tickets', { params: { task_id: taskId } });
+        return Array.isArray(fallback.data) ? fallback.data : fallback.data?.items || [];
+      } catch {
+        return [];
+      }
+    });
   },
 
   linkTicket: async (taskId, ticketId) => {

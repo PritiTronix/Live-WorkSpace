@@ -6,11 +6,13 @@ import time
 import asyncio
 import logging
 from pathlib import Path
-from typing import List, Optional, Dict
+from typing import Any, Dict, List, Optional, Tuple
 from datetime import datetime, timedelta, timezone
 from fastapi import (
     APIRouter,
+    BackgroundTasks,
     Depends,
+    Header,
     HTTPException,
     Query,
     WebSocket,
@@ -19,8 +21,9 @@ from fastapi import (
     File,
     status,
 )
-from sqlalchemy import select, and_, or_, desc, func, update, delete
-from sqlalchemy.orm import selectinload, noload
+from sqlalchemy import select, and_, or_, desc, func, update, delete, inspect as sa_inspect
+from sqlalchemy.orm import joinedload, selectinload, noload
+from sqlalchemy.orm.attributes import set_committed_value
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.exc import IntegrityError
 from backend.app.core.config import settings
@@ -36,6 +39,7 @@ from backend.app.services.sla import (
     compute_ticket_ack_info,
     compute_ticket_sla_details,
     extract_ticket_lifecycle_timestamps,
+    get_acknowledgment_target_minutes,
     get_first_response_target_minutes,
     get_resolution_target_minutes,
     is_active_sla_breach,
@@ -79,6 +83,7 @@ from backend.app.models import (
     TicketAttachment,
     TicketActivity,
     TicketHandoff,
+    TicketAssignmentHistory,
     AuditLog,
     Notification,
     Task,
@@ -100,12 +105,14 @@ from backend.app.schemas import (
     TicketReopenRequest,
     TicketCloseRequest,
     TicketAcceptRequest,
+    TicketStartWorkRequest,
     TicketDeclineRequest,
     TicketPassRequest,
     TicketHoldRequest,
     TicketResumeRequest,
     TicketOwnerReassignRequest,
     TicketRead,
+    TicketAssignmentHistoryRead,
     SLATicketSummary,
     TicketRCASummary,
     TicketStats,
@@ -137,13 +144,642 @@ from backend.app.services.project_auth import (
     ensure_project_write_access,
     get_accessible_project_or_404,
     get_restricted_project_authorized_user_ids,
+    get_user_project_roles_map,
     is_effective_project_viewer,
+    is_effective_project_viewer_from_role,
     is_project_accessible,
     is_restricted_project,
 )
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
+
+_CREATE_TICKET_IDEMPOTENCY_TTL_SECONDS = 600.0
+_CREATE_TICKET_IDEMPOTENCY_MAX_ENTRIES = 512
+_create_ticket_idempotency_cache: Dict[Tuple[str, str, str], Tuple[float, TicketRead]] = {}
+_create_ticket_idempotency_inflight: Dict[Tuple[str, str, str], asyncio.Future] = {}
+
+
+def _prune_create_ticket_idempotency_cache(now_mono: float) -> None:
+    expired = [
+        k for k, (expires_at, _) in _create_ticket_idempotency_cache.items()
+        if expires_at <= now_mono
+    ]
+    for k in expired:
+        _create_ticket_idempotency_cache.pop(k, None)
+    while len(_create_ticket_idempotency_cache) >= _CREATE_TICKET_IDEMPOTENCY_MAX_ENTRIES:
+        oldest_key = next(iter(_create_ticket_idempotency_cache))
+        _create_ticket_idempotency_cache.pop(oldest_key, None)
+
+
+async def _deliver_ticket_creation_emails(
+    *,
+    ticket_id: str,
+    ticket_number: str,
+    title: str,
+    severity: str,
+    project_name: str,
+    actor_name: str,
+    ack_required: bool,
+    due_label: Optional[str],
+    assign_email_recipients: List[EmailRecipient],
+    p0_email_recipients: List[EmailRecipient],
+) -> None:
+    """Post-commit background notification dispatcher with structured observability."""
+    try:
+        if assign_email_recipients:
+            await dispatch_assignment_emails(
+                assign_email_recipients,
+                entity_type="ticket",
+                item_number=ticket_number,
+                title=title,
+                project_name=project_name,
+                actor_name=actor_name,
+                event_heading="New Ticket Assigned to You",
+                summary_text=f"{actor_name} assigned ticket {ticket_number} ({title}) to you.",
+                target_route=f"/workspace/tickets/{ticket_id}",
+                action_label="Open & Acknowledge Ticket",
+                priority_or_severity=severity,
+                ack_required=ack_required,
+                due_label=due_label,
+                event_tag="ticket_assigned",
+            )
+        if p0_email_recipients:
+            await dispatch_generic_notification_emails(
+                p0_email_recipients,
+                subject=f"[P0 Blocker] {ticket_number}: {title}",
+                heading=f"P0 Blocker Ticket Created: {ticket_number}",
+                summary_text=f"{actor_name} reported a P0 blocker ticket in {project_name}: {title}.",
+                target_route=f"/workspace/tickets/{ticket_id}",
+                action_label="Inspect Blocker Ticket",
+                details=[("Ticket", f"{ticket_number} — {title}"), ("Project", project_name), ("Severity", "BLOCKER")],
+                badge_text="P0 Blocker",
+                badge_tone="danger",
+                event_tag="p0_created",
+            )
+    except Exception as exc:
+        logger.error(
+            "Post-commit ticket notification dispatch failed cleanly for %s (%s): %s",
+            ticket_number,
+            ticket_id,
+            type(exc).__name__,
+        )
+
+
+async def _deliver_ticket_decline_emails(
+    *,
+    ticket_id: str,
+    ticket_number: str,
+    title: str,
+    severity: str,
+    project_name: str,
+    actor_name: str,
+    decline_reason_plain: str,
+    recipients: List[EmailRecipient],
+) -> None:
+    """Post-commit background email dispatcher for declined ticket assignments."""
+    if not recipients:
+        return
+    try:
+        summary = (
+            f"{actor_name} declined ticket {ticket_number} ({title}). "
+            f"Reason: {decline_reason_plain}. Reassignment is required."
+        )
+        await dispatch_generic_notification_emails(
+            recipients,
+            subject=f"[{ticket_number}] Assignment Declined — Reassignment Required",
+            heading="Ticket Assignment Declined",
+            summary_text=summary,
+            target_route=f"/workspace/tickets/{ticket_id}",
+            action_label="Review & Reassign Ticket",
+            details=[
+                ("Ticket", f"{ticket_number} — {title}"),
+                ("Project", project_name),
+                ("Severity", (severity or "major").upper()),
+                ("Declined By", actor_name),
+                ("Decline Reason", decline_reason_plain),
+                ("Action Required", "Reassignment Required"),
+            ],
+            badge_text="Awaiting Reassignment",
+            badge_tone="warning",
+            event_tag="ticket_declined",
+        )
+    except Exception as exc:
+        logger.error(
+            "Post-commit ticket decline notification dispatch failed cleanly for %s (%s): %s",
+            ticket_number,
+            ticket_id,
+            type(exc).__name__,
+        )
+
+
+async def _deliver_ticket_reassign_emails(
+    *,
+    ticket_id: str,
+    ticket_number: str,
+    title: str,
+    severity: str,
+    project_name: str,
+    actor_name: str,
+    reassign_actor_title: str,
+    msg: str,
+    due_label: Optional[str],
+    target_email_recs: List[EmailRecipient],
+    other_email_recs: List[EmailRecipient],
+    other_body: str,
+) -> None:
+    """Post-commit background email dispatcher for ticket reassignments."""
+    try:
+        if target_email_recs:
+            await dispatch_assignment_emails(
+                target_email_recs,
+                entity_type="ticket",
+                item_number=ticket_number,
+                title=title,
+                project_name=project_name,
+                actor_name=actor_name,
+                event_heading="Ticket Reassigned to You",
+                summary_text=f"{reassign_actor_title} reassigned ticket {ticket_number} to you: {msg[:300]}",
+                target_route=f"/workspace/tickets/{ticket_id}",
+                action_label="Open & Acknowledge Ticket",
+                priority_or_severity=severity,
+                ack_required=True,
+                due_label=due_label,
+                event_tag="ticket_reassigned",
+            )
+        if other_email_recs:
+            await dispatch_generic_notification_emails(
+                other_email_recs,
+                subject=f"[{ticket_number}] Ticket Reassigned",
+                heading="Ticket Reassigned",
+                summary_text=other_body,
+                target_route=f"/workspace/tickets/{ticket_id}",
+                action_label="View Ticket",
+                details=[("Ticket", f"{ticket_number} — {title}"), ("Project", project_name)],
+                badge_text="Reassigned",
+                badge_tone="neutral",
+                event_tag="ticket_status_transition",
+            )
+    except Exception as exc:
+        logger.error(
+            "Post-commit ticket reassign notification dispatch failed cleanly for %s (%s): %s",
+            ticket_number,
+            ticket_id,
+            type(exc).__name__,
+        )
+
+
+def _is_qualifying_first_response_comment(
+    ticket: Ticket,
+    *,
+    author_id: str,
+    is_internal: bool,
+    content_text: str,
+    has_attachments: bool,
+) -> bool:
+    """
+    Determine whether a newly posted ticket comment satisfies First-Response SLA:
+    - Never satisfies when marked private/internal.
+    - Never overwrites an already-recorded first_response_at or applies to terminal tickets.
+    - Requires meaningful text content or at least one attachment.
+    - Must come from an authorized responder visible to the reporter (a reporter commenting
+      on their own ticket does not satisfy responder SLA unless they are also the assignee).
+    """
+    if is_internal:
+        return False
+    if ticket.first_response_at is not None:
+        return False
+    if (ticket.status or "").strip().lower() in ("resolved", "closed"):
+        return False
+    if not content_text and not has_attachments:
+        return False
+    if ticket.reporter_id and author_id == ticket.reporter_id and ticket.assignee_id != author_id:
+        return False
+    return True
+
+
+async def _resolve_decline_notification_recipients(
+    db: AsyncSession,
+    ticket: Ticket,
+    *,
+    actor_id: str,
+    prev_assigner_id: Optional[str] = None,
+) -> List[str]:
+    """
+    Collect deduplicated, tenant-isolated user IDs to notify when a pending assignment is declined:
+    1. Assigner responsible for the declined assignment.
+    2. Project lead and project managers/leads on the ticket's project.
+    3. Org-level managers/leads (subject to restricted project access).
+    4. Fallback to active org owners/admins when no responsible assigner/manager/lead exists.
+    Excludes the declining actor.
+    """
+    if not ticket.project:
+        return []
+    org_id = ticket.project.organization_id
+    candidates: List[str] = []
+
+    if prev_assigner_id:
+        candidates.append(prev_assigner_id)
+    if ticket.assigned_by:
+        candidates.append(ticket.assigned_by)
+    if ticket.project.lead_id:
+        candidates.append(ticket.project.lead_id)
+
+    pm_res = await db.execute(
+        select(ProjectMember.user_id, ProjectMember.role).where(
+            ProjectMember.project_id == ticket.project_id,
+        )
+    )
+    pm_roles_map: Dict[str, str] = {}
+    for uid, role in pm_res.all():
+        r = (role or "").strip().lower()
+        pm_roles_map[uid] = r
+        if r in ("manager", "project_manager", "lead", "owner"):
+            candidates.append(uid)
+
+    org_mgr_res = await db.execute(
+        select(Membership.user_id, Membership.role).where(
+            Membership.organization_id == org_id,
+            Membership.status == "active",
+            Membership.role.in_(["manager", "project_manager", "lead"]),
+        )
+    )
+    for uid, _ in org_mgr_res.all():
+        candidates.append(uid)
+
+    # Verify active org membership & exclude actor_id + restricted non-members
+    active_org_res = await db.execute(
+        select(Membership.user_id, Membership.role).where(
+            Membership.organization_id == org_id,
+            Membership.status == "active",
+        )
+    )
+    active_roles: Dict[str, str] = {}
+    for uid, r in active_org_res.all():
+        active_roles[uid] = (r or "").strip().lower()
+
+    authorized_restricted: Optional[set] = None
+    if is_restricted_project(ticket.project):
+        authorized_restricted = set(await get_restricted_project_authorized_user_ids(db, ticket.project))
+
+    def _eligible(uid: Optional[str]) -> bool:
+        if not uid or uid == actor_id or uid not in active_roles:
+            return False
+        org_role = active_roles[uid]
+        if org_role == "viewer":
+            return False
+        pm_role = pm_roles_map.get(uid)
+        is_project_lead = bool(ticket.project.lead_id and ticket.project.lead_id == uid)
+        if pm_role == "viewer" and not is_project_lead and org_role != "owner":
+            return False
+        if authorized_restricted is not None and uid not in authorized_restricted and org_role != "owner":
+            return False
+        return True
+
+    deduped: List[str] = []
+    seen = set()
+    for uid in candidates:
+        if _eligible(uid) and uid not in seen:
+            seen.add(uid)
+            deduped.append(uid)
+
+    if not deduped:
+        for uid, role in active_roles.items():
+            if role in ("owner", "admin") and _eligible(uid) and uid not in seen:
+                seen.add(uid)
+                deduped.append(uid)
+
+    return deduped
+
+
+def _capture_legacy_pending_snapshot(ticket: Ticket) -> Optional[Dict[str, Any]]:
+    """
+    Capture pre-mutation pending assignment metadata before SQL UPDATE synchronization,
+    so pre-031 pending assignments without an initial TicketAssignmentHistory row close cleanly
+    using only real timestamps (never fabricated).
+    """
+    if (
+        (getattr(ticket, "ack_status", None) or "").strip().lower() != "pending"
+        or not ticket.assignee_id
+        or ticket.assigned_at is None
+    ):
+        return None
+    assigned_utc = _as_utc(ticket.assigned_at)
+    if assigned_utc is None:
+        return None
+    org_id = ticket.project.organization_id if getattr(ticket, "project", None) is not None else None
+    return {
+        "organization_id": org_id,
+        "assignee_id": ticket.assignee_id,
+        "assigned_by_id": ticket.assigned_by,
+        "assigned_at": assigned_utc,
+        "assignment_kind": "handoff" if (ticket.status or "").strip().lower() == "passed" else "assign",
+        "assignment_key": compute_ticket_assignment_key(ticket),
+    }
+
+
+async def _close_pending_assignment_history_cycle(
+    db: AsyncSession,
+    ticket: Ticket,
+    *,
+    now: datetime,
+    outcome: str,
+    decline_reason: Optional[str] = None,
+    legacy_pending_snapshot: Optional[Dict[str, Any]] = None,
+) -> None:
+    """Close any currently open pending assignment cycle on this ticket."""
+    pending_res = await db.execute(
+        select(TicketAssignmentHistory)
+        .where(
+            TicketAssignmentHistory.ticket_id == ticket.id,
+            TicketAssignmentHistory.outcome == "pending",
+        )
+        .order_by(desc(TicketAssignmentHistory.cycle_number))
+    )
+    pending_rows = pending_res.scalars().all()
+    if not pending_rows:
+        # Handle legacy pending assignments created before migration 031 (no initial history row)
+        # using real captured assigned_at only — never fabricate historical timestamps.
+        if legacy_pending_snapshot and legacy_pending_snapshot.get("assigned_at") is not None:
+            org_id = legacy_pending_snapshot.get("organization_id")
+            if not org_id:
+                org_id = await db.scalar(select(Project.organization_id).where(Project.id == ticket.project_id))
+            assigned_utc = legacy_pending_snapshot["assigned_at"]
+            assignee_id = legacy_pending_snapshot.get("assignee_id")
+            if org_id and assignee_id:
+                max_cycle_res = await db.execute(
+                    select(func.max(TicketAssignmentHistory.cycle_number)).where(
+                        TicketAssignmentHistory.ticket_id == ticket.id
+                    )
+                )
+                next_cycle = int(max_cycle_res.scalar() or 0) + 1
+                resp_secs = max(0, int((now - assigned_utc).total_seconds()))
+                row = TicketAssignmentHistory(
+                    id=str(uuid.uuid4()),
+                    ticket_id=ticket.id,
+                    organization_id=org_id,
+                    cycle_number=next_cycle,
+                    assignment_kind=legacy_pending_snapshot.get("assignment_kind") or "assign",
+                    assignee_id=assignee_id,
+                    assigned_by_id=legacy_pending_snapshot.get("assigned_by_id"),
+                    assignment_key=legacy_pending_snapshot.get("assignment_key") or compute_ticket_assignment_key(ticket),
+                    assigned_at=assigned_utc,
+                    ack_target_minutes=None,
+                    ack_deadline=None,
+                    outcome=outcome,
+                    responded_at=now,
+                    response_seconds=resp_secs,
+                    was_overdue=False,
+                    decline_reason=decline_reason if outcome == "declined" else None,
+                    created_at=assigned_utc,
+                )
+                db.add(row)
+        return
+    for idx, row in enumerate(pending_rows):
+        row_outcome = outcome if idx == 0 else "superseded"
+        assigned_utc = _as_utc(row.assigned_at) or now
+        resp_secs = max(0, int((now - assigned_utc).total_seconds()))
+        deadline_utc = _as_utc(row.ack_deadline)
+        was_over = bool(deadline_utc is not None and now > deadline_utc)
+        row.outcome = row_outcome
+        row.responded_at = now
+        row.response_seconds = resp_secs
+        row.was_overdue = was_over
+        if row_outcome == "declined" and decline_reason is not None:
+            row.decline_reason = decline_reason
+
+
+async def _open_assignment_history_cycle(
+    db: AsyncSession,
+    *,
+    ticket: Ticket,
+    organization_id: str,
+    assignment_kind: str,
+    assignee_id: Optional[str],
+    assigned_by_id: Optional[str],
+    assignment_key: str,
+    assigned_at: datetime,
+    outcome: str = "pending",
+    responded_at: Optional[datetime] = None,
+    ack_limit_minutes: Optional[int] = None,
+    ack_deadline: Optional[datetime] = None,
+) -> Optional[TicketAssignmentHistory]:
+    """Create a new TicketAssignmentHistory cycle after closing any superseded pending cycle."""
+    if not assignee_id:
+        return None
+    max_cycle_res = await db.execute(
+        select(func.max(TicketAssignmentHistory.cycle_number)).where(
+            TicketAssignmentHistory.ticket_id == ticket.id
+        )
+    )
+    next_cycle = int(max_cycle_res.scalar() or 0) + 1
+    row = TicketAssignmentHistory(
+        id=str(uuid.uuid4()),
+        ticket_id=ticket.id,
+        organization_id=organization_id,
+        cycle_number=next_cycle,
+        assignment_kind=assignment_kind,
+        assignee_id=assignee_id,
+        assigned_by_id=assigned_by_id,
+        assignment_key=assignment_key,
+        assigned_at=assigned_at,
+        ack_target_minutes=ack_limit_minutes,
+        ack_deadline=ack_deadline,
+        outcome=outcome,
+        responded_at=responded_at,
+        response_seconds=0 if outcome == "accepted" and responded_at == assigned_at else None,
+        was_overdue=False,
+        decline_reason=None,
+        created_at=assigned_at,
+    )
+    db.add(row)
+    return row
+
+
+def _evaluate_internal_comment_access(
+    *,
+    user_id: str,
+    org_role: Optional[str],
+    pm_role: Optional[str],
+    ticket: Ticket,
+    restricted_allowed: Optional[set] = None,
+) -> bool:
+    """
+    Core rule deciding whether user_id may read/write internal comments on ticket:
+    - Org owners always have access within their organization.
+    - Effective project/org viewers are always blocked.
+    - Non-member users on restricted projects are blocked.
+    - Non-assignee, non-governance ticket reporters are blocked.
+    """
+    project = getattr(ticket, "project", None)
+    if not user_id or not project or not org_role:
+        return False
+    norm_org = (org_role or "").strip().lower()
+    norm_pm = (pm_role or "").strip().lower() if pm_role is not None else None
+    is_proj_lead = bool(project.lead_id and project.lead_id == user_id)
+
+    if norm_org == "owner":
+        return True
+    if restricted_allowed is not None and user_id not in restricted_allowed and not is_proj_lead:
+        return False
+    if norm_org == "viewer" or (norm_pm == "viewer" and not is_proj_lead):
+        return False
+
+    is_governance = (
+        is_proj_lead
+        or norm_pm in ("owner", "manager", "project_manager", "lead")
+        or norm_org in ("manager", "project_manager", "lead")
+    )
+    if ticket.reporter_id == user_id and ticket.assignee_id != user_id and not is_governance:
+        return False
+    return True
+
+
+async def can_user_access_internal_comments(
+    db: AsyncSession,
+    user: Optional[User],
+    ticket: Optional[Ticket],
+) -> bool:
+    """Verify whether user is authorized to view or post internal responder notes on ticket."""
+    if not user or not ticket or not getattr(ticket, "project", None):
+        return False
+    project = ticket.project
+    org_role = get_user_org_role_sync(user, project.organization_id)
+    if not org_role:
+        return False
+    if org_role == "owner":
+        return True
+
+    # Look up project member role cleanly (reuse loaded project.members or request cache)
+    pm_role: Optional[str] = None
+    proj_insp = sa_inspect(project)
+    if "members" not in proj_insp.unloaded:
+        for pm in project.members or []:
+            if pm.user_id == user.id:
+                pm_role = (pm.role or "").strip().lower()
+                break
+    else:
+        cache = db.info.setdefault("_internal_pm_role_cache", {}) if hasattr(db, "info") else None
+        cache_key = (project.id, user.id)
+        if cache is not None and cache_key in cache:
+            pm_role = cache[cache_key]
+        else:
+            pm_val = await db.scalar(
+                select(ProjectMember.role).where(
+                    ProjectMember.project_id == project.id,
+                    ProjectMember.user_id == user.id,
+                )
+            )
+            pm_role = (pm_val or "").strip().lower() if pm_val is not None else None
+            if cache is not None:
+                cache[cache_key] = pm_role
+
+    restricted_allowed: Optional[set] = None
+    if is_restricted_project(project):
+        restricted_allowed = set(await get_restricted_project_authorized_user_ids(db, project))
+
+    return _evaluate_internal_comment_access(
+        user_id=user.id,
+        org_role=org_role,
+        pm_role=pm_role,
+        ticket=ticket,
+        restricted_allowed=restricted_allowed,
+    )
+
+
+async def _resolve_internal_comment_ws_user_ids(
+    db: AsyncSession,
+    ticket: Ticket,
+) -> List[str]:
+    """Return active organization user IDs authorized to receive internal comment WS events."""
+    project = getattr(ticket, "project", None)
+    if not project:
+        return []
+    org_res = await db.execute(
+        select(Membership.user_id, Membership.role).where(
+            Membership.organization_id == project.organization_id,
+            Membership.status == "active",
+        )
+    )
+    pm_res = await db.execute(
+        select(ProjectMember.user_id, ProjectMember.role).where(
+            ProjectMember.project_id == project.id,
+        )
+    )
+    pm_map: Dict[str, str] = {uid: (r or "").strip().lower() for uid, r in pm_res.all()}
+    restricted_allowed: Optional[set] = None
+    if is_restricted_project(project):
+        restricted_allowed = set(await get_restricted_project_authorized_user_ids(db, project))
+
+    allowed_ids: List[str] = []
+    for uid, org_role in org_res.all():
+        if _evaluate_internal_comment_access(
+            user_id=uid,
+            org_role=org_role,
+            pm_role=pm_map.get(uid),
+            ticket=ticket,
+            restricted_allowed=restricted_allowed,
+        ):
+            allowed_ids.append(uid)
+    return allowed_ids
+
+
+async def _resolve_ticket_ack_target(
+    db: AsyncSession,
+    ticket: Ticket,
+    *,
+    organization_id: str,
+    now: datetime,
+) -> Tuple[Optional[int], Optional[datetime]]:
+    ws_setting = await _load_org_workspace_setting(db, organization_id)
+    proj_sla = None
+    if getattr(ticket, "project", None) is not None and "sla_policy" not in sa_inspect(ticket.project).unloaded:
+        proj_sla = getattr(ticket.project, "sla_policy", None)
+    eff_policy = resolve_effective_sla_policy_for_ticket(
+        ticket,
+        workspace_setting=ws_setting,
+        project_sla_policy=proj_sla,
+    )
+    ack_minutes = get_acknowledgment_target_minutes(
+        getattr(ticket, "severity", None),
+        sla_config=eff_policy,
+        default_minutes=getattr(settings, "TICKET_ACK_DEFAULT_MINUTES", None),
+    )
+    ack_dl = (
+        add_working_minutes(now, ack_minutes, sla_config=eff_policy, workspace_setting=ws_setting)
+        if ack_minutes
+        else None
+    )
+    return ack_minutes, ack_dl
+
+
+async def _load_ticket_detail_for_response(db: AsyncSession, ticket_id: str) -> Optional[Ticket]:
+    # Expire only matching cached Ticket object(s) in the identity map (not User/Membership objects)
+    # so expire_on_commit=False never serves stale ticket columns or unloaded assignment_histories.
+    for obj in list(db.identity_map.values()):
+        if isinstance(obj, Ticket) and getattr(obj, "id", None) == ticket_id:
+            db.expire(obj)
+
+    res = await db.execute(
+        select(Ticket).options(
+            joinedload(Ticket.assignee),
+            joinedload(Ticket.reporter),
+            joinedload(Ticket.assigner),
+            joinedload(Ticket.declined_by),
+            joinedload(Ticket.project).joinedload(Project.sla_policy),
+            joinedload(Ticket.task).joinedload(Task.assignee),
+            joinedload(Ticket.task).joinedload(Task.project),
+            selectinload(Ticket.comments).joinedload(TicketComment.author),
+            selectinload(Ticket.comments).selectinload(TicketComment.attachments).joinedload(TicketAttachment.uploader),
+            selectinload(Ticket.attachments).joinedload(TicketAttachment.uploader),
+            selectinload(Ticket.activities).joinedload(TicketActivity.actor),
+            selectinload(Ticket.handoffs).joinedload(TicketHandoff.from_user),
+            selectinload(Ticket.handoffs).joinedload(TicketHandoff.to_user),
+            selectinload(Ticket.assignment_histories).joinedload(TicketAssignmentHistory.assignee),
+            selectinload(Ticket.assignment_histories).joinedload(TicketAssignmentHistory.assigned_by),
+        ).where(Ticket.id == ticket_id)
+    )
+    return res.unique().scalars().first()
 
 ALLOWED_ATTACHMENT_EXTENSIONS = set(getattr(settings, "ATTACHMENT_ALLOWED_EXTENSIONS", [
     ".png", ".jpg", ".jpeg", ".gif", ".webp",
@@ -248,7 +884,10 @@ async def get_critical_priority_issues(
     sla_breached_count = 0
 
     for t in all_tickets:
-        t_read = _serialize_ticket_read(t, ws_setting=ws_setting, now=now)
+        can_internal_t = await can_user_access_internal_comments(db, current_user, t)
+        t_read = _serialize_ticket_read(
+            t, ws_setting=ws_setting, now=now, include_internal=can_internal_t
+        )
         sla_d = t_read.sla_summary
         is_breached = bool(sla_d.is_breached) if sla_d else is_active_sla_breach(t, now)
         is_approaching = bool(sla_d.is_approaching_breach) if sla_d else False
@@ -328,6 +967,13 @@ async def get_ticket_stats(
     resolved_count = sum(1 for t in tickets if (t.status or "").lower() == "resolved")
     closed_count = sum(1 for t in tickets if (t.status or "").lower() == "closed")
     sla_breached = sum(1 for t in tickets if is_active_sla_breach(t, now, pause_on_hold=policy.pause_on_hold))
+    awaiting_reassignment = sum(
+        1
+        for t in tickets
+        if (getattr(t, "ack_status", None) or "").lower() == "declined"
+        and not t.assignee_id
+        and (t.status or "").lower() not in ("resolved", "closed")
+    )
 
     return TicketStats(
         total=total,
@@ -338,6 +984,7 @@ async def get_ticket_stats(
         resolved=resolved_count,
         closed=closed_count,
         sla_breached=sla_breached,
+        awaiting_reassignment=awaiting_reassignment,
     )
 
 
@@ -384,10 +1031,16 @@ async def _load_org_workspace_setting(
 ) -> Optional[WorkspaceSetting]:
     if not organization_id:
         return None
+    cache = db.info.setdefault("_ws_setting_cache", {}) if hasattr(db, "info") else None
+    if cache is not None and organization_id in cache:
+        return cache[organization_id]
     res = await db.execute(
         select(WorkspaceSetting).where(WorkspaceSetting.organization_id == organization_id)
     )
-    return res.scalars().first()
+    ws_setting = res.scalars().first()
+    if cache is not None:
+        cache[organization_id] = ws_setting
+    return ws_setting
 
 
 async def _load_org_sla_config(db: AsyncSession, organization_id: str) -> Optional[str]:
@@ -400,8 +1053,90 @@ def _serialize_ticket_read(
     *,
     ws_setting: Optional[WorkspaceSetting] = None,
     now: Optional[datetime] = None,
+    include_internal: bool = False,
 ) -> TicketRead:
+    insp = sa_inspect(ticket)
+    raw_histories = []
+    if "assignment_histories" not in insp.unloaded:
+        raw_histories = list(getattr(ticket, "assignment_histories", None) or [])
+
     ticket_read = TicketRead.model_validate(ticket)
+    if not include_internal:
+        internal_comment_ids = {
+            c.id for c in (ticket_read.comments or []) if getattr(c, "is_internal", False)
+        }
+        if ticket_read.comments:
+            ticket_read.comments = [
+                c for c in ticket_read.comments if not getattr(c, "is_internal", False)
+            ]
+        if ticket_read.attachments:
+            ticket_read.attachments = [
+                a for a in ticket_read.attachments if getattr(a, "comment_id", None) not in internal_comment_ids
+            ]
+        if ticket_read.activities:
+            ticket_read.activities = [
+                act for act in ticket_read.activities
+                if (getattr(act, "action", "") or "").lower() != "internal_note_added"
+            ]
+    if raw_histories:
+        hist_items: List[TicketAssignmentHistoryRead] = []
+        for h in raw_histories:
+            h_insp = sa_inspect(h)
+            asg_user = getattr(h, "assignee", None) if "assignee" not in h_insp.unloaded else None
+            by_user = getattr(h, "assigned_by", None) if "assigned_by" not in h_insp.unloaded else None
+            hist_items.append(
+                TicketAssignmentHistoryRead(
+                    id=h.id,
+                    ticket_id=h.ticket_id,
+                    cycle_number=h.cycle_number,
+                    assignment_kind=h.assignment_kind or "assign",
+                    assignee_id=h.assignee_id,
+                    assignee_name=(
+                        (asg_user.display_name or asg_user.full_name or asg_user.email)
+                        if asg_user
+                        else None
+                    ),
+                    assigned_by_id=h.assigned_by_id,
+                    assigned_by_name=(
+                        (by_user.display_name or by_user.full_name or by_user.email)
+                        if by_user
+                        else None
+                    ),
+                    assignment_key=h.assignment_key,
+                    assigned_at=h.assigned_at,
+                    ack_target_minutes=h.ack_target_minutes,
+                    ack_deadline=h.ack_deadline,
+                    outcome=h.outcome or "pending",
+                    responded_at=h.responded_at,
+                    response_seconds=h.response_seconds,
+                    was_overdue=bool(h.was_overdue),
+                    decline_reason=h.decline_reason,
+                    created_at=h.created_at,
+                )
+            )
+        ticket_read.assignment_histories = hist_items
+
+    norm_status = (ticket.status or "open").strip().lower()
+    norm_ack = (getattr(ticket, "ack_status", None) or "accepted").strip().lower()
+    ticket_read.awaiting_reassignment = bool(
+        norm_ack == "declined"
+        and not ticket.assignee_id
+        and norm_status not in ("resolved", "closed")
+    )
+    ticket_read.assignment_key = (
+        compute_ticket_assignment_key(ticket)
+        if (ticket.assignee_id and norm_ack == "pending" and norm_status not in ("resolved", "closed"))
+        else None
+    )
+
+    if ticket_read.handoffs and ticket_read.comments:
+        for h in ticket_read.handoffs:
+            if h.attachments:
+                continue
+            for c in ticket_read.comments:
+                if c.author_id == h.from_user_id and c.content == h.message and c.attachments:
+                    h.attachments = list(c.attachments)
+                    break
     details = compute_ticket_sla_details(
         ticket,
         sla_config=None,
@@ -416,12 +1151,22 @@ async def _build_ticket_read_with_sla(
     db: AsyncSession,
     ticket: Ticket,
     now: Optional[datetime] = None,
+    current_user: Optional[User] = None,
+    include_internal: Optional[bool] = None,
 ) -> TicketRead:
     ws_setting = getattr(ticket, "_cached_ws_setting", None)
     if ws_setting is None and getattr(ticket, "project", None) is not None:
         ws_setting = await _load_org_workspace_setting(db, ticket.project.organization_id)
         ticket._cached_ws_setting = ws_setting
-    return _serialize_ticket_read(ticket, ws_setting=ws_setting, now=now)
+    if include_internal is None:
+        include_internal = (
+            await can_user_access_internal_comments(db, current_user, ticket)
+            if current_user is not None
+            else False
+        )
+    return _serialize_ticket_read(
+        ticket, ws_setting=ws_setting, now=now, include_internal=bool(include_internal)
+    )
 
 
 async def _enrich_and_notify_overdue_ack(
@@ -445,9 +1190,15 @@ async def _enrich_and_notify_overdue_ack(
     org_notif_cfg = parse_org_notification_config(ws_setting.notification_config if ws_setting else None)
 
     for t in tickets:
-        limit_minutes = get_first_response_target_minutes(
+        proj_sla_t = None
+        if getattr(t, "project", None) is not None and "sla_policy" not in sa_inspect(t.project).unloaded:
+            proj_sla_t = getattr(t.project, "sla_policy", None)
+        eff_pol_t = resolve_effective_sla_policy_for_ticket(
+            t, workspace_setting=ws_setting, project_sla_policy=proj_sla_t
+        )
+        limit_minutes = get_acknowledgment_target_minutes(
             t.severity,
-            sla_config=sla_config,
+            sla_config=eff_pol_t,
             default_minutes=default_minutes,
         )
         t._ack_limit_minutes = limit_minutes
@@ -561,18 +1312,16 @@ async def get_filtered_tickets_query(
     query = (
         select(Ticket)
         .options(
-            selectinload(Ticket.assignee),
-            selectinload(Ticket.reporter),
-            selectinload(Ticket.assigner),
-            selectinload(Ticket.project).selectinload(Project.sla_policy),
-            selectinload(Ticket.task).selectinload(Task.assignee),
-            selectinload(Ticket.task).selectinload(Task.project),
-            selectinload(Ticket.comments).selectinload(TicketComment.author),
-            selectinload(Ticket.comments).selectinload(TicketComment.attachments).selectinload(TicketAttachment.uploader),
-            selectinload(Ticket.attachments).selectinload(TicketAttachment.uploader),
-            selectinload(Ticket.activities).selectinload(TicketActivity.actor),
-            selectinload(Ticket.handoffs).selectinload(TicketHandoff.from_user),
-            selectinload(Ticket.handoffs).selectinload(TicketHandoff.to_user),
+            joinedload(Ticket.assignee),
+            joinedload(Ticket.reporter),
+            joinedload(Ticket.assigner),
+            joinedload(Ticket.project).joinedload(Project.sla_policy),
+            joinedload(Ticket.task).joinedload(Task.assignee),
+            joinedload(Ticket.task).joinedload(Task.project),
+            noload(Ticket.comments),
+            noload(Ticket.attachments),
+            noload(Ticket.activities),
+            noload(Ticket.handoffs),
         )
         .join(Ticket.project)
         .where(*org_clauses)
@@ -603,12 +1352,23 @@ async def get_filtered_tickets_query(
 
     if ack and ack.strip().lower() != "all":
         norm_ack = ack.strip().lower()
-        query = query.where(func.lower(Ticket.ack_status) == norm_ack)
-        if norm_ack == "pending":
+        if norm_ack == "awaiting_reassignment":
             query = query.where(
-                Ticket.assignee_id.isnot(None),
+                func.lower(Ticket.ack_status) == "declined",
+                Ticket.assignee_id.is_(None),
                 ~func.lower(Ticket.status).in_(["resolved", "closed"]),
             )
+        else:
+            query = query.where(func.lower(Ticket.ack_status) == norm_ack)
+            if norm_ack == "pending":
+                query = query.where(
+                    Ticket.assignee_id.isnot(None),
+                    ~func.lower(Ticket.status).in_(["resolved", "closed"]),
+                )
+            elif norm_ack == "declined":
+                query = query.where(
+                    ~func.lower(Ticket.status).in_(["resolved", "closed"]),
+                )
 
     if search and search.strip():
         s = f"%{search.strip()}%"
@@ -616,7 +1376,7 @@ async def get_filtered_tickets_query(
 
     query = query.order_by(desc(Ticket.created_at))
     res = await db.execute(query)
-    tickets = res.scalars().all()
+    tickets = res.unique().scalars().all()
 
     await _enrich_and_notify_overdue_ack(db, tickets, organization_id)
 
@@ -864,6 +1624,8 @@ async def _resolve_sla_resolution_minutes(
 @router.post("/", response_model=TicketRead, status_code=status.HTTP_201_CREATED)
 async def create_ticket(
     ticket_in: TicketCreate,
+    background_tasks: BackgroundTasks,
+    x_idempotency_key: Optional[str] = Header(default=None, alias="X-Idempotency-Key"),
     current_user: User = Depends(get_current_active_user),
     db: AsyncSession = Depends(get_db)
 ):
@@ -871,9 +1633,64 @@ async def create_ticket(
     Screen 64: Create a new ticket with concurrency-safe ticket number generation:
     - Verifies project belongs to authenticated user's organization.
     - Protects against simultaneous generation races using database row locking where supported.
-    - Uses controlled retry loop with transaction savepoint on unique constraint conflicts.
-    - Computes next sequence without hardcoded offsets.
+    - Supports X-Idempotency-Key deduplication for concurrent submits and post-timeout retries.
+    - Dispatches transactional emails post-commit without holding DB sessions open or blocking HTTP 201.
     """
+    clean_idem_key = (x_idempotency_key or "").strip()[:128] or None
+    idem_cache_key: Optional[Tuple[str, str, str]] = None
+    owns_idem_future = False
+    idem_future: Optional[asyncio.Future] = None
+    if clean_idem_key:
+        idem_scope_org = current_user.organization_id or "__no_org__"
+        idem_cache_key = (idem_scope_org, current_user.id, clean_idem_key)
+        now_mono = time.monotonic()
+        _prune_create_ticket_idempotency_cache(now_mono)
+        cached_entry = _create_ticket_idempotency_cache.get(idem_cache_key)
+        if cached_entry is not None and cached_entry[0] > now_mono:
+            return cached_entry[1]
+        existing_future = _create_ticket_idempotency_inflight.get(idem_cache_key)
+        if existing_future is not None:
+            return await asyncio.shield(existing_future)
+        idem_future = asyncio.get_running_loop().create_future()
+        _create_ticket_idempotency_inflight[idem_cache_key] = idem_future
+        owns_idem_future = True
+
+    try:
+        out_read = await _create_ticket_impl(
+            ticket_in=ticket_in,
+            background_tasks=background_tasks,
+            current_user=current_user,
+            db=db,
+        )
+        if idem_cache_key is not None:
+            now_mono = time.monotonic()
+            _prune_create_ticket_idempotency_cache(now_mono)
+            _create_ticket_idempotency_cache[idem_cache_key] = (
+                now_mono + _CREATE_TICKET_IDEMPOTENCY_TTL_SECONDS,
+                out_read,
+            )
+        if owns_idem_future and idem_future is not None and not idem_future.done():
+            idem_future.set_result(out_read)
+        return out_read
+    except BaseException as exc:
+        if owns_idem_future and idem_future is not None and not idem_future.done():
+            idem_future.set_exception(exc)
+            # Mark exception retrieved to avoid unhandled Future warnings when no waiter attached
+            idem_future.exception()
+        raise
+    finally:
+        if owns_idem_future and idem_cache_key is not None:
+            if _create_ticket_idempotency_inflight.get(idem_cache_key) is idem_future:
+                _create_ticket_idempotency_inflight.pop(idem_cache_key, None)
+
+
+async def _create_ticket_impl(
+    *,
+    ticket_in: TicketCreate,
+    background_tasks: BackgroundTasks,
+    current_user: User,
+    db: AsyncSession,
+) -> TicketRead:
     target_project_id = ticket_in.project_id
     task = None
 
@@ -907,11 +1724,20 @@ async def create_ticket(
         target_project_id,
         current_user,
     )
-    await ensure_project_write_access(db, project, current_user, action_label="create tickets")
+    await ensure_project_write_access(
+        db,
+        project,
+        current_user,
+        action_label="create tickets",
+        verified_accessible=True,
+    )
 
     # Validate assignee belongs to organization and is a member of the selected project
+    assignee_user: Optional[User] = None
     if ticket_in.assignee_id:
-        if ticket_in.assignee_id != current_user.id:
+        if ticket_in.assignee_id == current_user.id:
+            assignee_user = current_user
+        else:
             u_res = await db.execute(
                 select(User)
                 .outerjoin(Membership, Membership.user_id == User.id)
@@ -926,7 +1752,8 @@ async def create_ticket(
                     ),
                 )
             )
-            if not u_res.scalars().first():
+            assignee_user = u_res.scalars().first()
+            if not assignee_user:
                 raise HTTPException(status_code=400, detail="Assignee does not belong to your organization")
 
         await _verify_project_member(db, project, ticket_in.assignee_id)
@@ -1092,6 +1919,7 @@ async def create_ticket(
             raise
 
     # Optional initial comment
+    comm: Optional[TicketComment] = None
     if ticket_in.initial_comment and ticket_in.initial_comment.strip():
         comm = TicketComment(
             ticket_id=new_ticket.id,
@@ -1101,6 +1929,42 @@ async def create_ticket(
             created_at=now,
         )
         db.add(comm)
+
+    # Initial assignment SLA cycle history
+    created_ack_hist: List[TicketAssignmentHistory] = []
+    if new_ticket.assignee_id:
+        ack_min = get_acknowledgment_target_minutes(
+            normalized_severity,
+            sla_config=eff_policy_create,
+            default_minutes=getattr(settings, "TICKET_ACK_DEFAULT_MINUTES", None),
+        )
+        ack_dl = (
+            add_working_minutes(now, ack_min, sla_config=eff_policy_create, workspace_setting=ws_setting_create)
+            if ack_min
+            else None
+        )
+        h_row = TicketAssignmentHistory(
+            id=str(uuid.uuid4()),
+            ticket_id=new_ticket.id,
+            organization_id=project.organization_id,
+            cycle_number=1,
+            assignment_kind="self_assign" if new_ticket.assignee_id == current_user.id else "assign",
+            assignee_id=new_ticket.assignee_id,
+            assigned_by_id=current_user.id,
+            assignment_key=compute_ticket_assignment_key(new_ticket),
+            assigned_at=now,
+            ack_target_minutes=ack_min,
+            ack_deadline=ack_dl,
+            outcome=initial_ack_status,
+            responded_at=now if initial_ack_status == "accepted" else None,
+            response_seconds=0 if initial_ack_status == "accepted" else None,
+            was_overdue=False,
+            created_at=now,
+        )
+        db.add(h_row)
+        set_committed_value(h_row, "assignee", assignee_user)
+        set_committed_value(h_row, "assigned_by", current_user)
+        created_ack_hist.append(h_row)
 
     # Initial activity record
     activity = TicketActivity(
@@ -1113,6 +1977,7 @@ async def create_ticket(
     )
     db.add(activity)
 
+    t_act_ticket: Optional[TicketActivity] = None
     if task:
         t_act_ticket = TicketActivity(
             ticket_id=new_ticket.id,
@@ -1141,7 +2006,7 @@ async def create_ticket(
     assign_email_recipients: List[EmailRecipient] = []
     p0_email_recipients: List[EmailRecipient] = []
     actor_name = current_user.display_name or current_user.full_name or current_user.email
-    org_notif_cfg = await load_org_notification_config(db, project.organization_id)
+    org_notif_cfg = parse_org_notification_config(ws_setting_create.notification_config if ws_setting_create else None)
 
     if ticket_in.assignee_id and ticket_in.assignee_id != current_user.id:
         assign_ws_events = create_in_app_notifications(
@@ -1192,37 +2057,49 @@ async def create_ticket(
             )
 
     await db.commit()
+
+    # Construct in-memory response graph cleanly without triggering 12+ post-commit selectinload queries
+    set_committed_value(project, "sla_policy", proj_sla_policy)
+    if task is not None:
+        set_committed_value(task, "project", project)
+    set_committed_value(activity, "actor", current_user)
+    created_activities: List[TicketActivity] = [activity]
+    if t_act_ticket is not None:
+        set_committed_value(t_act_ticket, "actor", current_user)
+        created_activities.append(t_act_ticket)
+    created_comments: List[TicketComment] = []
+    if comm is not None:
+        set_committed_value(comm, "author", current_user)
+        set_committed_value(comm, "attachments", [])
+        created_comments.append(comm)
+
+    set_committed_value(new_ticket, "assignee", assignee_user)
+    set_committed_value(new_ticket, "reporter", current_user)
+    set_committed_value(new_ticket, "assigner", current_user if ticket_in.assignee_id else None)
+    set_committed_value(new_ticket, "declined_by", None)
+    set_committed_value(new_ticket, "project", project)
+    set_committed_value(new_ticket, "task", task)
+    set_committed_value(new_ticket, "comments", created_comments)
+    set_committed_value(new_ticket, "attachments", [])
+    set_committed_value(new_ticket, "activities", created_activities)
+    set_committed_value(new_ticket, "handoffs", [])
+    set_committed_value(new_ticket, "assignment_histories", created_ack_hist)
+
     if assign_ws_events:
         await broadcast_notification_events(assign_ws_events)
-    if assign_email_recipients:
-        await dispatch_assignment_emails(
-            assign_email_recipients,
-            entity_type="ticket",
-            item_number=new_ticket.ticket_number,
+    if assign_email_recipients or p0_email_recipients:
+        background_tasks.add_task(
+            _deliver_ticket_creation_emails,
+            ticket_id=new_ticket.id,
+            ticket_number=new_ticket.ticket_number,
             title=new_ticket.title,
+            severity=new_ticket.severity,
             project_name=project.name,
             actor_name=actor_name,
-            event_heading="New Ticket Assigned to You",
-            summary_text=f"{actor_name} assigned ticket {new_ticket.ticket_number} ({new_ticket.title}) to you.",
-            target_route=f"/workspace/tickets/{new_ticket.id}",
-            action_label="Open & Acknowledge Ticket",
-            priority_or_severity=new_ticket.severity,
             ack_required=(new_ticket.ack_status or "").lower() == "pending",
             due_label=new_ticket.deadline.isoformat() if new_ticket.deadline else None,
-            event_tag="ticket_assigned",
-        )
-    if p0_email_recipients:
-        await dispatch_generic_notification_emails(
-            p0_email_recipients,
-            subject=f"[P0 Blocker] {new_ticket.ticket_number}: {new_ticket.title}",
-            heading=f"P0 Blocker Ticket Created: {new_ticket.ticket_number}",
-            summary_text=f"{actor_name} reported a P0 blocker ticket in {project.name}: {new_ticket.title}.",
-            target_route=f"/workspace/tickets/{new_ticket.id}",
-            action_label="Inspect Blocker Ticket",
-            details=[("Ticket", f"{new_ticket.ticket_number} — {new_ticket.title}"), ("Project", project.name), ("Severity", "BLOCKER")],
-            badge_text="P0 Blocker",
-            badge_tone="danger",
-            event_tag="p0_created",
+            assign_email_recipients=assign_email_recipients,
+            p0_email_recipients=p0_email_recipients,
         )
     if (
         new_ticket.assignee_id
@@ -1238,33 +2115,18 @@ async def create_ticket(
             project_id=new_ticket.project_id,
         )
 
-    # Re-fetch full details
-    res = await db.execute(
-        select(Ticket).options(
-            selectinload(Ticket.assignee),
-            selectinload(Ticket.reporter),
-            selectinload(Ticket.assigner),
-            selectinload(Ticket.project).selectinload(Project.sla_policy),
-            selectinload(Ticket.task).selectinload(Task.assignee),
-            selectinload(Ticket.task).selectinload(Task.project),
-            selectinload(Ticket.comments).selectinload(TicketComment.author),
-            selectinload(Ticket.comments).selectinload(TicketComment.attachments).selectinload(TicketAttachment.uploader),
-            selectinload(Ticket.attachments).selectinload(TicketAttachment.uploader),
-            selectinload(Ticket.activities).selectinload(TicketActivity.actor),
-            selectinload(Ticket.handoffs).selectinload(TicketHandoff.from_user),
-            selectinload(Ticket.handoffs).selectinload(TicketHandoff.to_user),
-        ).where(Ticket.id == new_ticket.id)
-    )
-    out_obj = res.scalars().first()
-    ws_setting_out = await _load_org_workspace_setting(db, project.organization_id)
-    sla_cfg = ws_setting_out.sla_config if ws_setting_out else None
-    out_obj._ack_limit_minutes = get_first_response_target_minutes(
+    out_obj = new_ticket
+    ws_setting_out = ws_setting_create
+    out_obj._ack_limit_minutes = get_acknowledgment_target_minutes(
         out_obj.severity,
-        sla_config=sla_cfg,
+        sla_config=eff_policy_create,
         default_minutes=getattr(settings, "TICKET_ACK_DEFAULT_MINUTES", None),
     )
 
-    out_read = _serialize_ticket_read(out_obj, ws_setting=ws_setting_out, now=now)
+    can_internal_create = await can_user_access_internal_comments(db, current_user, out_obj)
+    out_read = _serialize_ticket_read(
+        out_obj, ws_setting=ws_setting_out, now=now, include_internal=can_internal_create
+    )
 
     # Broadcast real-time event to workspace
     workspace_id = project.organization_id if project and project.organization_id else None
@@ -1327,10 +2189,15 @@ def _build_pending_ack_item(
     now: datetime,
 ) -> PendingTicketAckItem:
     """Serialize an active pending ticket assignment into a PendingTicketAckItem."""
-    sla_cfg = ws_setting.sla_config if ws_setting else None
-    limit_minutes = get_first_response_target_minutes(
+    proj_sla_pa = None
+    if getattr(ticket, "project", None) is not None and "sla_policy" not in sa_inspect(ticket.project).unloaded:
+        proj_sla_pa = getattr(ticket.project, "sla_policy", None)
+    eff_pol_pa = resolve_effective_sla_policy_for_ticket(
+        ticket, workspace_setting=ws_setting, project_sla_policy=proj_sla_pa
+    )
+    limit_minutes = get_acknowledgment_target_minutes(
         ticket.severity,
-        sla_config=sla_cfg,
+        sla_config=eff_pol_pa,
         default_minutes=getattr(settings, "TICKET_ACK_DEFAULT_MINUTES", None),
     )
     ack_info = compute_ticket_ack_info(ticket, limit_minutes=limit_minutes, now=now)
@@ -1449,11 +2316,20 @@ async def get_pending_ticket_acknowledgments(
         return PendingTicketAckListResponse(items=[], total=0, organization_id=org_id, server_time=now)
 
     ws_setting = await _load_org_workspace_setting(db, org_id)
+    pm_roles_map = await get_user_project_roles_map(
+        db,
+        [t.project.id for t in candidate_tickets if t.project],
+        current_user,
+    )
     items: List[PendingTicketAckItem] = []
     for ticket in candidate_tickets:
         if not ticket.project:
             continue
-        if await is_effective_project_viewer(db, ticket.project, current_user):
+        if is_effective_project_viewer_from_role(
+            ticket.project,
+            current_user,
+            pm_roles_map.get(ticket.project.id),
+        ):
             continue
         items.append(_build_pending_ack_item(ticket, ws_setting=ws_setting, now=now))
 
@@ -1478,21 +2354,24 @@ async def get_ticket_details(
     """Screen 65: Get full ticket details with comments, attachments, activity."""
     res = await db.execute(
         select(Ticket).options(
-            selectinload(Ticket.assignee),
-            selectinload(Ticket.reporter),
-            selectinload(Ticket.assigner),
-            selectinload(Ticket.project).selectinload(Project.sla_policy),
-            selectinload(Ticket.task).selectinload(Task.assignee),
-            selectinload(Ticket.task).selectinload(Task.project),
-            selectinload(Ticket.comments).selectinload(TicketComment.author),
-            selectinload(Ticket.comments).selectinload(TicketComment.attachments).selectinload(TicketAttachment.uploader),
-            selectinload(Ticket.attachments).selectinload(TicketAttachment.uploader),
-            selectinload(Ticket.activities).selectinload(TicketActivity.actor),
-            selectinload(Ticket.handoffs).selectinload(TicketHandoff.from_user),
-            selectinload(Ticket.handoffs).selectinload(TicketHandoff.to_user),
+            joinedload(Ticket.assignee),
+            joinedload(Ticket.reporter),
+            joinedload(Ticket.assigner),
+            joinedload(Ticket.declined_by),
+            joinedload(Ticket.project).joinedload(Project.sla_policy),
+            joinedload(Ticket.task).joinedload(Task.assignee),
+            joinedload(Ticket.task).joinedload(Task.project),
+            selectinload(Ticket.comments).joinedload(TicketComment.author),
+            selectinload(Ticket.comments).selectinload(TicketComment.attachments).joinedload(TicketAttachment.uploader),
+            selectinload(Ticket.attachments).joinedload(TicketAttachment.uploader),
+            selectinload(Ticket.activities).joinedload(TicketActivity.actor),
+            selectinload(Ticket.handoffs).joinedload(TicketHandoff.from_user),
+            selectinload(Ticket.handoffs).joinedload(TicketHandoff.to_user),
+            selectinload(Ticket.assignment_histories).joinedload(TicketAssignmentHistory.assignee),
+            selectinload(Ticket.assignment_histories).joinedload(TicketAssignmentHistory.assigned_by),
         ).where(or_(Ticket.id == ticket_id, Ticket.ticket_number == ticket_id))
     )
-    ticket = res.scalars().first()
+    ticket = res.unique().scalars().first()
     if not ticket or not await is_project_accessible(db, ticket.project, current_user, allow_org_admin=False):
         raise HTTPException(status_code=404, detail="Ticket not found")
     await _enrich_and_notify_overdue_ack(db, [ticket], current_user.organization_id)
@@ -1500,18 +2379,21 @@ async def get_ticket_details(
     rca_res = await db.execute(
         select(RCARecord)
         .options(
-            selectinload(RCARecord.author),
-            selectinload(RCARecord.approved_by),
-            selectinload(RCARecord.reviewed_by),
+            joinedload(RCARecord.author),
+            joinedload(RCARecord.approved_by),
+            joinedload(RCARecord.reviewed_by),
         )
         .where(
             RCARecord.ticket_id == ticket.id,
             RCARecord.organization_id == current_user.organization_id,
         )
     )
-    rca_rec = rca_res.scalars().first()
+    rca_rec = rca_res.unique().scalars().first()
     ws_setting_detail = await _load_org_workspace_setting(db, current_user.organization_id)
-    ticket_read = _serialize_ticket_read(ticket, ws_setting=ws_setting_detail)
+    can_internal_detail = await can_user_access_internal_comments(db, current_user, ticket)
+    ticket_read = _serialize_ticket_read(
+        ticket, ws_setting=ws_setting_detail, include_internal=can_internal_detail
+    )
     if rca_rec:
         five_whys: List[str] = []
         try:
@@ -1566,8 +2448,23 @@ async def get_ticket_details(
             created_at=rca_rec.created_at,
             updated_at=rca_rec.updated_at,
         )
-    ticket_read.can_verify_close = await can_verify_close_ticket(db, current_user, ticket)
-    ticket_read.can_manage_ticket = await can_manage_ticket(db, current_user, ticket)
+    gov_ctx = await _resolve_ticket_governance_context(db, current_user, ticket)
+    ticket_read.can_verify_close = bool(
+        gov_ctx["in_org"]
+        and (gov_ctx["is_owner"] or (not gov_ctx["is_restricted_denied"] and gov_ctx["has_manager_or_lead_role"]))
+    )
+    is_declined_ticket = (getattr(ticket, "ack_status", None) or "").strip().lower() == "declined"
+    ticket_read.can_manage_ticket = bool(
+        gov_ctx["in_org"]
+        and (
+            gov_ctx["is_owner"]
+            or (
+                not gov_ctx["is_restricted_denied"]
+                and gov_ctx["has_manager_or_lead_role"]
+                and (gov_ctx["is_creator"] or is_declined_ticket)
+            )
+        )
+    )
     return ticket_read
 
 
@@ -1638,7 +2535,11 @@ async def update_ticket(
         new_assignee = update_data["assignee_id"] or None
         if new_assignee != ticket.assignee_id:
             allowed, denial_detail, _ = await check_ticket_creator_governance_permission(
-                db, current_user, ticket, action_label="assign or reassign"
+                db,
+                current_user,
+                ticket,
+                action_label="assign or reassign",
+                allow_manager_or_lead_on_declined=True,
             )
             if not allowed:
                 raise HTTPException(
@@ -1694,7 +2595,15 @@ async def update_ticket(
                 created_at=now,
             )
             db.add(act)
+            await _close_pending_assignment_history_cycle(
+                db,
+                ticket,
+                now=now,
+                outcome="superseded",
+                legacy_pending_snapshot=_capture_legacy_pending_snapshot(ticket),
+            )
             ticket.assignee_id = new_assignee
+            ticket.declined_by_id = None
             assignee_changed = True
             if not new_assignee:
                 ticket.ack_status = "accepted"
@@ -1710,6 +2619,23 @@ async def update_ticket(
                 ticket.ack_at = now
                 ticket.decline_reason = None
                 ticket.ack_overdue_notified_at = None
+                ack_min, ack_dl = await _resolve_ticket_ack_target(
+                    db, ticket, organization_id=ticket.project.organization_id, now=now
+                )
+                await _open_assignment_history_cycle(
+                    db,
+                    ticket=ticket,
+                    organization_id=ticket.project.organization_id,
+                    assignment_kind="self_assign",
+                    assignee_id=new_assignee,
+                    assigned_by_id=current_user.id,
+                    assignment_key=compute_ticket_assignment_key(ticket),
+                    assigned_at=now,
+                    outcome="accepted",
+                    responded_at=now,
+                    ack_limit_minutes=ack_min,
+                    ack_deadline=ack_dl,
+                )
             else:
                 ticket.ack_status = "pending"
                 ticket.assigned_at = now
@@ -1717,6 +2643,22 @@ async def update_ticket(
                 ticket.ack_at = None
                 ticket.decline_reason = None
                 ticket.ack_overdue_notified_at = None
+                ack_min, ack_dl = await _resolve_ticket_ack_target(
+                    db, ticket, organization_id=ticket.project.organization_id, now=now
+                )
+                await _open_assignment_history_cycle(
+                    db,
+                    ticket=ticket,
+                    organization_id=ticket.project.organization_id,
+                    assignment_kind="reassign",
+                    assignee_id=new_assignee,
+                    assigned_by_id=current_user.id,
+                    assignment_key=compute_ticket_assignment_key(ticket),
+                    assigned_at=now,
+                    outcome="pending",
+                    ack_limit_minutes=ack_min,
+                    ack_deadline=ack_dl,
+                )
                 actor_name = current_user.display_name or current_user.full_name or current_user.email
                 ws_notif_events.extend(
                     create_in_app_notifications(
@@ -1914,23 +2856,7 @@ async def update_ticket(
             )
 
     # Reload fresh
-    res = await db.execute(
-        select(Ticket).options(
-            selectinload(Ticket.assignee),
-            selectinload(Ticket.reporter),
-            selectinload(Ticket.assigner),
-            selectinload(Ticket.project).selectinload(Project.sla_policy),
-            selectinload(Ticket.task).selectinload(Task.assignee),
-            selectinload(Ticket.task).selectinload(Task.project),
-            selectinload(Ticket.comments).selectinload(TicketComment.author),
-            selectinload(Ticket.comments).selectinload(TicketComment.attachments).selectinload(TicketAttachment.uploader),
-            selectinload(Ticket.attachments).selectinload(TicketAttachment.uploader),
-            selectinload(Ticket.activities).selectinload(TicketActivity.actor),
-            selectinload(Ticket.handoffs).selectinload(TicketHandoff.from_user),
-            selectinload(Ticket.handoffs).selectinload(TicketHandoff.to_user),
-        ).where(Ticket.id == ticket.id)
-    )
-    out_obj = res.scalars().first()
+    out_obj = await _load_ticket_detail_for_response(db, ticket.id)
 
     # Broadcast event to workspace
     workspace_id = out_obj.project.organization_id if out_obj.project else current_user.organization_id
@@ -1942,7 +2868,7 @@ async def update_ticket(
         data={"ticket": (await _build_ticket_read_with_sla(db, out_obj)).model_dump(mode="json")},
     )
 
-    out_read = await _build_ticket_read_with_sla(db, out_obj)
+    out_read = await _build_ticket_read_with_sla(db, out_obj, current_user=current_user)
     out_read.can_verify_close = await can_verify_close_ticket(db, current_user, out_obj)
     out_read.can_manage_ticket = await can_manage_ticket(db, current_user, out_obj)
     return out_read
@@ -2251,22 +3177,37 @@ async def _get_authorized_ticket(
     db: AsyncSession,
     *,
     require_write: bool = False,
+    load_relations: bool = True,
 ) -> Ticket:
     """Verifies ticket existence, active org membership, and restricted project access."""
+    options = [
+        joinedload(Ticket.project).joinedload(Project.sla_policy),
+        noload(Ticket.task),
+        noload(Ticket.comments),
+        noload(Ticket.attachments),
+        noload(Ticket.activities),
+        noload(Ticket.handoffs),
+    ]
+    if not load_relations:
+        options.extend([
+            noload(Ticket.assignee),
+            noload(Ticket.reporter),
+            noload(Ticket.assigner),
+        ])
+    else:
+        options.extend([
+            joinedload(Ticket.assignee),
+            joinedload(Ticket.reporter),
+            joinedload(Ticket.assigner),
+        ])
     res = await db.execute(
         select(Ticket)
-        .options(
-            selectinload(Ticket.project).selectinload(Project.sla_policy),
-            noload(Ticket.comments),
-            noload(Ticket.attachments),
-            noload(Ticket.activities),
-            noload(Ticket.handoffs),
-        )
+        .options(*options)
         .where(
             or_(Ticket.id == ticket_id, Ticket.ticket_number == ticket_id)
         )
     )
-    ticket = res.scalars().first()
+    ticket = res.unique().scalars().first()
     if not ticket or not await is_project_accessible(db, ticket.project, current_user):
         raise HTTPException(status_code=404, detail={"code": "not_found", "message": "Ticket not found"})
 
@@ -2438,6 +3379,8 @@ async def check_ticket_creator_governance_permission(
     user: User,
     ticket: Ticket,
     action_label: str = "manage",
+    *,
+    allow_manager_or_lead_on_declined: bool = False,
 ) -> tuple[bool, Optional[dict], str]:
     """
     Authorize ticket-level governance actions (reopen, assign/reassign, etc.).
@@ -2445,6 +3388,8 @@ async def check_ticket_creator_governance_permission(
     - Organization Owner on any ticket in the organization.
     - Manager or Team Lead specifically for tickets they created (ticket.reporter_id == user.id)
       within their authorized organization and project visibility scope.
+    - When `allow_manager_or_lead_on_declined=True`, any authorized Manager or Team Lead within
+      project visibility may reassign a ticket whose acknowledgment is currently `declined`.
     Ordinary members, employees, developers, viewers, and non-creator managers/leads are denied.
     """
     ctx = await _resolve_ticket_governance_context(db, user, ticket)
@@ -2464,7 +3409,8 @@ async def check_ticket_creator_governance_permission(
             ctx["org_role"],
         )
 
-    if ctx["has_manager_or_lead_role"] and ctx["is_creator"]:
+    is_declined = (getattr(ticket, "ack_status", None) or "").strip().lower() == "declined"
+    if ctx["has_manager_or_lead_role"] and (ctx["is_creator"] or (allow_manager_or_lead_on_declined and is_declined)):
         return True, None, ctx["role_label"]
 
     return (
@@ -2479,7 +3425,12 @@ async def check_ticket_creator_governance_permission(
 
 async def can_manage_ticket(db: AsyncSession, user: User, ticket: Ticket) -> bool:
     """Boolean convenience wrapper around check_ticket_creator_governance_permission."""
-    allowed, _, _ = await check_ticket_creator_governance_permission(db, user, ticket)
+    allowed, _, _ = await check_ticket_creator_governance_permission(
+        db,
+        user,
+        ticket,
+        allow_manager_or_lead_on_declined=True,
+    )
     return allowed
 
 
@@ -2640,6 +3591,15 @@ async def add_ticket_comment(
     ensure_ticket_acknowledged_for_mutation(ticket, current_user, action_label="add comments")
 
     content_text = (comment_in.content or "").strip()
+    is_internal_comment = bool(comment_in.is_internal)
+    if is_internal_comment and not await can_user_access_internal_comments(db, current_user, ticket):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "code": "internal_comment_forbidden",
+                "message": "Only authorized project responders and managers may post internal notes.",
+            },
+        )
     att_ids = comment_in.attachment_ids or []
     if not content_text and not att_ids:
         raise HTTPException(
@@ -2674,6 +3634,7 @@ async def add_ticket_comment(
         ticket_id=ticket.id,
         author_id=current_user.id,
         content=content_text,
+        is_internal=is_internal_comment,
         created_at=now,
     )
     db.add(comment)
@@ -2682,10 +3643,21 @@ async def add_ticket_comment(
     for att in verified_attachments:
         att.comment_id = comment.id
 
+    recorded_first_response = False
+    if _is_qualifying_first_response_comment(
+        ticket,
+        author_id=current_user.id,
+        is_internal=is_internal_comment,
+        content_text=content_text,
+        has_attachments=bool(verified_attachments),
+    ):
+        ticket.first_response_at = now
+        recorded_first_response = True
+
     act = TicketActivity(
         ticket_id=ticket.id,
         actor_id=current_user.id,
-        action="comment_added",
+        action="internal_note_added" if is_internal_comment else "comment_added",
         old_value=None,
         new_value=content_text[:100] if content_text else f"{len(verified_attachments)} attachment(s)",
         created_at=now,
@@ -2704,12 +3676,17 @@ async def add_ticket_comment(
     out_c = res.scalars().first()
 
     workspace_id = ticket.project.organization_id
+    internal_ws_users: Optional[List[str]] = None
+    if is_internal_comment:
+        internal_ws_users = await _resolve_internal_comment_ws_user_ids(db, ticket)
+
     await broadcast_project_ws(
         db,
         ticket.project,
         workspace_id,
         event_type="comment_added",
         data={"ticket_id": ticket.id, "comment": TicketCommentRead.model_validate(out_c).model_dump(mode="json")},
+        precomputed_user_ids=internal_ws_users,
     )
     if verified_attachments:
         await broadcast_project_ws(
@@ -2722,7 +3699,18 @@ async def add_ticket_comment(
                 "action": "linked_to_comment",
                 "comment_id": comment.id
             },
+            precomputed_user_ids=internal_ws_users,
         )
+    if recorded_first_response:
+        out_obj = await _load_ticket_detail_for_response(db, ticket.id)
+        if out_obj is not None:
+            await broadcast_project_ws(
+                db,
+                out_obj.project,
+                workspace_id,
+                event_type="ticket_updated",
+                data={"ticket": (await _build_ticket_read_with_sla(db, out_obj)).model_dump(mode="json")},
+            )
 
     return out_c
 
@@ -2872,14 +3860,19 @@ async def list_ticket_attachments(
     db: AsyncSession = Depends(get_db)
 ):
     """List attachments for an authorized ticket."""
-    ticket = await _get_authorized_ticket(ticket_id, current_user, db)
-    res = await db.execute(
+    ticket = await _get_authorized_ticket(ticket_id, current_user, db, load_relations=False)
+    can_internal = await can_user_access_internal_comments(db, current_user, ticket)
+    att_query = (
         select(TicketAttachment)
-        .options(selectinload(TicketAttachment.uploader))
+        .options(joinedload(TicketAttachment.uploader))
         .where(TicketAttachment.ticket_id == ticket.id)
-        .order_by(TicketAttachment.created_at.desc())
     )
-    return res.scalars().all()
+    if not can_internal:
+        att_query = att_query.outerjoin(
+            TicketComment, TicketAttachment.comment_id == TicketComment.id
+        ).where(or_(TicketAttachment.comment_id.is_(None), TicketComment.is_internal.is_(False)))
+    res = await db.execute(att_query.order_by(TicketAttachment.created_at.desc()))
+    return res.unique().scalars().all()
 
 
 @router.get("/{ticket_id}/attachments/{attachment_id}/download")
@@ -2895,7 +3888,7 @@ async def download_ticket_attachment(
     - Enforces Content-Type and X-Content-Type-Options: nosniff
     - Never exposes internal server paths.
     """
-    ticket = await _get_authorized_ticket(ticket_id, current_user, db)
+    ticket = await _get_authorized_ticket(ticket_id, current_user, db, load_relations=False)
     att_res = await db.execute(
         select(TicketAttachment).where(
             TicketAttachment.ticket_id == ticket.id,
@@ -2905,6 +3898,12 @@ async def download_ticket_attachment(
     att = att_res.scalars().first()
     if not att:
         raise HTTPException(status_code=404, detail={"code": "not_found", "message": "Attachment record not found"})
+    if att.comment_id:
+        is_int_att = await db.scalar(
+            select(TicketComment.is_internal).where(TicketComment.id == att.comment_id)
+        )
+        if is_int_att and not await can_user_access_internal_comments(db, current_user, ticket):
+            raise HTTPException(status_code=404, detail={"code": "not_found", "message": "Attachment record not found"})
 
     return await fetch_attachment_binary_response(att, inline=False)
 
@@ -2922,7 +3921,7 @@ async def preview_ticket_attachment(
     - Enforces Content-Type and X-Content-Type-Options: nosniff
     - Rejects non-image types.
     """
-    ticket = await _get_authorized_ticket(ticket_id, current_user, db)
+    ticket = await _get_authorized_ticket(ticket_id, current_user, db, load_relations=False)
     att_res = await db.execute(
         select(TicketAttachment).where(
             TicketAttachment.ticket_id == ticket.id,
@@ -2932,6 +3931,12 @@ async def preview_ticket_attachment(
     att = att_res.scalars().first()
     if not att:
         raise HTTPException(status_code=404, detail={"code": "not_found", "message": "Attachment record not found"})
+    if att.comment_id:
+        is_int_att = await db.scalar(
+            select(TicketComment.is_internal).where(TicketComment.id == att.comment_id)
+        )
+        if is_int_att and not await can_user_access_internal_comments(db, current_user, ticket):
+            raise HTTPException(status_code=404, detail={"code": "not_found", "message": "Attachment record not found"})
 
     if att.content_type not in ("image/png", "image/jpeg", "image/webp", "image/gif"):
         raise HTTPException(
@@ -2966,6 +3971,15 @@ async def delete_ticket_attachment(
     att = att_res.scalars().first()
     if not att:
         raise HTTPException(status_code=404, detail={"code": "not_found", "message": "Attachment record not found"})
+    att_ws_users: Optional[List[str]] = None
+    if att.comment_id:
+        is_int_att = await db.scalar(
+            select(TicketComment.is_internal).where(TicketComment.id == att.comment_id)
+        )
+        if is_int_att:
+            if not await can_user_access_internal_comments(db, current_user, ticket):
+                raise HTTPException(status_code=404, detail={"code": "not_found", "message": "Attachment record not found"})
+            att_ws_users = await _resolve_internal_comment_ws_user_ids(db, ticket)
 
     # Check delete permissions: only uploader or organization owner/admin
     is_uploader = (current_user.id == att.uploader_id)
@@ -3021,6 +4035,7 @@ async def delete_ticket_attachment(
         workspace_id,
         event_type="attachment_deleted",
         data={"ticket_id": tkt_id, "attachment_id": attachment_id},
+        precomputed_user_ids=att_ws_users,
     )
     await broadcast_project_ws(
         db,
@@ -3028,6 +4043,7 @@ async def delete_ticket_attachment(
         workspace_id,
         event_type="ticket_attachment_changed",
         data={"ticket_id": tkt_id, "action": "deleted", "attachment_id": attachment_id},
+        precomputed_user_ids=att_ws_users,
     )
 
     try:
@@ -3193,6 +4209,8 @@ async def change_ticket_status(
             ticket.sla_cycle_version = (ticket.sla_cycle_version or 1) + 1
         elif new_status == "on_hold":
             ticket.paused_at = now
+        elif new_status in ("in_progress", "wip") and ticket.work_started_at is None:
+            ticket.work_started_at = now
         ticket.status = new_status
         ticket.version = (ticket.version or 0) + 1
         ticket.updated_at = now
@@ -3207,23 +4225,7 @@ async def change_ticket_status(
             )
 
     # Return refreshed ticket
-    refreshed = await db.execute(
-        select(Ticket).options(
-            selectinload(Ticket.assignee),
-            selectinload(Ticket.reporter),
-            selectinload(Ticket.assigner),
-            selectinload(Ticket.project).selectinload(Project.sla_policy),
-            selectinload(Ticket.task).selectinload(Task.assignee),
-            selectinload(Ticket.task).selectinload(Task.project),
-            selectinload(Ticket.comments).selectinload(TicketComment.author),
-            selectinload(Ticket.comments).selectinload(TicketComment.attachments).selectinload(TicketAttachment.uploader),
-            selectinload(Ticket.attachments).selectinload(TicketAttachment.uploader),
-            selectinload(Ticket.activities).selectinload(TicketActivity.actor),
-            selectinload(Ticket.handoffs).selectinload(TicketHandoff.from_user),
-            selectinload(Ticket.handoffs).selectinload(TicketHandoff.to_user),
-        ).where(Ticket.id == ticket.id)
-    )
-    out_obj = refreshed.scalars().first()
+    out_obj = await _load_ticket_detail_for_response(db, ticket.id)
 
     workspace_id = out_obj.project.organization_id if out_obj.project else current_user.organization_id
     await broadcast_project_ws(
@@ -3233,7 +4235,7 @@ async def change_ticket_status(
         event_type="ticket_updated",
         data={"ticket": (await _build_ticket_read_with_sla(db, out_obj)).model_dump(mode="json")},
     )
-    out_read = await _build_ticket_read_with_sla(db, out_obj)
+    out_read = await _build_ticket_read_with_sla(db, out_obj, current_user=current_user)
     out_read.can_verify_close = await can_verify_close_ticket(db, current_user, out_obj)
     out_read.can_manage_ticket = await can_manage_ticket(db, current_user, out_obj)
     return out_read
@@ -3342,23 +4344,7 @@ async def change_ticket_severity(
             project_id=ticket.project_id,
         )
 
-    refreshed = await db.execute(
-        select(Ticket).options(
-            selectinload(Ticket.assignee),
-            selectinload(Ticket.reporter),
-            selectinload(Ticket.assigner),
-            selectinload(Ticket.project).selectinload(Project.sla_policy),
-            selectinload(Ticket.task).selectinload(Task.assignee),
-            selectinload(Ticket.task).selectinload(Task.project),
-            selectinload(Ticket.comments).selectinload(TicketComment.author),
-            selectinload(Ticket.comments).selectinload(TicketComment.attachments).selectinload(TicketAttachment.uploader),
-            selectinload(Ticket.attachments).selectinload(TicketAttachment.uploader),
-            selectinload(Ticket.activities).selectinload(TicketActivity.actor),
-            selectinload(Ticket.handoffs).selectinload(TicketHandoff.from_user),
-            selectinload(Ticket.handoffs).selectinload(TicketHandoff.to_user),
-        ).where(Ticket.id == ticket.id)
-    )
-    out_obj = refreshed.scalars().first()
+    out_obj = await _load_ticket_detail_for_response(db, ticket.id)
 
     workspace_id = out_obj.project.organization_id if out_obj.project else current_user.organization_id
     await broadcast_project_ws(
@@ -3368,7 +4354,7 @@ async def change_ticket_severity(
         event_type="ticket_updated",
         data={"ticket": (await _build_ticket_read_with_sla(db, out_obj)).model_dump(mode="json")},
     )
-    out_read = await _build_ticket_read_with_sla(db, out_obj)
+    out_read = await _build_ticket_read_with_sla(db, out_obj, current_user=current_user)
     out_read.can_verify_close = await can_verify_close_ticket(db, current_user, out_obj)
     out_read.can_manage_ticket = await can_manage_ticket(db, current_user, out_obj)
     return out_read
@@ -3466,23 +4452,7 @@ async def reassign_ticket(
     ticket.updated_at = now
     await db.commit()
 
-    refreshed = await db.execute(
-        select(Ticket).options(
-            selectinload(Ticket.assignee),
-            selectinload(Ticket.reporter),
-            selectinload(Ticket.assigner),
-            selectinload(Ticket.project).selectinload(Project.sla_policy),
-            selectinload(Ticket.task).selectinload(Task.assignee),
-            selectinload(Ticket.task).selectinload(Task.project),
-            selectinload(Ticket.comments).selectinload(TicketComment.author),
-            selectinload(Ticket.comments).selectinload(TicketComment.attachments).selectinload(TicketAttachment.uploader),
-            selectinload(Ticket.attachments).selectinload(TicketAttachment.uploader),
-            selectinload(Ticket.activities).selectinload(TicketActivity.actor),
-            selectinload(Ticket.handoffs).selectinload(TicketHandoff.from_user),
-            selectinload(Ticket.handoffs).selectinload(TicketHandoff.to_user),
-        ).where(Ticket.id == ticket.id)
-    )
-    out_obj = refreshed.scalars().first()
+    out_obj = await _load_ticket_detail_for_response(db, ticket.id)
 
     workspace_id = out_obj.project.organization_id if out_obj.project else current_user.organization_id
     await broadcast_project_ws(
@@ -3492,7 +4462,7 @@ async def reassign_ticket(
         event_type="ticket_updated",
         data={"ticket": (await _build_ticket_read_with_sla(db, out_obj)).model_dump(mode="json")},
     )
-    out_read = await _build_ticket_read_with_sla(db, out_obj)
+    out_read = await _build_ticket_read_with_sla(db, out_obj, current_user=current_user)
     out_read.can_verify_close = await can_verify_close_ticket(db, current_user, out_obj)
     out_read.can_manage_ticket = await can_manage_ticket(db, current_user, out_obj)
     return out_read
@@ -3567,23 +4537,7 @@ async def change_ticket_deadline(
             project_id=ticket.project_id,
         )
 
-    refreshed = await db.execute(
-        select(Ticket).options(
-            selectinload(Ticket.assignee),
-            selectinload(Ticket.reporter),
-            selectinload(Ticket.assigner),
-            selectinload(Ticket.project).selectinload(Project.sla_policy),
-            selectinload(Ticket.task).selectinload(Task.assignee),
-            selectinload(Ticket.task).selectinload(Task.project),
-            selectinload(Ticket.comments).selectinload(TicketComment.author),
-            selectinload(Ticket.comments).selectinload(TicketComment.attachments).selectinload(TicketAttachment.uploader),
-            selectinload(Ticket.attachments).selectinload(TicketAttachment.uploader),
-            selectinload(Ticket.activities).selectinload(TicketActivity.actor),
-            selectinload(Ticket.handoffs).selectinload(TicketHandoff.from_user),
-            selectinload(Ticket.handoffs).selectinload(TicketHandoff.to_user),
-        ).where(Ticket.id == ticket.id)
-    )
-    out_obj = refreshed.scalars().first()
+    out_obj = await _load_ticket_detail_for_response(db, ticket.id)
 
     workspace_id = out_obj.project.organization_id if out_obj.project else current_user.organization_id
     await broadcast_project_ws(
@@ -3593,7 +4547,7 @@ async def change_ticket_deadline(
         event_type="ticket_updated",
         data={"ticket": (await _build_ticket_read_with_sla(db, out_obj)).model_dump(mode="json")},
     )
-    out_read = await _build_ticket_read_with_sla(db, out_obj)
+    out_read = await _build_ticket_read_with_sla(db, out_obj, current_user=current_user)
     out_read.can_verify_close = await can_verify_close_ticket(db, current_user, out_obj)
     out_read.can_manage_ticket = await can_manage_ticket(db, current_user, out_obj)
     return out_read
@@ -3612,36 +4566,30 @@ async def accept_ticket(
     db: AsyncSession = Depends(get_db)
 ):
     """
-    1. open -> in_progress:
-       The assignee accepts, or any project member claims an unassigned ticket (sets assignee).
-    2. passed -> in_progress:
-       Only the intended recipient of the handoff can accept the ticket.
-    3. Any active status with ack_status == 'pending':
-       Only the current assignee can accept acknowledgment.
+    Explicit assignment acknowledgment (independent of Start Work and First-Response SLA).
+    - Records ack_status='accepted' and ack_at=now while preserving existing workflow status.
+    - Open remains Open; Passed remains Passed; other non-terminal active statuses remain unchanged.
+    - Allows an eligible contributor to claim an unassigned non-declined Open ticket (preserving Open).
+    - Never transitions to In Progress and never satisfies first_response_at.
     """
     ticket = await _get_authorized_ticket(ticket_id, current_user, db, require_write=True)
-    old_status = ticket.status.lower()
+    old_status = (ticket.status or "open").lower()
     old_ack = (ticket.ack_status or "accepted").lower()
 
-    if old_ack == "declined":
+    if old_status in ("resolved", "closed"):
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail={"code": "invalid_transition", "message": "Declined ticket must be reassigned before it can be accepted."}
+            detail={"code": "invalid_transition", "message": f"Cannot acknowledge ticket in '{ticket.status}' status."}
         )
 
-    is_pending_ack_only = False
-    if old_status not in ("open", "passed"):
-        if old_ack == "pending" and ticket.assignee_id == current_user.id and old_status not in ("resolved", "closed"):
-            is_pending_ack_only = True
-        else:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail={"code": "invalid_transition", "message": f"Cannot accept ticket in '{ticket.status}' status. Only open, passed, or pending-acknowledgment tickets can be accepted."}
-            )
+    if old_ack == "declined" or (not ticket.assignee_id and ticket.declined_by_id is not None):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"code": "invalid_transition", "message": "Declined ticket must be reassigned before it can be acknowledged."}
+        )
 
     sender_id = None
     if old_status == "passed":
-        # Look up the latest handoff to determine the intended recipient and original sender
         h_res = await db.execute(
             select(TicketHandoff)
             .where(TicketHandoff.ticket_id == ticket.id)
@@ -3656,35 +4604,22 @@ async def accept_ticket(
                 status_code=status.HTTP_409_CONFLICT,
                 detail={"code": "no_handoff_recipient", "message": "No intended recipient found for this handoff."}
             )
-
         if current_user.id != intended_recipient_id:
             if sender_id and current_user.id == sender_id:
                 raise HTTPException(
                     status_code=status.HTTP_403_FORBIDDEN,
-                    detail={"code": "sender_cannot_accept", "message": "You cannot accept a ticket that you passed. The recipient must accept it."}
+                    detail={"code": "sender_cannot_accept", "message": "You cannot acknowledge a ticket that you passed. The recipient must acknowledge it."}
                 )
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
-                detail={"code": "not_handoff_recipient", "message": "Only the intended recipient of this handoff can accept this ticket."}
+                detail={"code": "not_handoff_recipient", "message": "Only the intended recipient of this handoff can acknowledge this ticket."}
             )
 
-        new_assignee_id = current_user.id
-    elif old_status == "open":
-        if ticket.assignee_id and ticket.assignee_id != current_user.id:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail={"code": "not_assignee", "message": "Only the assigned user can accept this ticket."}
-            )
-        if not ticket.assignee_id:
-            await _verify_project_member(db, ticket.project, current_user.id)
-        new_assignee_id = ticket.assignee_id or current_user.id
-    else:
-        if ticket.assignee_id != current_user.id:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail={"code": "not_assignee", "message": "Only the assigned user can accept this ticket."}
-            )
-        new_assignee_id = current_user.id
+    if ticket.assignee_id and ticket.assignee_id != current_user.id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={"code": "not_assignee", "message": "Only the assigned user can acknowledge this ticket."}
+        )
 
     current_v = ticket.version or 0
     if payload and payload.version is not None and payload.version != current_v:
@@ -3700,13 +4635,24 @@ async def accept_ticket(
                 detail={"code": "stale_assignment", "message": "Ticket assignment has changed since this alert was loaded. Please refresh and retry."}
             )
 
+    claiming_unassigned_open = bool(old_status == "open" and not ticket.assignee_id)
+    if not claiming_unassigned_open and old_ack != "pending":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"code": "already_accepted", "message": "Ticket assignment has already been acknowledged. Use Start Work to begin work."}
+        )
+
+    if claiming_unassigned_open:
+        await _verify_project_member(db, ticket.project, current_user.id)
+    new_assignee_id = ticket.assignee_id or current_user.id
+
     new_v = current_v + 1
     now = datetime.now(timezone.utc)
-    new_status = ticket.status if is_pending_ack_only else "in_progress"
+    new_status = ticket.status  # Always preserve workflow status on acknowledgment
     assigner_id = ticket.assigned_by or sender_id or current_user.id
     assigned_at_val = ticket.assigned_at or now
-    first_resp_val = ticket.first_response_at or now
 
+    legacy_pending_snap = _capture_legacy_pending_snapshot(ticket)
     res_update = await db.execute(
         update(Ticket)
         .where(
@@ -3722,7 +4668,6 @@ async def accept_ticket(
             ack_at=now,
             assigned_at=assigned_at_val,
             assigned_by=assigner_id,
-            first_response_at=first_resp_val,
             ack_overdue_notified_at=None,
             version=new_v,
             updated_at=now,
@@ -3734,13 +4679,40 @@ async def accept_ticket(
             detail={"code": "concurrency_conflict", "message": "Ticket has been modified by another concurrent action. Please refresh and retry."}
         )
 
+    if old_ack == "pending":
+        await _close_pending_assignment_history_cycle(
+            db,
+            ticket,
+            now=now,
+            outcome="accepted",
+            legacy_pending_snapshot=legacy_pending_snap,
+        )
+    elif claiming_unassigned_open:
+        ack_min, ack_dl = await _resolve_ticket_ack_target(
+            db, ticket, organization_id=ticket.project.organization_id, now=now
+        )
+        await _open_assignment_history_cycle(
+            db,
+            ticket=ticket,
+            organization_id=ticket.project.organization_id,
+            assignment_kind="claim",
+            assignee_id=new_assignee_id,
+            assigned_by_id=assigner_id,
+            assignment_key=f"{ticket.id}:{new_assignee_id}:{assigned_at_val.isoformat()}",
+            assigned_at=assigned_at_val,
+            outcome="accepted",
+            responded_at=now,
+            ack_limit_minutes=ack_min,
+            ack_deadline=ack_dl,
+        )
+
     actor_name = current_user.display_name or current_user.full_name or current_user.email
     act = TicketActivity(
         ticket_id=ticket.id,
         actor_id=current_user.id,
         action="accepted",
         old_value=old_status,
-        new_value=f"{new_status} (Acknowledged by {actor_name})",
+        new_value=f"{new_status} (Assignment acknowledged by {actor_name})",
         created_at=now,
     )
     db.add(act)
@@ -3769,8 +4741,8 @@ async def accept_ticket(
         organization_id=ticket.project.organization_id,
         recipient_ids=notif_recipients,
         notif_type="ticket_accepted",
-        title="Ticket Accepted",
-        body=f"{actor_name} accepted ticket {ticket.ticket_number}",
+        title="Assignment Acknowledged",
+        body=f"{actor_name} acknowledged assignment of ticket {ticket.ticket_number}",
         actor_id=current_user.id,
         target_id=ticket.id,
         target_type="ticket",
@@ -3788,30 +4760,7 @@ async def accept_ticket(
         project_id=ticket.project_id,
     )
 
-    refreshed = await db.execute(
-        select(Ticket).options(
-            selectinload(Ticket.assignee),
-            selectinload(Ticket.reporter),
-            selectinload(Ticket.assigner),
-            selectinload(Ticket.project).selectinload(Project.sla_policy),
-            selectinload(Ticket.task).selectinload(Task.assignee),
-            selectinload(Ticket.task).selectinload(Task.project),
-            selectinload(Ticket.comments).selectinload(TicketComment.author),
-            selectinload(Ticket.comments).selectinload(TicketComment.attachments).selectinload(TicketAttachment.uploader),
-            selectinload(Ticket.attachments).selectinload(TicketAttachment.uploader),
-            selectinload(Ticket.activities).selectinload(TicketActivity.actor),
-            selectinload(Ticket.handoffs).selectinload(TicketHandoff.from_user),
-            selectinload(Ticket.handoffs).selectinload(TicketHandoff.to_user),
-        ).where(Ticket.id == ticket.id)
-    )
-    out_obj = refreshed.scalars().first()
-    sla_cfg = await _load_org_sla_config(db, ticket.project.organization_id)
-    out_obj._ack_limit_minutes = get_first_response_target_minutes(
-        out_obj.severity,
-        sla_config=sla_cfg,
-        default_minutes=getattr(settings, "TICKET_ACK_DEFAULT_MINUTES", None),
-    )
-
+    out_obj = await _load_ticket_detail_for_response(db, ticket.id)
     workspace_id = ticket.project.organization_id
     await broadcast_project_ws(
         db,
@@ -3821,7 +4770,180 @@ async def accept_ticket(
         data={"ticket": (await _build_ticket_read_with_sla(db, out_obj)).model_dump(mode="json")},
     )
 
-    out_read = await _build_ticket_read_with_sla(db, out_obj)
+    out_read = await _build_ticket_read_with_sla(db, out_obj, current_user=current_user)
+    out_read.can_verify_close = await can_verify_close_ticket(db, current_user, out_obj)
+    out_read.can_manage_ticket = await can_manage_ticket(db, current_user, out_obj)
+    return out_read
+
+
+@router.post("/{ticket_id}/start-work", response_model=TicketRead)
+async def start_work_ticket(
+    ticket_id: str,
+    payload: Optional[TicketStartWorkRequest] = None,
+    current_user: User = Depends(get_current_active_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Explicit Start Work transition (open | passed -> in_progress).
+    - Requires prior assignment acknowledgment (409 TICKET_ACKNOWLEDGMENT_REQUIRED if pending).
+    - Rejects declined tickets until reassigned.
+    - Records immutable initial `work_started_at` timestamp.
+    - Does NOT satisfy first_response_at.
+    """
+    ticket = await _get_authorized_ticket(ticket_id, current_user, db, require_write=True)
+    ensure_ticket_acknowledged_for_mutation(ticket, current_user, action_label="start work on this ticket")
+    old_status = (ticket.status or "open").lower()
+    old_ack = (ticket.ack_status or "accepted").lower()
+
+    if old_ack == "declined" or (not ticket.assignee_id and ticket.declined_by_id is not None):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"code": "invalid_transition", "message": "Declined ticket must be reassigned before work can begin."}
+        )
+
+    if old_status not in ("open", "passed"):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"code": "invalid_transition", "message": f"Cannot start work on ticket in '{ticket.status}' status. Only open or passed tickets can start work."}
+        )
+
+    sender_id = None
+    if old_status == "passed":
+        h_res = await db.execute(
+            select(TicketHandoff)
+            .where(TicketHandoff.ticket_id == ticket.id)
+            .order_by(desc(TicketHandoff.created_at))
+        )
+        latest_handoff = h_res.scalars().first()
+        intended_recipient_id = latest_handoff.to_user_id if latest_handoff else ticket.assignee_id
+        sender_id = latest_handoff.from_user_id if latest_handoff else None
+        if not intended_recipient_id or current_user.id != intended_recipient_id:
+            if sender_id and current_user.id == sender_id:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail={"code": "sender_cannot_accept", "message": "You passed this ticket. Only the recipient can start work on it."}
+                )
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail={"code": "not_handoff_recipient", "message": "Only the intended recipient of this handoff can start work on this ticket."}
+            )
+    else:
+        if not ticket.assignee_id:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={"code": "acknowledgment_required_to_start", "message": "Unassigned tickets must be claimed and acknowledged before starting work."}
+            )
+        if ticket.assignee_id != current_user.id:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail={"code": "not_assignee", "message": "Only the assigned user can start work on this ticket."}
+            )
+
+    if old_ack != "accepted":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"code": "acknowledgment_required_to_start", "message": "You must acknowledge this assignment before starting work."}
+        )
+
+    current_v = ticket.version or 0
+    if payload and payload.version is not None and payload.version != current_v:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"code": "concurrency_conflict", "message": "Ticket has been modified by another concurrent action. Please refresh and retry."}
+        )
+
+    new_v = current_v + 1
+    now = datetime.now(timezone.utc)
+    new_assignee_id = ticket.assignee_id
+    work_started_val = ticket.work_started_at or now
+    assigner_val = ticket.assigned_by or sender_id or current_user.id
+    assigned_at_val = ticket.assigned_at or now
+    ack_at_val = ticket.ack_at or now
+
+    res_update = await db.execute(
+        update(Ticket)
+        .where(
+            Ticket.id == ticket.id,
+            Ticket.version == ticket.version,
+            Ticket.assignee_id == ticket.assignee_id,
+            Ticket.ack_status == ticket.ack_status,
+            Ticket.status == ticket.status,
+        )
+        .values(
+            status="in_progress",
+            assignee_id=new_assignee_id,
+            ack_status="accepted",
+            ack_at=ack_at_val,
+            assigned_at=assigned_at_val,
+            assigned_by=assigner_val,
+            work_started_at=work_started_val,
+            version=new_v,
+            updated_at=now,
+        )
+    )
+    if res_update.rowcount == 0:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"code": "concurrency_conflict", "message": "Ticket has been modified by another concurrent action. Please refresh and retry."}
+        )
+
+    actor_name = current_user.display_name or current_user.full_name or current_user.email
+    act = TicketActivity(
+        ticket_id=ticket.id,
+        actor_id=current_user.id,
+        action="work_started",
+        old_value=old_status,
+        new_value=f"in_progress (Work started by {actor_name})",
+        created_at=now,
+    )
+    db.add(act)
+
+    audit = AuditLog(
+        organization_id=ticket.project.organization_id,
+        actor_id=current_user.id,
+        action="ticket_work_started",
+        details=json.dumps({
+            "ticket_id": ticket.id,
+            "ticket_number": ticket.ticket_number,
+            "kind": "start_work",
+            "actor_id": current_user.id,
+            "assignee_id": new_assignee_id,
+            "old_status": old_status,
+            "new_status": "in_progress",
+            "work_started_at": work_started_val.isoformat(),
+        })
+    )
+    db.add(audit)
+
+    notif_recipients = [uid for uid in [ticket.reporter_id, ticket.assigned_by] if uid and uid != current_user.id]
+    ws_notif_events = create_in_app_notifications(
+        db,
+        organization_id=ticket.project.organization_id,
+        recipient_ids=notif_recipients,
+        notif_type="ticket_status_changed",
+        title="Work Started on Ticket",
+        body=f"{actor_name} started work on ticket {ticket.ticket_number}",
+        actor_id=current_user.id,
+        target_id=ticket.id,
+        target_type="ticket",
+        target_route=f"/workspace/tickets/{ticket.id}",
+    )
+
+    await db.commit()
+    if ws_notif_events:
+        await broadcast_notification_events(ws_notif_events)
+
+    out_obj = await _load_ticket_detail_for_response(db, ticket.id)
+    workspace_id = ticket.project.organization_id
+    await broadcast_project_ws(
+        db,
+        out_obj.project,
+        workspace_id,
+        event_type="ticket_updated",
+        data={"ticket": (await _build_ticket_read_with_sla(db, out_obj)).model_dump(mode="json")},
+    )
+
+    out_read = await _build_ticket_read_with_sla(db, out_obj, current_user=current_user)
     out_read.can_verify_close = await can_verify_close_ticket(db, current_user, out_obj)
     out_read.can_manage_ticket = await can_manage_ticket(db, current_user, out_obj)
     return out_read
@@ -3831,16 +4953,26 @@ async def accept_ticket(
 async def decline_ticket(
     ticket_id: str,
     payload: TicketDeclineRequest,
+    background_tasks: BackgroundTasks,
     current_user: User = Depends(get_current_active_user),
     db: AsyncSession = Depends(get_db)
 ):
     """
-    Decline a pending ticket assignment/handoff with a required reason (3-300 chars).
-    Returns the ticket to the previous assigner (or unassigned if none).
+    Decline a pending ticket assignment/handoff with a required reason (3-300 trimmed chars).
+    - Removes the current assignee (`assignee_id = None`, awaiting reassignment).
+    - Preserves the existing ticket workflow status (Open remains Open, Passed remains Passed).
+    - Records declining member, reason, timestamp, assignment cycle outcome, handoff, activity & audit history.
+    - Notifies assigner, responsible manager/team lead, or fallback org owner/admin via in-app + WS + non-blocking email.
     """
     ticket = await _get_authorized_ticket(ticket_id, current_user, db, require_write=True)
     old_status = (ticket.status or "open").lower()
     old_ack = (ticket.ack_status or "accepted").lower()
+
+    if old_ack == "declined" and ticket.declined_by_id == current_user.id:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"code": "already_declined", "message": "Ticket acknowledgment has already been declined."}
+        )
 
     if not ticket.assignee_id or ticket.assignee_id != current_user.id:
         raise HTTPException(
@@ -3866,12 +4998,26 @@ async def decline_ticket(
             detail={"code": "already_declined", "message": "Ticket acknowledgment has already been declined."}
         )
 
+    if old_ack != "pending":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"code": "invalid_transition", "message": "Ticket assignment is not pending acknowledgment."}
+        )
+
     current_v = ticket.version or 0
     if payload.version is not None and payload.version != current_v:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail={"code": "concurrency_conflict", "message": "Ticket has been modified by another concurrent action. Please refresh and retry."}
         )
+
+    if payload.assignment_key is not None:
+        expected_key = compute_ticket_assignment_key(ticket)
+        if payload.assignment_key != expected_key:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={"code": "stale_assignment", "message": "Ticket assignment has changed since this alert was loaded. Please refresh and retry."}
+            )
 
     prev_assigner_id = ticket.assigned_by
     if not prev_assigner_id:
@@ -3887,21 +5033,28 @@ async def decline_ticket(
     if prev_assigner_id == current_user.id:
         prev_assigner_id = None
 
-    new_status = "open" if old_status == "passed" else ticket.status
+    new_status = ticket.status  # Preserve existing workflow status cleanly
     new_v = current_v + 1
     now = datetime.now(timezone.utc)
     escaped_reason = payload.reason
+    plain_reason = html.unescape(escaped_reason)
 
+    legacy_pending_snap = _capture_legacy_pending_snapshot(ticket)
     res_update = await db.execute(
         update(Ticket)
-        .where(Ticket.id == ticket.id, Ticket.version == ticket.version)
+        .where(
+            Ticket.id == ticket.id,
+            Ticket.version == ticket.version,
+            Ticket.assignee_id == current_user.id,
+            func.lower(Ticket.ack_status) == "pending",
+        )
         .values(
             status=new_status,
-            assignee_id=prev_assigner_id,
+            assignee_id=None,
             ack_status="declined",
             ack_at=now,
+            declined_by_id=current_user.id,
             decline_reason=escaped_reason,
-            assigned_by=None,
             ack_overdue_notified_at=None,
             version=new_v,
             updated_at=now,
@@ -3912,6 +5065,15 @@ async def decline_ticket(
             status_code=status.HTTP_409_CONFLICT,
             detail={"code": "concurrency_conflict", "message": "Ticket has been modified by another concurrent action. Please refresh and retry."}
         )
+
+    await _close_pending_assignment_history_cycle(
+        db,
+        ticket,
+        now=now,
+        outcome="declined",
+        decline_reason=escaped_reason,
+        legacy_pending_snapshot=legacy_pending_snap,
+    )
 
     actor_name = current_user.display_name or current_user.full_name or current_user.email
     act = TicketActivity(
@@ -3939,6 +5101,10 @@ async def decline_ticket(
         db.add(handoff)
 
     org_id = ticket.project.organization_id
+    recipient_ids = await _resolve_decline_notification_recipients(
+        db, ticket, actor_id=current_user.id, prev_assigner_id=prev_assigner_id
+    )
+
     audit = AuditLog(
         organization_id=org_id,
         actor_id=current_user.id,
@@ -3948,62 +5114,61 @@ async def decline_ticket(
             "ticket_number": ticket.ticket_number,
             "kind": "decline",
             "actor_id": current_user.id,
-            "returned_to_id": prev_assigner_id,
+            "notified_authority_ids": recipient_ids,
             "reason": escaped_reason,
         })
     )
     db.add(audit)
 
     ws_notif_events = []
-    if prev_assigner_id:
+    decline_email_recs: List[EmailRecipient] = []
+    if recipient_ids:
         ws_notif_events = create_in_app_notifications(
             db,
             organization_id=org_id,
-            recipient_ids=[prev_assigner_id],
+            recipient_ids=recipient_ids,
             notif_type="ticket_declined",
-            title="Ticket Assignment Declined",
-            body=f"{actor_name} declined ticket {ticket.ticket_number}: {escaped_reason}",
+            title="Ticket Assignment Declined — Reassignment Required",
+            body=f"{actor_name} declined ticket {ticket.ticket_number} ({ticket.title}): {plain_reason}. Reassignment required.",
             actor_id=current_user.id,
             target_id=ticket.id,
             target_type="ticket",
             target_route=f"/workspace/tickets/{ticket.id}",
         )
+        decline_email_recs = await resolve_authorized_email_recipients(
+            db,
+            organization_id=org_id,
+            recipient_ids=recipient_ids,
+            event_key="ticket_declined",
+            notif_type="ticket_declined",
+            project=ticket.project,
+            exclude_user_id=current_user.id,
+        )
 
     await db.commit()
     if ws_notif_events:
         await broadcast_notification_events(ws_notif_events)
+    if decline_email_recs:
+        background_tasks.add_task(
+            _deliver_ticket_decline_emails,
+            ticket_id=ticket.id,
+            ticket_number=ticket.ticket_number,
+            title=ticket.title,
+            severity=ticket.severity,
+            project_name=ticket.project.name if ticket.project else "Workspace",
+            actor_name=actor_name,
+            decline_reason_plain=plain_reason,
+            recipients=decline_email_recs,
+        )
     await _broadcast_mandatory_ack_sync(
         org_id,
-        [current_user.id],
+        [current_user.id, *recipient_ids],
         action="declined",
         ticket_id=ticket.id,
         project_id=ticket.project_id,
     )
 
-    refreshed = await db.execute(
-        select(Ticket).options(
-            selectinload(Ticket.assignee),
-            selectinload(Ticket.reporter),
-            selectinload(Ticket.assigner),
-            selectinload(Ticket.project).selectinload(Project.sla_policy),
-            selectinload(Ticket.task).selectinload(Task.assignee),
-            selectinload(Ticket.task).selectinload(Task.project),
-            selectinload(Ticket.comments).selectinload(TicketComment.author),
-            selectinload(Ticket.comments).selectinload(TicketComment.attachments).selectinload(TicketAttachment.uploader),
-            selectinload(Ticket.attachments).selectinload(TicketAttachment.uploader),
-            selectinload(Ticket.activities).selectinload(TicketActivity.actor),
-            selectinload(Ticket.handoffs).selectinload(TicketHandoff.from_user),
-            selectinload(Ticket.handoffs).selectinload(TicketHandoff.to_user),
-        ).where(Ticket.id == ticket.id)
-    )
-    out_obj = refreshed.scalars().first()
-    sla_cfg = await _load_org_sla_config(db, org_id)
-    out_obj._ack_limit_minutes = get_first_response_target_minutes(
-        out_obj.severity,
-        sla_config=sla_cfg,
-        default_minutes=getattr(settings, "TICKET_ACK_DEFAULT_MINUTES", None),
-    )
-
+    out_obj = await _load_ticket_detail_for_response(db, ticket.id)
     await broadcast_project_ws(
         db,
         out_obj.project,
@@ -4027,7 +5192,7 @@ async def decline_ticket(
             },
         )
 
-    out_read = await _build_ticket_read_with_sla(db, out_obj)
+    out_read = await _build_ticket_read_with_sla(db, out_obj, current_user=current_user)
     out_read.can_verify_close = await can_verify_close_ticket(db, current_user, out_obj)
     out_read.can_manage_ticket = await can_manage_ticket(db, current_user, out_obj)
     return out_read
@@ -4124,6 +5289,7 @@ async def pass_ticket(
     new_v = current_v + 1
     now = datetime.now(timezone.utc)
 
+    legacy_pending_snap = _capture_legacy_pending_snapshot(ticket)
     res_update = await db.execute(
         update(Ticket)
         .where(Ticket.id == ticket.id, Ticket.version == ticket.version)
@@ -4134,6 +5300,7 @@ async def pass_ticket(
             assigned_at=now,
             assigned_by=current_user.id,
             ack_at=None,
+            declined_by_id=None,
             decline_reason=None,
             ack_overdue_notified_at=None,
             version=new_v,
@@ -4145,6 +5312,30 @@ async def pass_ticket(
             status_code=status.HTTP_409_CONFLICT,
             detail={"code": "concurrency_conflict", "message": "Ticket has been modified by another concurrent action. Please refresh and retry."}
         )
+
+    await _close_pending_assignment_history_cycle(
+        db,
+        ticket,
+        now=now,
+        outcome="superseded",
+        legacy_pending_snapshot=legacy_pending_snap,
+    )
+    ack_min_p, ack_dl_p = await _resolve_ticket_ack_target(
+        db, ticket, organization_id=org_id, now=now
+    )
+    await _open_assignment_history_cycle(
+        db,
+        ticket=ticket,
+        organization_id=org_id,
+        assignment_kind="pass",
+        assignee_id=target_user.id,
+        assigned_by_id=current_user.id,
+        assignment_key=f"{ticket.id}:{target_user.id}:{now.isoformat()}",
+        assigned_at=now,
+        outcome="pending",
+        ack_limit_minutes=ack_min_p,
+        ack_deadline=ack_dl_p,
+    )
 
     handoff = TicketHandoff(
         id=str(uuid.uuid4()),
@@ -4281,23 +5472,7 @@ async def pass_ticket(
         project_id=ticket.project_id,
     )
 
-    refreshed = await db.execute(
-        select(Ticket).options(
-            selectinload(Ticket.assignee),
-            selectinload(Ticket.reporter),
-            selectinload(Ticket.assigner),
-            selectinload(Ticket.project).selectinload(Project.sla_policy),
-            selectinload(Ticket.task).selectinload(Task.assignee),
-            selectinload(Ticket.task).selectinload(Task.project),
-            selectinload(Ticket.comments).selectinload(TicketComment.author),
-            selectinload(Ticket.comments).selectinload(TicketComment.attachments).selectinload(TicketAttachment.uploader),
-            selectinload(Ticket.attachments).selectinload(TicketAttachment.uploader),
-            selectinload(Ticket.activities).selectinload(TicketActivity.actor),
-            selectinload(Ticket.handoffs).selectinload(TicketHandoff.from_user),
-            selectinload(Ticket.handoffs).selectinload(TicketHandoff.to_user),
-        ).where(Ticket.id == ticket.id)
-    )
-    out_obj = refreshed.scalars().first()
+    out_obj = await _load_ticket_detail_for_response(db, ticket.id)
 
     await broadcast_project_ws(
         db,
@@ -4321,7 +5496,7 @@ async def pass_ticket(
         },
     )
 
-    out_read = await _build_ticket_read_with_sla(db, out_obj)
+    out_read = await _build_ticket_read_with_sla(db, out_obj, current_user=current_user)
     out_read.can_verify_close = await can_verify_close_ticket(db, current_user, out_obj)
     out_read.can_manage_ticket = await can_manage_ticket(db, current_user, out_obj)
     return out_read
@@ -4378,7 +5553,6 @@ async def hold_ticket(
         .values(
             status="on_hold",
             paused_at=now,
-            first_response_at=ticket.first_response_at or now,
             version=new_v,
             updated_at=now,
         )
@@ -4447,23 +5621,7 @@ async def hold_ticket(
             project_id=ticket.project_id,
         )
 
-    refreshed = await db.execute(
-        select(Ticket).options(
-            selectinload(Ticket.assignee),
-            selectinload(Ticket.reporter),
-            selectinload(Ticket.assigner),
-            selectinload(Ticket.project).selectinload(Project.sla_policy),
-            selectinload(Ticket.task).selectinload(Task.assignee),
-            selectinload(Ticket.task).selectinload(Task.project),
-            selectinload(Ticket.comments).selectinload(TicketComment.author),
-            selectinload(Ticket.comments).selectinload(TicketComment.attachments).selectinload(TicketAttachment.uploader),
-            selectinload(Ticket.attachments).selectinload(TicketAttachment.uploader),
-            selectinload(Ticket.activities).selectinload(TicketActivity.actor),
-            selectinload(Ticket.handoffs).selectinload(TicketHandoff.from_user),
-            selectinload(Ticket.handoffs).selectinload(TicketHandoff.to_user),
-        ).where(Ticket.id == ticket.id)
-    )
-    out_obj = refreshed.scalars().first()
+    out_obj = await _load_ticket_detail_for_response(db, ticket.id)
 
     workspace_id = ticket.project.organization_id
     await broadcast_project_ws(
@@ -4474,7 +5632,7 @@ async def hold_ticket(
         data={"ticket": (await _build_ticket_read_with_sla(db, out_obj)).model_dump(mode="json")},
     )
 
-    out_read = await _build_ticket_read_with_sla(db, out_obj)
+    out_read = await _build_ticket_read_with_sla(db, out_obj, current_user=current_user)
     out_read.can_verify_close = await can_verify_close_ticket(db, current_user, out_obj)
     out_read.can_manage_ticket = await can_manage_ticket(db, current_user, out_obj)
     return out_read
@@ -4496,12 +5654,17 @@ async def resume_ticket(
     ensure_ticket_acknowledged_for_mutation(ticket, current_user, action_label="resume this ticket")
     old_status = ticket.status.lower()
 
-    if old_status in ("passed", "on_hold"):
+    if old_status == "on_hold":
         if ticket.assignee_id != current_user.id:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail={"code": "not_assignee", "message": f"Only the assigned user can resume work from {old_status}."}
             )
+    elif old_status == "passed":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"code": "invalid_transition", "message": "Passed tickets cannot bypass acknowledgment via resume. Acknowledge the assignment and click Start Work."}
+        )
     else:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -4582,7 +5745,6 @@ async def resume_ticket(
             response_deadline=updated_response_deadline,
             paused_at=None,
             total_paused_seconds=total_paused_accum,
-            first_response_at=ticket.first_response_at or now,
             version=new_v,
             updated_at=now,
         )
@@ -4656,23 +5818,7 @@ async def resume_ticket(
             project_id=ticket.project_id,
         )
 
-    refreshed = await db.execute(
-        select(Ticket).options(
-            selectinload(Ticket.assignee),
-            selectinload(Ticket.reporter),
-            selectinload(Ticket.assigner),
-            selectinload(Ticket.project).selectinload(Project.sla_policy),
-            selectinload(Ticket.task).selectinload(Task.assignee),
-            selectinload(Ticket.task).selectinload(Task.project),
-            selectinload(Ticket.comments).selectinload(TicketComment.author),
-            selectinload(Ticket.comments).selectinload(TicketComment.attachments).selectinload(TicketAttachment.uploader),
-            selectinload(Ticket.attachments).selectinload(TicketAttachment.uploader),
-            selectinload(Ticket.activities).selectinload(TicketActivity.actor),
-            selectinload(Ticket.handoffs).selectinload(TicketHandoff.from_user),
-            selectinload(Ticket.handoffs).selectinload(TicketHandoff.to_user),
-        ).where(Ticket.id == ticket.id)
-    )
-    out_obj = refreshed.scalars().first()
+    out_obj = await _load_ticket_detail_for_response(db, ticket.id)
 
     workspace_id = ticket.project.organization_id
     await broadcast_project_ws(
@@ -4683,7 +5829,7 @@ async def resume_ticket(
         data={"ticket": (await _build_ticket_read_with_sla(db, out_obj)).model_dump(mode="json")},
     )
 
-    out_read = await _build_ticket_read_with_sla(db, out_obj)
+    out_read = await _build_ticket_read_with_sla(db, out_obj, current_user=current_user)
     out_read.can_verify_close = await can_verify_close_ticket(db, current_user, out_obj)
     out_read.can_manage_ticket = await can_manage_ticket(db, current_user, out_obj)
     return out_read
@@ -4842,23 +5988,7 @@ async def close_ticket(
             project_id=ticket.project_id,
         )
 
-    refreshed = await db.execute(
-        select(Ticket).options(
-            selectinload(Ticket.assignee),
-            selectinload(Ticket.reporter),
-            selectinload(Ticket.assigner),
-            selectinload(Ticket.project).selectinload(Project.sla_policy),
-            selectinload(Ticket.task).selectinload(Task.assignee),
-            selectinload(Ticket.task).selectinload(Task.project),
-            selectinload(Ticket.comments).selectinload(TicketComment.author),
-            selectinload(Ticket.comments).selectinload(TicketComment.attachments).selectinload(TicketAttachment.uploader),
-            selectinload(Ticket.attachments).selectinload(TicketAttachment.uploader),
-            selectinload(Ticket.activities).selectinload(TicketActivity.actor),
-            selectinload(Ticket.handoffs).selectinload(TicketHandoff.from_user),
-            selectinload(Ticket.handoffs).selectinload(TicketHandoff.to_user),
-        ).where(Ticket.id == ticket.id)
-    )
-    out_obj = refreshed.scalars().first()
+    out_obj = await _load_ticket_detail_for_response(db, ticket.id)
 
     await broadcast_project_ws(
         db,
@@ -4868,7 +5998,7 @@ async def close_ticket(
         data={"ticket": (await _build_ticket_read_with_sla(db, out_obj)).model_dump(mode="json")},
     )
 
-    out_read = await _build_ticket_read_with_sla(db, out_obj)
+    out_read = await _build_ticket_read_with_sla(db, out_obj, current_user=current_user)
     out_read.can_verify_close = True
     out_read.can_manage_ticket = await can_manage_ticket(db, current_user, out_obj)
     return out_read
@@ -4995,23 +6125,7 @@ async def reopen_ticket(
             event_tag="ticket_reopened",
         )
 
-    refreshed = await db.execute(
-        select(Ticket).options(
-            selectinload(Ticket.assignee),
-            selectinload(Ticket.reporter),
-            selectinload(Ticket.assigner),
-            selectinload(Ticket.project).selectinload(Project.sla_policy),
-            selectinload(Ticket.task).selectinload(Task.assignee),
-            selectinload(Ticket.task).selectinload(Task.project),
-            selectinload(Ticket.comments).selectinload(TicketComment.author),
-            selectinload(Ticket.comments).selectinload(TicketComment.attachments).selectinload(TicketAttachment.uploader),
-            selectinload(Ticket.attachments).selectinload(TicketAttachment.uploader),
-            selectinload(Ticket.activities).selectinload(TicketActivity.actor),
-            selectinload(Ticket.handoffs).selectinload(TicketHandoff.from_user),
-            selectinload(Ticket.handoffs).selectinload(TicketHandoff.to_user),
-        ).where(Ticket.id == ticket.id)
-    )
-    out_obj = refreshed.scalars().first()
+    out_obj = await _load_ticket_detail_for_response(db, ticket.id)
 
     await broadcast_project_ws(
         db,
@@ -5021,7 +6135,7 @@ async def reopen_ticket(
         data={"ticket": (await _build_ticket_read_with_sla(db, out_obj)).model_dump(mode="json")},
     )
 
-    out_read = await _build_ticket_read_with_sla(db, out_obj)
+    out_read = await _build_ticket_read_with_sla(db, out_obj, current_user=current_user)
     out_read.can_verify_close = await can_verify_close_ticket(db, current_user, out_obj)
     out_read.can_manage_ticket = await can_manage_ticket(db, current_user, out_obj)
     return out_read
@@ -5032,24 +6146,29 @@ async def reopen_ticket(
 async def reassign_ticket_endpoint(
     ticket_id: str,
     payload: TicketOwnerReassignRequest,
+    background_tasks: BackgroundTasks,
     current_user: User = Depends(get_current_active_user),
     db: AsyncSession = Depends(get_db)
 ):
     """
     6. GOVERNANCE REASSIGN:
-       The organization owner, or the manager or team lead who created this ticket,
-       can reassign any ticket that is not closed to another active member, even if someone else holds it,
+       The organization owner, the manager or team lead who created this ticket, or
+       an authorized manager/lead/project lead on a declined ticket awaiting reassignment
+       can assign/reassign any non-closed ticket to another active eligible member,
        with a REQUIRED message (10 to 1000 characters).
-       The new person becomes the assignee, status becomes passed (or in_progress if self-assigned),
-       a handoff row with kind 'reassign' is written, the message is posted as a comment,
-       and previous holder and new assignee are notified.
+       Preserves 'open'/'passed' ticket status and existing SLA timers while opening a new
+       pending acknowledgment cycle for non-self reassignments.
     """
     check_handoff_rate_limit(current_user.id)
     ticket = await _get_authorized_ticket(ticket_id, current_user, db, require_write=True)
     org_id = ticket.project.organization_id
 
     allowed, denial_detail, actor_role_label = await check_ticket_creator_governance_permission(
-        db, current_user, ticket, action_label="reassign"
+        db,
+        current_user,
+        ticket,
+        action_label="reassign",
+        allow_manager_or_lead_on_declined=True,
     )
     if not allowed:
         raise HTTPException(
@@ -5128,12 +6247,19 @@ async def reassign_ticket_endpoint(
         )
 
     prev_holder_id = ticket.assignee_id
+    prev_declined_id = ticket.declined_by_id
     new_v = current_v + 1
     now = datetime.now(timezone.utc)
     is_self_assign = target_user.id == current_user.id
-    next_status = "in_progress" if is_self_assign else "passed"
+    if old_status in ("open", "passed"):
+        next_status = old_status
+    else:
+        next_status = "in_progress" if is_self_assign else "passed"
     next_ack_status = "accepted" if is_self_assign else "pending"
     next_ack_at = now if is_self_assign else None
+    next_work_started_at = ticket.work_started_at
+    if next_status == "in_progress" and next_work_started_at is None:
+        next_work_started_at = now
 
     updated_deadline = ticket.deadline
     updated_response_deadline = ticket.response_deadline
@@ -5168,16 +6294,19 @@ async def reassign_ticket_endpoint(
                             resp_dl_utc, paused_working_sec, sla_config=policy_r, workspace_setting=ws_setting_r
                         )
 
+    legacy_pending_snap = _capture_legacy_pending_snapshot(ticket)
     res_update = await db.execute(
         update(Ticket)
         .where(Ticket.id == ticket.id, Ticket.version == ticket.version)
         .values(
             status=next_status,
             assignee_id=target_user.id,
+            declined_by_id=None,
             ack_status=next_ack_status,
             assigned_at=now,
             assigned_by=current_user.id,
             ack_at=next_ack_at,
+            work_started_at=next_work_started_at,
             decline_reason=None,
             ack_overdue_notified_at=None,
             paused_at=None,
@@ -5193,6 +6322,41 @@ async def reassign_ticket_endpoint(
             status_code=status.HTTP_409_CONFLICT,
             detail={"code": "concurrency_conflict", "message": "Ticket has been modified by another concurrent action. Please refresh and retry."}
         )
+
+    await _close_pending_assignment_history_cycle(
+        db,
+        ticket,
+        now=now,
+        outcome="superseded",
+        legacy_pending_snapshot=legacy_pending_snap,
+    )
+    from types import SimpleNamespace
+    next_assignment_key = compute_ticket_assignment_key(
+        SimpleNamespace(
+            id=ticket.id,
+            assignee_id=target_user.id,
+            assigned_at=now,
+            created_at=ticket.created_at,
+            version=new_v,
+        )
+    )
+    ack_min, ack_dl = await _resolve_ticket_ack_target(
+        db, ticket, organization_id=org_id, now=now
+    )
+    await _open_assignment_history_cycle(
+        db,
+        ticket=ticket,
+        organization_id=org_id,
+        assignment_kind="self_assign" if is_self_assign else "reassign",
+        assignee_id=target_user.id,
+        assigned_by_id=current_user.id,
+        assignment_key=next_assignment_key,
+        assigned_at=now,
+        outcome=next_ack_status,
+        responded_at=next_ack_at,
+        ack_limit_minutes=ack_min,
+        ack_deadline=ack_dl,
+    )
 
     handoff = TicketHandoff(
         id=str(uuid.uuid4()),
@@ -5298,62 +6462,32 @@ async def reassign_ticket_endpoint(
     await db.commit()
     if ws_notif_events:
         await broadcast_notification_events(ws_notif_events)
-    if reassign_target_email_recs:
+    if reassign_target_email_recs or reassign_other_email_recs:
         actor_display = current_user.display_name or current_user.full_name or current_user.email
-        await dispatch_assignment_emails(
-            reassign_target_email_recs,
-            entity_type="ticket",
-            item_number=ticket.ticket_number,
+        background_tasks.add_task(
+            _deliver_ticket_reassign_emails,
+            ticket_id=ticket.id,
+            ticket_number=ticket.ticket_number,
             title=ticket.title,
+            severity=ticket.severity,
             project_name=ticket.project.name if ticket.project else "Workspace",
             actor_name=actor_display,
-            event_heading="Ticket Reassigned to You",
-            summary_text=f"{reassign_actor_title} reassigned ticket {ticket.ticket_number} to you: {msg[:300]}",
-            target_route=f"/workspace/tickets/{ticket.id}",
-            action_label="Open & Acknowledge Ticket",
-            priority_or_severity=ticket.severity,
-            ack_required=True,
+            reassign_actor_title=reassign_actor_title,
+            msg=msg,
             due_label=ticket.deadline.isoformat() if ticket.deadline else None,
-            event_tag="ticket_reassigned",
-        )
-    if reassign_other_email_recs:
-        await dispatch_generic_notification_emails(
-            reassign_other_email_recs,
-            subject=f"[{ticket.ticket_number}] Ticket Reassigned",
-            heading="Ticket Reassigned",
-            summary_text=reassign_other_body,
-            target_route=f"/workspace/tickets/{ticket.id}",
-            action_label="View Ticket",
-            details=[("Ticket", f"{ticket.ticket_number} — {ticket.title}"), ("Project", ticket.project.name if ticket.project else "Workspace")],
-            badge_text="Reassigned",
-            badge_tone="neutral",
-            event_tag="ticket_status_transition",
+            target_email_recs=reassign_target_email_recs,
+            other_email_recs=reassign_other_email_recs,
+            other_body=reassign_other_body,
         )
     await _broadcast_mandatory_ack_sync(
         org_id,
-        [prev_holder_id, None if is_self_assign else target_user.id],
+        [prev_holder_id, prev_declined_id, None if is_self_assign else target_user.id],
         action="reassigned",
         ticket_id=ticket.id,
         project_id=ticket.project_id,
     )
 
-    refreshed = await db.execute(
-        select(Ticket).options(
-            selectinload(Ticket.assignee),
-            selectinload(Ticket.reporter),
-            selectinload(Ticket.assigner),
-            selectinload(Ticket.project).selectinload(Project.sla_policy),
-            selectinload(Ticket.task).selectinload(Task.assignee),
-            selectinload(Ticket.task).selectinload(Task.project),
-            selectinload(Ticket.comments).selectinload(TicketComment.author),
-            selectinload(Ticket.comments).selectinload(TicketComment.attachments).selectinload(TicketAttachment.uploader),
-            selectinload(Ticket.attachments).selectinload(TicketAttachment.uploader),
-            selectinload(Ticket.activities).selectinload(TicketActivity.actor),
-            selectinload(Ticket.handoffs).selectinload(TicketHandoff.from_user),
-            selectinload(Ticket.handoffs).selectinload(TicketHandoff.to_user),
-        ).where(Ticket.id == ticket.id)
-    )
-    out_obj = refreshed.scalars().first()
+    out_obj = await _load_ticket_detail_for_response(db, ticket.id)
 
     await broadcast_project_ws(
         db,
@@ -5377,7 +6511,7 @@ async def reassign_ticket_endpoint(
         },
     )
 
-    out_read = await _build_ticket_read_with_sla(db, out_obj)
+    out_read = await _build_ticket_read_with_sla(db, out_obj, current_user=current_user)
     out_read.can_verify_close = await can_verify_close_ticket(db, current_user, out_obj)
     out_read.can_manage_ticket = await can_manage_ticket(db, current_user, out_obj)
     return out_read
@@ -5390,28 +6524,29 @@ async def list_ticket_handoffs(
     db: AsyncSession = Depends(get_db),
 ):
     """List all handoff records for this ticket with attached messages and files."""
-    ticket = await _get_authorized_ticket(ticket_id, current_user, db)
+    ticket = await _get_authorized_ticket(ticket_id, current_user, db, load_relations=False)
 
     res = await db.execute(
         select(TicketHandoff)
         .options(
-            selectinload(TicketHandoff.from_user),
-            selectinload(TicketHandoff.to_user),
+            joinedload(TicketHandoff.from_user),
+            joinedload(TicketHandoff.to_user),
         )
         .where(TicketHandoff.ticket_id == ticket.id)
         .order_by(desc(TicketHandoff.created_at))
     )
-    handoffs = res.scalars().all()
+    handoffs = res.unique().scalars().all()
 
-    # Load comments and attachments for this ticket to correlate attachments
-    comments_res = await db.execute(
-        select(TicketComment)
-        .options(
-            selectinload(TicketComment.attachments).selectinload(TicketAttachment.uploader)
+    comments: List[TicketComment] = []
+    if handoffs:
+        comments_res = await db.execute(
+            select(TicketComment)
+            .options(
+                selectinload(TicketComment.attachments).joinedload(TicketAttachment.uploader)
+            )
+            .where(TicketComment.ticket_id == ticket.id)
         )
-        .where(TicketComment.ticket_id == ticket.id)
-    )
-    comments = comments_res.scalars().all()
+        comments = comments_res.unique().scalars().all()
 
     results = []
     for h in handoffs:

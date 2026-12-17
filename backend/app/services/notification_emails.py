@@ -17,9 +17,10 @@ business operations or block mandatory ticket acknowledgments.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import asyncio
 import json
 import logging
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from typing import Any, Awaitable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 from sqlalchemy import and_, exists, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -252,6 +253,54 @@ async def resolve_authorized_email_recipients(
     return recipients
 
 
+async def _send_bounded_email_batch(
+    coros: Sequence[Awaitable[Any]],
+    *,
+    event_tag: str,
+    context_label: Optional[str] = None,
+    max_concurrency: int = 5,
+) -> Dict[str, int]:
+    """Run transactional email coroutines with bounded concurrency and explicit observability."""
+    if not coros:
+        return {"accepted": 0, "failed": 0, "total": 0}
+    sem = asyncio.Semaphore(max(1, max_concurrency))
+
+    async def _guarded(coro: Awaitable[Any]):
+        async with sem:
+            return await coro
+
+    results = await asyncio.gather(*(_guarded(c) for c in coros), return_exceptions=True)
+    accepted = 0
+    failed = 0
+    for item in results:
+        if isinstance(item, Exception):
+            failed += 1
+        elif getattr(item, "accepted", False):
+            accepted += 1
+        else:
+            failed += 1
+
+    label_part = f" target={context_label}" if context_label else ""
+    if failed > 0:
+        logger.warning(
+            "Transactional email batch completed with failures: event=%s%s accepted=%d failed=%d total=%d",
+            event_tag,
+            label_part,
+            accepted,
+            failed,
+            len(results),
+        )
+    else:
+        logger.info(
+            "Transactional email batch accepted: event=%s%s accepted=%d total=%d",
+            event_tag,
+            label_part,
+            accepted,
+            len(results),
+        )
+    return {"accepted": accepted, "failed": failed, "total": len(results)}
+
+
 async def dispatch_assignment_emails(
     recipients: Sequence[EmailRecipient],
     *,
@@ -268,15 +317,15 @@ async def dispatch_assignment_emails(
     ack_required: bool = False,
     due_label: Optional[str] = None,
     event_tag: str = "assignment",
-) -> None:
-    """Send assignment emails post-commit; never raises on provider errors."""
+) -> Dict[str, int]:
+    """Send assignment emails post-commit with bounded concurrency; never raises on provider errors."""
     if not recipients:
-        return
+        return {"accepted": 0, "failed": 0, "total": 0}
     action_url = build_frontend_url(target_route)
     if not action_url:
-        return
+        return {"accepted": 0, "failed": 0, "total": 0}
 
-    for recipient in recipients:
+    async def _send_one(recipient: EmailRecipient):
         try:
             rendered = render_assignment_email(
                 recipient_name=recipient.display_name,
@@ -293,7 +342,7 @@ async def dispatch_assignment_emails(
                 ack_required=ack_required,
                 due_label=due_label,
             )
-            await email_service.send_email(
+            return await email_service.send_email(
                 to_email=recipient.email,
                 to_name=recipient.display_name,
                 subject=rendered.subject,
@@ -309,6 +358,13 @@ async def dispatch_assignment_emails(
                 recipient.user_id,
                 type(exc).__name__,
             )
+            raise
+
+    return await _send_bounded_email_batch(
+        [_send_one(recipient) for recipient in recipients],
+        event_tag=event_tag,
+        context_label=item_number,
+    )
 
 
 async def dispatch_sla_alert_emails(
@@ -370,15 +426,15 @@ async def dispatch_generic_notification_emails(
     badge_text: Optional[str] = None,
     badge_tone: str = "primary",
     event_tag: str = "notification",
-) -> None:
-    """Send generic transactional notification emails post-commit; never raises."""
+) -> Dict[str, int]:
+    """Send generic transactional notification emails post-commit with bounded concurrency; never raises."""
     if not recipients:
-        return
+        return {"accepted": 0, "failed": 0, "total": 0}
     action_url = build_frontend_url(target_route)
     if not action_url:
-        return
+        return {"accepted": 0, "failed": 0, "total": 0}
 
-    for recipient in recipients:
+    async def _send_one(recipient: EmailRecipient):
         try:
             rendered = render_notification_email(
                 recipient_name=recipient.display_name,
@@ -391,7 +447,7 @@ async def dispatch_generic_notification_emails(
                 badge_text=badge_text,
                 badge_tone=badge_tone,
             )
-            await email_service.send_email(
+            return await email_service.send_email(
                 to_email=recipient.email,
                 to_name=recipient.display_name,
                 subject=rendered.subject,
@@ -407,3 +463,10 @@ async def dispatch_generic_notification_emails(
                 recipient.user_id,
                 type(exc).__name__,
             )
+            raise
+
+    return await _send_bounded_email_batch(
+        [_send_one(recipient) for recipient in recipients],
+        event_tag=event_tag,
+        context_label=target_route,
+    )

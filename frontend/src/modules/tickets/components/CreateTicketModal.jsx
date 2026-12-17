@@ -94,6 +94,8 @@ export const CreateTicketModal = ({
   const taskDropdownRef = useRef(null);
   const latestMembersProjRef = useRef('');
   const latestTasksReqRef = useRef(0);
+  const submittingRef = useRef(false);
+  const idempotencyEntryRef = useRef({ key: null, signature: '' });
 
   const isFromTask = Boolean(defaultTaskId);
   const isProjectLocked = isFromTask || Boolean(taskId);
@@ -192,6 +194,8 @@ export const CreateTicketModal = ({
     setTasks([]);
     setError(null);
     setSubmitting(false);
+    submittingRef.current = false;
+    idempotencyEntryRef.current = { key: null, signature: '' };
     setOpenedAtMs(Date.now());
 
     const syncUser = authService.getCurrentUserSync();
@@ -365,52 +369,78 @@ export const CreateTicketModal = ({
 
   const handleSubmit = async (e) => {
     if (e && e.preventDefault) e.preventDefault();
+    if (submittingRef.current || submitting) return;
     if (!title.trim() || !projectId || !severity) {
       setError('Title, Project, and Severity are required.');
       return;
     }
 
+    const effectiveTaskId = taskId || defaultTaskId || undefined;
+    const payload = {
+      title: title.trim(),
+      description: description.trim() || undefined,
+      severity: severity.toLowerCase(),
+      project_id: projectId,
+      task_id: effectiveTaskId,
+      assignee_id: assigneeId || undefined,
+      ...(canOverrideSla && deadlineOverride
+        ? { deadline: new Date(deadlineOverride).toISOString() }
+        : {}),
+    };
+    const payloadSig = JSON.stringify(payload);
+    if (!idempotencyEntryRef.current.key || idempotencyEntryRef.current.signature !== payloadSig) {
+      const nextKey =
+        typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+          ? crypto.randomUUID()
+          : `tkt_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+      idempotencyEntryRef.current = { key: nextKey, signature: payloadSig };
+    }
+
+    submittingRef.current = true;
+    setSubmitting(true);
+    setError(null);
+
     try {
-      setSubmitting(true);
-      setError(null);
-
-      const effectiveTaskId = taskId || defaultTaskId || undefined;
-      const payload = {
-        title: title.trim(),
-        description: description.trim() || undefined,
-        severity: severity.toLowerCase(),
-        project_id: projectId,
-        task_id: effectiveTaskId,
-        assignee_id: assigneeId || undefined,
-        ...(canOverrideSla && deadlineOverride
-          ? { deadline: new Date(deadlineOverride).toISOString() }
-          : {}),
-      };
-
-      const newTicket = await ticketsService.createTicket(payload);
+      const newTicket = await ticketsService.createTicket(payload, {
+        headers: { 'X-Idempotency-Key': idempotencyEntryRef.current.key },
+      });
+      idempotencyEntryRef.current = { key: null, signature: '' };
       onTicketCreated?.(newTicket);
       onClose();
     } catch (err) {
       console.error('Failed to create ticket:', err);
-      const detail = err.response?.data?.detail;
-      const msg = Array.isArray(detail)
-        ? detail.map((d) => d?.msg || String(d)).join(', ')
-        : typeof detail === 'string'
-        ? detail
-        : detail?.message || err.message || 'Failed to file ticket. Please verify inputs.';
-      setError(msg);
+      const isTimeout = err?.errorCode === 'timeout' || err?.code === 'ECONNABORTED';
+      if (isTimeout) {
+        setError(
+          'Ticket submission timed out waiting for server confirmation. Click Create Ticket again to safely check or retry without creating duplicates.'
+        );
+      } else {
+        const detail = err.response?.data?.detail;
+        const msg = Array.isArray(detail)
+          ? detail.map((d) => d?.msg || String(d)).join(', ')
+          : typeof detail === 'string'
+          ? detail
+          : detail?.message || err.message || 'Failed to file ticket. Please verify inputs.';
+        setError(msg);
+      }
     } finally {
+      submittingRef.current = false;
       setSubmitting(false);
     }
+  };
+
+  const handleRequestClose = () => {
+    if (submittingRef.current || submitting) return;
+    onClose();
   };
 
   const footer = (
     <div className="flex items-center justify-end gap-space-sm w-full">
       <button
         type="button"
-        onClick={onClose}
+        onClick={handleRequestClose}
         disabled={submitting}
-        className="px-4 py-2.5 rounded-xl border border-border-subtle text-text-secondary hover:bg-canvas-lavender font-label-md text-label-md transition-colors"
+        className="px-4 py-2.5 rounded-xl border border-border-subtle text-text-secondary hover:bg-canvas-lavender font-label-md text-label-md transition-colors disabled:opacity-50"
       >
         Cancel
       </button>
@@ -438,7 +468,7 @@ export const CreateTicketModal = ({
   return (
     <Modal
       isOpen={isOpen}
-      onClose={onClose}
+      onClose={handleRequestClose}
       title="Create Ticket"
       subtitle="File a new operational incident, bug, or request with automatic SLA assignment."
       size="lg"

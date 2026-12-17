@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import {
   MANDATORY_ACK_CONNECTED_REVALIDATE_MS,
   MANDATORY_ACK_POLL_INTERVAL_MS,
+  DECLINE_REASON_MIN_LENGTH,
+  DECLINE_REASON_MAX_LENGTH,
   getAssignmentIdentity,
   getPendingQueueSignature,
   sortPendingAckQueue,
@@ -11,6 +13,7 @@ import {
   resolveAckSubmissionFailure,
   isMandatoryAckEventRelevant,
   resolveMandatoryModalKeyAction,
+  validateDeclineReason,
 } from './mandatoryAckQueue.js';
 
 test('sortPendingAckQueue orders pending items deterministically (FIFO by assigned_at, then created_at, then id)', () => {
@@ -188,4 +191,41 @@ test('getPendingQueueSignature avoids unnecessary rerenders on unchanged polls a
   const sig3 = getPendingQueueSignature([{ ...itemA, version: 2 }]);
   assert.equal(sig1, sig2);
   assert.notEqual(sig1, sig3);
+});
+
+test('validateDeclineReason enforces 3..300 trimmed character boundaries', () => {
+  assert.equal(DECLINE_REASON_MIN_LENGTH, 3);
+  assert.equal(DECLINE_REASON_MAX_LENGTH, 300);
+
+  assert.equal(validateDeclineReason('').valid, false);
+  assert.equal(validateDeclineReason('   \t\n ').valid, false);
+  assert.equal(validateDeclineReason('  ab  ').valid, false);
+  assert.equal(validateDeclineReason('abc').valid, true);
+  assert.equal(validateDeclineReason('  Out of timezone coverage  ').trimmed, 'Out of timezone coverage');
+
+  const maxExact = 'x'.repeat(300);
+  assert.equal(validateDeclineReason(`  ${maxExact}  `).valid, true);
+  assert.equal(validateDeclineReason(`  ${maxExact}  `).length, 300);
+  assert.equal(validateDeclineReason('x'.repeat(301)).valid, false);
+});
+
+test('resolveAckSubmissionFailure distinguishes reassigned assignment_key from stale active assignment', () => {
+  const res = resolveAckSubmissionFailure({
+    error: { response: { data: { error: { message: 'Stale assignment' } } } },
+    serverItems: [
+      {
+        ticket_id: 't_1',
+        assignment_key: 't_1:u_2:cycle2',
+        status: 'open',
+        ack_status: 'pending',
+        organization_id: 'org_1',
+      },
+    ],
+    submittedTicketId: 't_1',
+    submittedAssignmentKey: 't_1:u_2:cycle1',
+    currentOrgId: 'org_1',
+  });
+  assert.equal(res.resolvedAsInvalidated, true);
+  assert.equal(res.queue.length, 1);
+  assert.equal(res.queue[0].assignment_key, 't_1:u_2:cycle2');
 });

@@ -197,6 +197,65 @@ export const SlaDetailBar = ({
         </div>
       </div>
 
+      {/* Independent Assignment Acknowledgment & Work-Start Clocks */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-space-md">
+        <div className="bg-surface-container-low rounded-xl p-space-md flex items-center justify-between gap-3">
+          <div className="min-w-0">
+            <p className="font-label-md text-label-md font-bold text-text-primary">
+              Assignment Acknowledgment SLA
+            </p>
+            <p className="font-body-sm text-body-sm text-text-secondary">
+              {snap.ackSlaConfigured && snap.ackTargetMinutes != null
+                ? `Configured Target: ≤ ${formatTargetMinutes(snap.ackTargetMinutes)}`
+                : 'Acknowledgment target: Unconfigured'}
+            </p>
+          </div>
+          <span
+            className={`px-2.5 py-1 rounded-full font-label-sm text-label-sm font-bold shrink-0 ${
+              snap.ackSlaState === 'declined' || snap.ackSlaState === 'breached' || snap.ackSlaState === 'met_late'
+                ? 'bg-severity-blocker/15 text-severity-blocker'
+                : snap.ackSlaState === 'accepted' || snap.ackSlaState === 'met_on_time' || snap.ackStatus === 'accepted'
+                ? 'bg-status-resolved/15 text-status-resolved'
+                : snap.ackSlaState === 'pending' || snap.ackSlaState === 'active'
+                ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                : 'bg-surface-container text-text-muted'
+            }`}
+          >
+            {snap.ackStatus === 'declined'
+              ? 'Declined'
+              : snap.ackStatus === 'pending'
+              ? 'Pending'
+              : snap.ackAt
+              ? `Accepted (${formatTimestampInTz(snap.ackAt, snap.timezone)})`
+              : snap.ackSlaConfigured
+              ? 'Accepted'
+              : 'Unconfigured'}
+          </span>
+        </div>
+
+        <div className="bg-surface-container-low rounded-xl p-space-md flex items-center justify-between gap-3">
+          <div className="min-w-0">
+            <p className="font-label-md text-label-md font-bold text-text-primary">
+              Work Start Tracking
+            </p>
+            <p className="font-body-sm text-body-sm text-text-secondary">
+              {snap.workStartedAt
+                ? 'Actual execution started (independent of First Response SLA)'
+                : 'Work has not started yet'}
+            </p>
+          </div>
+          <span
+            className={`px-2.5 py-1 rounded-full font-mono text-label-sm font-semibold shrink-0 ${
+              snap.workStartedAt
+                ? 'bg-status-wip/15 text-status-wip'
+                : 'bg-surface-container text-text-muted'
+            }`}
+          >
+            {snap.workStartedAt ? formatTimestampInTz(snap.workStartedAt, snap.timezone) : 'Not Started'}
+          </span>
+        </div>
+      </div>
+
       {/* 4-Step Milestone Timeline */}
       <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
         <div className="flex flex-col space-y-1.5 p-3 rounded-lg bg-canvas-lavender/80">

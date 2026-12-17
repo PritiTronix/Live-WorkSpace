@@ -232,7 +232,7 @@ export const GlobalTopBar = ({
             <div className="relative">
               <Avatar
                 src={user.avatar_url}
-                name={user.full_name}
+                name={user.display_name?.trim() || user.full_name}
                 size="md"
                 className="group-hover:opacity-90 transition-opacity"
               />
@@ -243,7 +243,7 @@ export const GlobalTopBar = ({
               ></span>
             </div>
             <div className="text-left hidden lg:block">
-              <p className="font-label-md text-label-md text-text-primary leading-none">{user.full_name || 'Team Member'}</p>
+              <p className="font-label-md text-label-md text-text-primary leading-none">{user.display_name?.trim() || user.full_name || 'Team Member'}</p>
               <p className="font-label-sm text-label-sm text-primary leading-none mt-1 capitalize">{user.role || 'member'}</p>
             </div>
             <span className="material-symbols-outlined text-text-muted text-[16px] group-hover:text-text-primary transition-colors hidden sm:inline-block">
@@ -258,7 +258,7 @@ export const GlobalTopBar = ({
                 <div className="relative">
                   <Avatar
                     src={user.avatar_url}
-                    name={user.full_name}
+                    name={user.display_name?.trim() || user.full_name}
                     size="lg"
                   />
                   <span
@@ -268,7 +268,7 @@ export const GlobalTopBar = ({
                   ></span>
                 </div>
                 <div className="min-w-0 flex-1">
-                  <h4 className="font-headline-sm text-headline-sm text-text-primary truncate">{user.full_name}</h4>
+                  <h4 className="font-headline-sm text-headline-sm text-text-primary truncate">{user.display_name?.trim() || user.full_name}</h4>
                   <p className="font-body-sm text-body-sm text-text-secondary truncate">{user.email}</p>
                 </div>
               </div>

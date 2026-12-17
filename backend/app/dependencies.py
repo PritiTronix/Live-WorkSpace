@@ -3,14 +3,15 @@ from typing import List, Optional, Callable, Dict, Set
 from fastapi import Depends, HTTPException, status, Request
 from fastapi.security import OAuth2PasswordBearer
 from jose import JWTError, jwt
-from sqlalchemy import select, update as sa_update
+from sqlalchemy import select, update as sa_update, and_
 from sqlalchemy.orm import joinedload
+from sqlalchemy.orm.attributes import set_committed_value
 from sqlalchemy.ext.asyncio import AsyncSession
 from backend.app.core.config import settings
 from backend.app.database import get_db
-from backend.app.models import User, Membership
+from backend.app.models import User, Membership, AuthSession
 from backend.app.core.websockets import ws_manager
-from backend.app.services.auth_sessions import is_auth_session_active
+from backend.app.services.auth_sessions import _as_utc
 from backend.app.services.membership_auth import normalize_org_role, resolve_user_membership_context
 
 oauth2_scheme = OAuth2PasswordBearer(
@@ -101,31 +102,55 @@ async def get_current_active_user(
     except JWTError:
         raise credentials_exception
 
-    res = await db.execute(
-        select(User)
-        .options(
-            joinedload(User.organization),
-            joinedload(User.memberships).joinedload(Membership.organization),
+    session_id = payload.get("sid")
+    if session_id:
+        res = await db.execute(
+            select(User, AuthSession.revoked_at, AuthSession.expires_at)
+            .outerjoin(
+                AuthSession,
+                and_(
+                    AuthSession.id == str(session_id),
+                    AuthSession.user_id == User.id,
+                ),
+            )
+            .options(
+                joinedload(User.organization),
+                joinedload(User.memberships).joinedload(Membership.organization),
+            )
+            .where(User.id == user_id)
         )
-        .where(User.id == user_id)
-    )
-    user = res.unique().scalars().first()
-
-    if not user:
-        raise credentials_exception
+        row = res.unique().first()
+        user = row[0] if row else None
+        sess_revoked_at = row[1] if row else None
+        sess_expires_at = _as_utc(row[2]) if row and row[2] is not None else None
+        now_auth = datetime.now(timezone.utc)
+        if (
+            not user
+            or row[2] is None
+            or sess_revoked_at is not None
+            or sess_expires_at is None
+            or sess_expires_at <= now_auth
+        ):
+            raise credentials_exception
+        if request is not None:
+            request.state.auth_session_id = str(session_id)
+    else:
+        res = await db.execute(
+            select(User)
+            .options(
+                joinedload(User.organization),
+                joinedload(User.memberships).joinedload(Membership.organization),
+            )
+            .where(User.id == user_id)
+        )
+        user = res.unique().scalars().first()
+        if not user:
+            raise credentials_exception
 
     # Verify token_version (tv) for global password-change / logout-all invalidation
     token_tv = payload.get("tv")
     if token_tv is not None and int(token_tv) != int(getattr(user, "token_version", 0) or 0):
         raise credentials_exception
-
-    # Verify persistent AuthSession status when session ID (sid) is bound to the token
-    session_id = payload.get("sid")
-    if session_id:
-        if not await is_auth_session_active(db, str(session_id), user.id):
-            raise credentials_exception
-        if request is not None:
-            request.state.auth_session_id = str(session_id)
 
     if not user.is_active:
         raise HTTPException(
@@ -165,46 +190,25 @@ async def get_current_active_user(
         prev_last = prev_last.replace(tzinfo=timezone.utc)
     should_update_dt = prev_last is None or (now - prev_last).total_seconds() >= 60
 
-    if should_update_dt and user.id not in _last_active_updating_users:
-        _last_active_updating_users.add(user.id)
+    target_uid = user.id
+    if should_update_dt and target_uid not in _last_active_updating_users:
+        _last_active_updating_users.add(target_uid)
         try:
             await db.execute(
-                sa_update(User).where(User.id == user.id).values(last_active_at=now)
+                sa_update(User)
+                .where(User.id == target_uid)
+                .values(last_active_at=now)
+                .execution_options(synchronize_session=False)
             )
-            await db.commit()
-            # Re-fetch cleanly with relationships so no stale/expired ORM state or transient override persists
-            refetched = await db.execute(
-                select(User)
-                .options(
-                    joinedload(User.organization),
-                    joinedload(User.memberships).joinedload(Membership.organization),
-                )
-                .where(User.id == user_id)
-            )
-            user = refetched.unique().scalars().first()
-            if not user:
-                raise credentials_exception
-        except HTTPException:
-            raise
+            # Defer commit to outer get_db() so requests execute within a single DB transaction
+            set_committed_value(user, "last_active_at", now)
         except Exception:
             await db.rollback()
-            refetched = await db.execute(
-                select(User)
-                .options(
-                    joinedload(User.organization),
-                    joinedload(User.memberships).joinedload(Membership.organization),
-                )
-                .where(User.id == user_id)
-            )
-            user = refetched.unique().scalars().first()
-            if not user:
-                raise credentials_exception
         finally:
-            _last_active_updating_users.discard(user.id)
+            _last_active_updating_users.discard(target_uid)
 
     # Bind authoritative normalized request-scoped context without marking ORM attributes dirty for DB flush
     if resolved_org_id is not None or resolved_role is not None:
-        from sqlalchemy.orm.attributes import set_committed_value
         set_committed_value(user, "organization_id", resolved_org_id)
         set_committed_value(
             user,

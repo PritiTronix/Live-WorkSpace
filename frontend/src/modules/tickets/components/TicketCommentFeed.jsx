@@ -161,6 +161,11 @@ export const TicketCommentFeed = ({ comments = [], ticketId, onAttachmentDeleted
                   <span className="font-label-md text-label-md text-text-primary font-bold">
                     {comment.author?.full_name || 'Team Member'}
                   </span>
+                  {comment.is_internal && (
+                    <span className="px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-800 dark:text-amber-200 font-label-sm text-[11px] font-semibold border border-amber-500/25">
+                      Internal Note
+                    </span>
+                  )}
                   <span className="text-text-muted text-xs">
                     •{' '}
                     {new Date(comment.created_at).toLocaleString([], {

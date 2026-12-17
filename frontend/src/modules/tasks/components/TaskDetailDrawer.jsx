@@ -416,9 +416,12 @@ export const TaskDetailDrawer = ({
     [task?.id]
   );
 
+  const loadedTicketsTaskIdRef = useRef(null);
+
   // Fetch linked tickets
   const fetchLinkedTickets = useCallback(async () => {
     if (!task?.id) return;
+    loadedTicketsTaskIdRef.current = task.id;
     setLoadingTickets(true);
     try {
       const list = await taskService.listLinkedTickets(task.id);
@@ -430,25 +433,20 @@ export const TaskDetailDrawer = ({
     }
   }, [task?.id]);
 
-  // Load tab-specific data when tab changes or drawer opens
+  // Single coordinated loader for drawer tabs and initial linked ticket count (avoids duplicate GET /tasks/:id/tickets)
   useEffect(() => {
-    if (!isOpen || !task?.id) return;
+    if (!isOpen || !task?.id) {
+      if (!isOpen) loadedTicketsTaskIdRef.current = null;
+      return;
+    }
 
     if (activeTab === 'activity') {
       fetchActivities(1, false);
-    } else if (activeTab === 'tickets') {
+    }
+    if (loadedTicketsTaskIdRef.current !== task.id) {
       fetchLinkedTickets();
     }
   }, [isOpen, task?.id, activeTab, fetchActivities, fetchLinkedTickets]);
-
-  // Initial load of linked tickets count
-  useEffect(() => {
-    if (isOpen && task?.id) {
-      taskService.listLinkedTickets(task.id).then((list) => {
-        setLinkedTickets(list || []);
-      });
-    }
-  }, [isOpen, task?.id]);
 
   // Real-time WebSocket listener for task activities and task mutations
   useEffect(() => {

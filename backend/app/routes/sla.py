@@ -17,9 +17,9 @@ from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi.responses import StreamingResponse
-from sqlalchemy import desc, select
+from sqlalchemy import desc, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import noload, selectinload
+from sqlalchemy.orm import joinedload, noload, selectinload
 
 from backend.app.core.config import settings
 
@@ -150,6 +150,7 @@ async def _load_authorized_tickets(
     search: Optional[str] = None,
     date_range: Optional[str] = None,
     now: Optional[datetime] = None,
+    exclude_closed: bool = False,
 ) -> List[Ticket]:
     now_utc = _as_utc(now) or datetime.now(timezone.utc)
     query = (
@@ -161,14 +162,16 @@ async def _load_authorized_tickets(
             noload(Ticket.comments),
             noload(Ticket.attachments),
             noload(Ticket.handoffs),
-            selectinload(Ticket.project).selectinload(Project.sla_policy),
-            selectinload(Ticket.assignee),
+            joinedload(Ticket.project).joinedload(Project.sla_policy),
+            joinedload(Ticket.assignee),
             selectinload(Ticket.activities),
         )
         .join(Ticket.project)
         .where(*accessible_project_filter(current_user, organization_id=org_id, allow_org_admin=False))
     )
 
+    if exclude_closed:
+        query = query.where(~func.lower(Ticket.status).in_(["resolved", "closed"]))
     if project_id and project_id.lower() != "all":
         query = query.where(Ticket.project_id == project_id)
     if severity and severity.lower() != "all":
@@ -192,7 +195,7 @@ async def _load_authorized_tickets(
 
     query = query.order_by(desc(Ticket.created_at))
     res = await db.execute(query)
-    return list(res.scalars().all())
+    return list(res.unique().scalars().all())
 
 
 def _is_tracked_ticket(details: Dict[str, Any]) -> bool:
@@ -799,6 +802,7 @@ async def get_active_sla_alerts(
         project_id=project_id,
         date_range="all",
         now=now,
+        exclude_closed=True,
     )
 
     alerts: List[SLAAlertItem] = []

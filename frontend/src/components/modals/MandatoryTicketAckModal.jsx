@@ -2,6 +2,7 @@ import React, { useEffect, useId, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   AlertTriangle,
+  ArrowLeft,
   CalendarClock,
   CheckCircle2,
   Clock,
@@ -11,12 +12,16 @@ import {
   ShieldAlert,
   UserCheck,
   WifiOff,
+  XCircle,
 } from 'lucide-react';
 import { lockScroll, unlockScroll } from '../../utils/scrollLock';
 import { SEVERITY_CONFIG, STATUS_CONFIG } from '../../modules/tickets/constants/ticketConstants';
 import {
+  DECLINE_REASON_MAX_LENGTH,
+  DECLINE_REASON_MIN_LENGTH,
   formatAwaitingDuration,
   resolveMandatoryModalKeyAction,
+  validateDeclineReason,
 } from '../../utils/mandatoryAckQueue';
 
 function formatTimestamp(isoString) {
@@ -46,10 +51,12 @@ export const MandatoryTicketAckModal = ({
   loadError = null,
   serverClockOffsetMs = 0,
   isSubmitting = false,
+  submittingAction = null,
   isRevalidating = false,
   submitError = null,
   isLogoutModalOpen = false,
   onAcknowledge,
+  onDecline,
   onRevalidate,
   onRequestLogout,
 }) => {
@@ -57,13 +64,32 @@ export const MandatoryTicketAckModal = ({
   const previousFocusRef = useRef(null);
   const logoutTriggerRef = useRef(null);
   const submitBtnRef = useRef(null);
+  const declineInputRef = useRef(null);
   const retryBtnRef = useRef(null);
   const titleId = useId();
   const descId = useId();
+  const declineReasonId = useId();
   const [nowMs, setNowMs] = useState(() => Date.now());
+  const [isDecliningMode, setIsDecliningMode] = useState(false);
+  const [declineReason, setDeclineReason] = useState('');
+  const [declineTouched, setDeclineTouched] = useState(false);
 
   const isVerificationError = !item && loadStatus === 'error';
   const isOpen = Boolean(item) || isVerificationError;
+
+  // Reset inline decline form whenever active assignment changes or modal closes
+  useEffect(() => {
+    setIsDecliningMode(false);
+    setDeclineReason('');
+    setDeclineTouched(false);
+  }, [item?.ticket_id, item?.assignment_key]);
+
+  // Focus textarea smoothly when entering Decline Assignment view
+  useEffect(() => {
+    if (isDecliningMode && declineInputRef.current) {
+      declineInputRef.current.focus();
+    }
+  }, [isDecliningMode]);
 
   // Live 1-second tick for elapsed awaiting duration while an assignment is displayed
   useEffect(() => {
@@ -290,6 +316,16 @@ export const MandatoryTicketAckModal = ({
     const assignedAtLabel = formatTimestamp(item.assigned_at);
     const deadlineLabel = formatTimestamp(item.deadline || item.response_deadline);
     const assignmentKindLabel = getAssignmentKindLabel(item.assignment_kind);
+    const declineValidation = validateDeclineReason(declineReason);
+    const showDeclineValidationError = declineTouched && !declineValidation.valid;
+    const isAckSubmitting = isSubmitting && submittingAction !== 'decline';
+    const isDeclineSubmitting = isSubmitting && submittingAction === 'decline';
+
+    const handleConfirmDecline = () => {
+      setDeclineTouched(true);
+      if (!declineValidation.valid || isSubmitting) return;
+      onDecline?.(declineValidation.trimmed);
+    };
 
     return (
       <div
@@ -488,6 +524,75 @@ export const MandatoryTicketAckModal = ({
               </div>
             )}
 
+            {/* Inline Decline Reason Form */}
+            {isDecliningMode && (
+              <div
+                data-testid="mandatory-decline-form"
+                className="p-4 rounded-xl bg-error-container/35 border border-severity-blocker/30 space-y-3"
+              >
+                <div className="space-y-1">
+                  <label
+                    htmlFor={declineReasonId}
+                    className="block font-label-md text-sm font-semibold text-text-primary"
+                  >
+                    Decline Reason <span className="text-severity-blocker">*</span>
+                  </label>
+                  <p className="font-body-sm text-xs text-text-secondary leading-relaxed">
+                    Declining removes you as assignee and notifies your manager or assigner for reassignment without changing ticket status.
+                  </p>
+                </div>
+
+                <textarea
+                  ref={declineInputRef}
+                  id={declineReasonId}
+                  data-testid="mandatory-decline-reason-input"
+                  rows={3}
+                  value={declineReason}
+                  disabled={isSubmitting}
+                  onChange={(e) => {
+                    setDeclineReason(e.target.value);
+                    if (!declineTouched) setDeclineTouched(true);
+                  }}
+                  onBlur={() => setDeclineTouched(true)}
+                  placeholder={`Provide a clear reason (${DECLINE_REASON_MIN_LENGTH}–${DECLINE_REASON_MAX_LENGTH} characters)...`}
+                  aria-invalid={showDeclineValidationError}
+                  className={`w-full rounded-xl border bg-surface-card px-3.5 py-2.5 text-sm text-text-primary placeholder:text-text-muted focus:outline-none focus:ring-2 transition-colors resize-none disabled:opacity-60 ${
+                    showDeclineValidationError
+                      ? 'border-severity-blocker focus:ring-severity-blocker/30'
+                      : 'border-border-subtle focus:border-primary focus:ring-primary/20'
+                  }`}
+                />
+
+                <div className="flex items-center justify-between gap-2 text-xs">
+                  <div className="min-w-0">
+                    {showDeclineValidationError ? (
+                      <p
+                        role="alert"
+                        data-testid="mandatory-decline-validation-error"
+                        className="text-severity-blocker font-medium"
+                      >
+                        {declineValidation.error}
+                      </p>
+                    ) : (
+                      <span className="text-text-muted">
+                        Minimum {DECLINE_REASON_MIN_LENGTH} trimmed characters required
+                      </span>
+                    )}
+                  </div>
+                  <span
+                    data-testid="mandatory-decline-char-counter"
+                    className={`font-mono shrink-0 ${
+                      declineValidation.length > DECLINE_REASON_MAX_LENGTH
+                        ? 'text-severity-blocker font-semibold'
+                        : 'text-text-muted'
+                    }`}
+                  >
+                    {declineValidation.length} / {DECLINE_REASON_MAX_LENGTH}
+                  </span>
+                </div>
+              </div>
+            )}
+
             {/* Honest Error Banner */}
             {submitError && (
               <div
@@ -498,7 +603,11 @@ export const MandatoryTicketAckModal = ({
               >
                 <AlertTriangle className="w-4 h-4 text-severity-blocker shrink-0 mt-0.5" />
                 <div className="text-xs sm:text-sm space-y-0.5">
-                  <p className="font-semibold text-text-primary">Acknowledgment Could Not Be Completed</p>
+                  <p className="font-semibold text-text-primary">
+                    {isDecliningMode
+                      ? 'Decline Could Not Be Completed'
+                      : 'Acknowledgment Could Not Be Completed'}
+                  </p>
                   <p className="text-text-secondary">{submitError}</p>
                 </div>
               </div>
@@ -513,12 +622,14 @@ export const MandatoryTicketAckModal = ({
                   <RefreshCw className="w-3.5 h-3.5 animate-spin text-primary shrink-0" />
                   <span>Syncing assignment status with server...</span>
                 </>
+              ) : isDecliningMode ? (
+                <span>Your reason will be logged in ticket history and sent for reassignment.</span>
               ) : (
-                <span>Acknowledging confirms receipt using the standard ticket workflow.</span>
+                <span>Acknowledging confirms assignment receipt without automatically starting work.</span>
               )}
             </div>
 
-            <div className="flex items-center justify-end gap-2 shrink-0">
+            <div className="flex flex-wrap items-center justify-end gap-2 shrink-0">
               {submitError && (
                 <button
                   type="button"
@@ -531,26 +642,84 @@ export const MandatoryTicketAckModal = ({
                 </button>
               )}
 
-              <button
-                ref={submitBtnRef}
-                type="button"
-                onClick={onAcknowledge}
-                disabled={isSubmitting}
-                data-testid="mandatory-ack-submit-btn"
-                className="w-full sm:w-auto px-5 py-2.5 min-h-[44px] rounded-xl bg-btn-primary hover:bg-primary-hover text-on-primary font-label-md text-sm font-semibold shadow-sm transition-all flex items-center justify-center gap-2 disabled:opacity-60 disabled:cursor-not-allowed cursor-pointer"
-              >
-                {isSubmitting ? (
-                  <>
-                    <RefreshCw className="w-4 h-4 animate-spin" />
-                    <span>Acknowledging...</span>
-                  </>
-                ) : (
-                  <>
-                    <CheckCircle2 className="w-4 h-4" />
-                    <span>Acknowledge Assignment</span>
-                  </>
-                )}
-              </button>
+              {isDecliningMode ? (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (isSubmitting) return;
+                      setIsDecliningMode(false);
+                      setDeclineTouched(false);
+                    }}
+                    disabled={isSubmitting}
+                    data-testid="mandatory-decline-back-btn"
+                    className="px-4 py-2.5 min-h-[44px] rounded-xl border border-border-subtle bg-surface-card hover:bg-canvas-lavender text-text-primary font-label-md text-sm font-semibold transition-colors disabled:opacity-50 flex items-center justify-center gap-1.5 cursor-pointer"
+                  >
+                    <ArrowLeft className="w-4 h-4" />
+                    <span>Back</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={handleConfirmDecline}
+                    disabled={isSubmitting || !declineValidation.valid}
+                    data-testid="mandatory-decline-confirm-btn"
+                    className="w-full sm:w-auto px-5 py-2.5 min-h-[44px] rounded-xl bg-severity-blocker hover:opacity-95 text-on-error font-label-md text-sm font-semibold shadow-sm transition-all flex items-center justify-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+                  >
+                    {isDeclineSubmitting ? (
+                      <>
+                        <RefreshCw className="w-4 h-4 animate-spin" />
+                        <span>Declining...</span>
+                      </>
+                    ) : (
+                      <>
+                        <XCircle className="w-4 h-4" />
+                        <span>Confirm Decline</span>
+                      </>
+                    )}
+                  </button>
+                </>
+              ) : (
+                <>
+                  {typeof onDecline === 'function' && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (isSubmitting) return;
+                        setIsDecliningMode(true);
+                        setDeclineTouched(false);
+                      }}
+                      disabled={isSubmitting}
+                      data-testid="mandatory-ack-decline-btn"
+                      className="w-full sm:w-auto px-4 py-2.5 min-h-[44px] rounded-xl border border-severity-blocker/35 bg-surface-card hover:bg-error-container/50 text-severity-blocker font-label-md text-sm font-semibold transition-all flex items-center justify-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+                    >
+                      <XCircle className="w-4 h-4" />
+                      <span>Decline Assignment</span>
+                    </button>
+                  )}
+
+                  <button
+                    ref={submitBtnRef}
+                    type="button"
+                    onClick={onAcknowledge}
+                    disabled={isSubmitting}
+                    data-testid="mandatory-ack-submit-btn"
+                    className="w-full sm:w-auto px-5 py-2.5 min-h-[44px] rounded-xl bg-btn-primary hover:bg-primary-hover text-on-primary font-label-md text-sm font-semibold shadow-sm transition-all flex items-center justify-center gap-2 disabled:opacity-60 disabled:cursor-not-allowed cursor-pointer"
+                  >
+                    {isAckSubmitting ? (
+                      <>
+                        <RefreshCw className="w-4 h-4 animate-spin" />
+                        <span>Acknowledging...</span>
+                      </>
+                    ) : (
+                      <>
+                        <CheckCircle2 className="w-4 h-4" />
+                        <span>Acknowledge Assignment</span>
+                      </>
+                    )}
+                  </button>
+                </>
+              )}
             </div>
           </div>
         </div>
