@@ -379,14 +379,29 @@ export function getValidStatusTransitions(
         minReasonLen: 3,
         maxReasonLen: 300,
       });
-    } else if (ackStatus !== 'declined' && (isUnassigned || (isAssignee && ackStatus === 'accepted'))) {
+    } else if (ackStatus !== 'declined' && !ticket.declined_by_id && isUnassigned) {
+      transitions.push({
+        key: 'acknowledge',
+        action: 'accept',
+        targetStatus: 'open',
+        label: 'Claim & Acknowledge',
+        actionLabel: 'Claim & Acknowledge',
+        subtitle: 'Claim unassigned ticket while preserving Open status',
+        dotClass: 'bg-status-resolved',
+        badgeTextClass: 'text-status-resolved',
+        selectedBgClass: 'bg-status-resolved/10',
+        buttonClass: 'bg-status-resolved hover:opacity-95 text-on-primary',
+        icon: 'check_circle',
+        requiresReason: false,
+      });
+    } else if (ackStatus === 'accepted' && isAssignee) {
       transitions.push({
         key: 'wip',
         action: 'start_work',
         targetStatus: 'wip',
         label: 'Work in Progress',
         actionLabel: 'Start Work',
-        subtitle: isUnassigned ? 'Claim & start active work' : 'Start active work on acknowledged ticket',
+        subtitle: 'Start active work on acknowledged ticket',
         dotClass: 'bg-status-wip',
         badgeTextClass: 'text-status-wip',
         selectedBgClass: 'bg-status-wip/10',
@@ -648,4 +663,38 @@ export function getValidStatusTransitions(
   }
 
   return transitions;
+}
+
+/**
+ * Check whether user may view or post internal responder notes on ticket.
+ * Mirrors backend _evaluate_internal_comment_access:
+ * - Org owners allowed
+ * - Project/org viewers blocked
+ * - Restricted-project non-members blocked
+ * - Non-assignee, non-governance reporters blocked
+ */
+export function canUserPostInternalComment(currentUser, ticket) {
+  if (!currentUser || !ticket) return false;
+  if (isOrganizationOwner(currentUser, ticket)) return true;
+  if (!hasActiveTicketOrgMembership(currentUser, ticket)) return false;
+
+  const project = ticket.project || null;
+  if (project) {
+    if (!isProjectAccessibleToUser(currentUser, project)) return false;
+    if (isEffectiveProjectViewer(currentUser, project)) return false;
+  } else if (getUserRoleInTicketOrg(currentUser, ticket) === 'viewer') {
+    return false;
+  }
+
+  const currentUserId = currentUser.id || currentUser.sub;
+  const isGovernance = hasManagerOrLeadScope(currentUser, ticket);
+  if (
+    currentUserId &&
+    ticket.reporter_id === currentUserId &&
+    ticket.assignee_id !== currentUserId &&
+    !isGovernance
+  ) {
+    return false;
+  }
+  return true;
 }

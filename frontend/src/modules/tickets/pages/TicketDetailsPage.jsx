@@ -11,6 +11,7 @@ import {
   getTicketGovernanceActionState,
   canUserEditTicket,
   canUserChangeTicketSeverity,
+  canUserPostInternalComment,
   getValidStatusTransitions,
 } from '../utils/ticketPermissions';
 import { isEffectiveProjectViewer } from '../../roles-permissions/constants/roleDefinitions';
@@ -479,11 +480,11 @@ export const TicketDetailsPage = () => {
     acceptDisabledReason = 'Closed tickets cannot be acknowledged.';
   } else if (currentStatus === 'resolved') {
     acceptDisabledReason = 'Resolved tickets cannot be acknowledged.';
-  } else if (ackStatus === 'declined') {
+  } else if (ackStatus === 'declined' || (!ticket?.assignee_id && ticket?.declined_by_id)) {
     acceptDisabledReason = 'Declined tickets must be reassigned before acknowledgment.';
   } else if (ackStatus === 'pending' && isAssignee) {
     acceptEnabled = true;
-  } else if (currentStatus === 'open' && isUnassigned) {
+  } else if (currentStatus === 'open' && isUnassigned && ackStatus !== 'declined' && !ticket?.declined_by_id) {
     acceptEnabled = true;
   } else if (ackStatus === 'accepted') {
     acceptDisabledReason = 'Current assignment has already been acknowledged.';
@@ -499,13 +500,15 @@ export const TicketDetailsPage = () => {
   let startWorkEnabled = false;
   let startWorkDisabledReason = '';
   if (currentStatus === 'open' || currentStatus === 'passed') {
-    if (ackStatus === 'declined') {
+    if (ackStatus === 'declined' || (!ticket?.assignee_id && ticket?.declined_by_id)) {
       startWorkDisabledReason = 'Declined ticket must be reassigned and acknowledged before starting work.';
     } else if (ackStatus === 'pending') {
       startWorkDisabledReason = isAssignee
         ? 'Acknowledge this assignment before starting work.'
         : 'Waiting for assignee acknowledgment before work can begin.';
-    } else if (currentStatus === 'open' && (isUnassigned || (isAssignee && ackStatus === 'accepted'))) {
+    } else if (currentStatus === 'open' && isUnassigned) {
+      startWorkDisabledReason = 'Claim and acknowledge this ticket before starting work.';
+    } else if (currentStatus === 'open' && isAssignee && ackStatus === 'accepted') {
       startWorkEnabled = true;
     } else if (currentStatus === 'passed' && isHandoffRecipient && isAssignee && ackStatus === 'accepted') {
       startWorkEnabled = true;
@@ -1486,6 +1489,7 @@ export const TicketDetailsPage = () => {
                 <TicketCommentBox
                   ticketId={id}
                   onCommentAdded={fetchTicket}
+                  canPostInternal={canUserPostInternalComment(currentUser, ticket)}
                 />
               )}
             </div>

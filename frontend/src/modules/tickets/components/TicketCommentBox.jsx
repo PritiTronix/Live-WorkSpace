@@ -10,7 +10,7 @@ const formatBytes = (bytes, decimals = 1) => {
   return `${parseFloat((bytes / Math.pow(k, i)).toFixed(dm))} ${sizes[i]}`;
 };
 
-export const TicketCommentBox = ({ ticketId, onCommentAdded }) => {
+export const TicketCommentBox = ({ ticketId, onCommentAdded, canPostInternal = true }) => {
   const [content, setContent] = useState('');
   const [isInternal, setIsInternal] = useState(false);
   const [submitting, setSubmitting] = useState(false);
@@ -197,7 +197,7 @@ export const TicketCommentBox = ({ ticketId, onCommentAdded }) => {
       setSubmitting(true);
       const payload = {
         content: trimmedContent || undefined,
-        is_internal: isInternal,
+        is_internal: canPostInternal ? isInternal : false,
         attachment_ids: successfulAttachmentIds.length > 0 ? successfulAttachmentIds : undefined,
       };
 
@@ -404,19 +404,21 @@ export const TicketCommentBox = ({ ticketId, onCommentAdded }) => {
             <span className="hidden sm:inline-block text-xs text-text-muted">
               (Drag &amp; drop or paste images supported)
             </span>
-            <label
-              className="ml-1 inline-flex items-center gap-1.5 text-xs text-text-secondary hover:text-text-primary cursor-pointer select-none"
-              title="Internal notes do not satisfy the First-Response SLA target."
-            >
-              <input
-                type="checkbox"
-                data-testid="ticket-comment-internal-checkbox"
-                checked={isInternal}
-                onChange={(e) => setIsInternal(e.target.checked)}
-                className="rounded border-border-subtle text-primary focus:ring-primary/40"
-              />
-              <span>Internal note</span>
-            </label>
+            {canPostInternal && (
+              <label
+                className="ml-1 inline-flex items-center gap-1.5 text-xs text-text-secondary hover:text-text-primary cursor-pointer select-none"
+                title="Internal notes do not satisfy the First-Response SLA target."
+              >
+                <input
+                  type="checkbox"
+                  data-testid="ticket-comment-internal-checkbox"
+                  checked={isInternal}
+                  onChange={(e) => setIsInternal(e.target.checked)}
+                  className="rounded border-border-subtle text-primary focus:ring-primary/40"
+                />
+                <span>Internal note</span>
+              </label>
+            )}
           </div>
 
           <button

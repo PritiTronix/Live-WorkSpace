@@ -6,6 +6,7 @@ import {
   canUserGovernTicket,
   canUserEditTicket,
   canUserChangeTicketSeverity,
+  canUserPostInternalComment,
   getValidStatusTransitions,
   getVerifyCloseActionState,
   getTicketGovernanceActionState,
@@ -274,6 +275,12 @@ test('getValidStatusTransitions returns strictly authorized lifecycle transition
   const nonCreatorMgr = { id: 'u_mgr2', role: 'manager' };
   const viewer = { id: 'u_vw', role: 'viewer' };
 
+  const openUnassigned = { id: 't1u', status: 'open', ack_status: 'accepted', assignee_id: null, project: baseProject };
+  assert.deepEqual(
+    getValidStatusTransitions(member, openUnassigned).map((t) => ({ key: t.key, action: t.action })),
+    [{ key: 'acknowledge', action: 'accept' }]
+  );
+
   // Open assigned (accepted) to member -> can Start Work to wip
   const openAssigned = { id: 't1', status: 'open', ack_status: 'accepted', assignee_id: 'u_mem', project: baseProject };
   assert.deepEqual(
@@ -396,4 +403,38 @@ test('declined tickets allow non-creator manager reassignment while blocking con
   assert.equal(gov.canGovern, true);
   assert.equal(gov.reassignEnabled, true);
   assert.deepEqual(getValidStatusTransitions(nonCreatorMgr, declinedTicket), []);
+  assert.deepEqual(getValidStatusTransitions({ id: 'u_mem', role: 'member' }, declinedTicket), []);
+});
+
+test('canUserPostInternalComment permits responders/managers and blocks viewers, restricted non-members, and ordinary reporters', () => {
+  const ticket = {
+    id: 't_int',
+    reporter_id: 'u_rep',
+    assignee_id: 'u_dev',
+    project: baseProject,
+  };
+  assert.equal(canUserPostInternalComment({ id: 'u_own', role: 'owner' }, ticket), true);
+  assert.equal(canUserPostInternalComment({ id: 'u_mgr', role: 'manager' }, ticket), true);
+  assert.equal(canUserPostInternalComment({ id: 'usr_proj_lead', role: 'member' }, ticket), true);
+  assert.equal(canUserPostInternalComment({ id: 'u_dev', role: 'developer' }, ticket), true);
+  assert.equal(canUserPostInternalComment({ id: 'u_col', role: 'member' }, ticket), true);
+
+  // Ordinary non-assignee reporter & viewers blocked
+  assert.equal(canUserPostInternalComment({ id: 'u_rep', role: 'member' }, ticket), false);
+  assert.equal(canUserPostInternalComment({ id: 'u_vw', role: 'viewer' }, ticket), false);
+
+  // Project viewer (even org manager) blocked
+  const pvTicket = {
+    ...ticket,
+    project: { ...baseProject, members: [{ user_id: 'u_mgr', role: 'viewer' }] },
+  };
+  assert.equal(canUserPostInternalComment({ id: 'u_mgr', role: 'manager' }, pvTicket), false);
+
+  // Restricted project non-member manager blocked
+  const restTicket = {
+    ...ticket,
+    project: { ...baseProject, visibility: 'restricted', members: [{ user_id: 'u_dev', role: 'developer' }] },
+  };
+  assert.equal(canUserPostInternalComment({ id: 'u_mgr', role: 'manager' }, restTicket), false);
+  assert.equal(canUserPostInternalComment({ id: 'u_dev', role: 'developer' }, restTicket), true);
 });
